@@ -820,7 +820,6 @@ export function accountPage(
 	apps: { hasData: boolean; deleted: boolean },
 ): Raw {
 	const u = session.user;
-	const shown = { ...u.claims };
 	return html`<div class="row profile">
 			${avatar(session, "lg")}
 			<div>
@@ -828,50 +827,7 @@ export function accountPage(
 				<div class="muted">${u.email ?? ""}</div>
 			</div>
 		</div>
-		<section class="panel">
-			<div class="panel-head"><h2>Identity</h2></div>
-			<table>
-				<tbody>
-					<tr>
-						<td class="muted k-col">User id (sub)</td>
-						<td class="mono">${u.sub}</td>
-					</tr>
-					<tr>
-						<td class="muted">Email</td>
-						<td>
-							${u.email ?? "—"}
-							${u.claims.email_verified === true ? html`<span class="badge">verified</span>` : ""}
-						</td>
-					</tr>
-					<tr>
-						<td class="muted">Roles</td>
-						<td>
-							${u.roles.length ? u.roles.map((r) => html`<span class="badge">${r}</span> `) : "—"}
-						</td>
-					</tr>
-					<tr>
-						<td class="muted">Groups</td>
-						<td>
-							${u.groups.length ? u.groups.map((g) => html`<span class="badge">${g}</span> `) : "—"}
-						</td>
-					</tr>
-					<tr>
-						<td class="muted">Signed in</td>
-						<td>
-							${typeof u.claims.auth_time === "number" ? new Date(u.claims.auth_time * 1000).toISOString() : "—"}
-						</td>
-					</tr>
-				</tbody>
-			</table>
-			<p class="muted note">Roles and groups are refreshed each time you sign in.</p>
-		</section>
-		${profilePanel(profile, origin, flash)} ${appsAccountPanel(apps)}
-		<section class="panel">
-			<details>
-				<summary class="muted">Verified ID token claims from your last sign-in</summary>
-				<pre class="claims mt12">${JSON.stringify(shown, null, 2)}</pre>
-			</details>
-		</section>`;
+		${profilePanel(profile, origin, flash)} ${appsAccountPanel(apps)}`;
 }
 
 function appsAccountPanel(apps: { hasData: boolean; deleted: boolean }): Raw {
