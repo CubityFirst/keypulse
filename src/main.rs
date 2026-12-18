@@ -121,8 +121,10 @@ impl State {
         self.config.advanced_tracking = on;
         {
             let _switch = self.shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.shared.advanced.store(on, Relaxed);
-            self.shared.advanced_toggles.fetch_add(1, Relaxed);
+            // On/off first, then the generation: the hook reads them in the opposite order
+            // (`Input::text_generation`), so it never pairs a new generation with an old state.
+            self.shared.advanced.store(on, std::sync::atomic::Ordering::SeqCst);
+            self.shared.advanced_toggles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.send(Command::SaveSettings { config: self.config.clone(), token: None });
     }

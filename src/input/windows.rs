@@ -80,8 +80,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     input.key(true, scan, extended, vk);
                     // Repeats too: holding Backspace deletes many characters.
-                    if input.wants_text() {
-                        input.text(super::text_windows::capture(info));
+                    if let Some(generation) = input.text_generation() {
+                        input.text(super::text_windows::capture(info), generation);
                     }
                 }
                 WM_KEYUP | WM_SYSKEYUP => input.key(false, scan, extended, vk),

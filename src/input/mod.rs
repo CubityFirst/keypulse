@@ -7,7 +7,7 @@
 //! on this computer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
 
 use crate::keyboard::{self, GLOW_WHEEL, MouseButton, glow_for_button};
@@ -148,18 +148,23 @@ impl Input {
         self
     }
 
-    /// Whether Advanced Tracking wants key presses right now.
-    pub fn wants_text(&self) -> bool {
-        self.text.is_some() && self.shared.advanced.load(Relaxed)
+    /// The switch generation to stamp on an event, if Advanced Tracking wants input right now.
+    ///
+    /// The generation is read before the on/off state, and the switch writes them in the
+    /// opposite order ([`crate::State::set_advanced`]). So any switch after this call leaves the
+    /// event with an outdated generation, and the words thread drops it.
+    pub fn text_generation(&self) -> Option<u64> {
+        self.text.as_ref()?;
+        let generation = self.shared.advanced_toggles.load(SeqCst);
+        self.shared.advanced.load(SeqCst).then_some(generation)
     }
 
-    /// Stamps an event with the current switch generation and hands it to the words thread.
-    /// Call only when [`Self::wants_text`].
-    pub fn text(&self, mut event: TextEvent) {
-        let now = self.shared.advanced_toggles.load(Relaxed);
+    /// Hands an event to the words thread, stamped with `generation` from
+    /// [`Self::text_generation`] (taken before the event was captured).
+    pub fn text(&self, mut event: TextEvent, generation: u64) {
         match &mut event {
-            TextEvent::Key(s) => s.generation = now,
-            TextEvent::Click { generation } => *generation = now,
+            TextEvent::Key(s) => s.generation = generation,
+            TextEvent::Click { generation: g } => *g = generation,
         }
         if let Some(tx) = &self.text {
             let _ = tx.send(event);
@@ -193,8 +198,8 @@ impl Input {
     pub fn button(&self, button: MouseButton, down: bool) {
         let glow = glow_for_button(button);
         if down {
-            if self.wants_text() {
-                self.text(TextEvent::Click { generation: 0 });
+            if let Some(generation) = self.text_generation() {
+                self.text(TextEvent::Click { generation }, generation);
             }
             self.shared.counters.button(button);
             self.shared.press(glow);
