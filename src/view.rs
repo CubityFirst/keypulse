@@ -119,12 +119,7 @@ fn header(snap: &Snapshot, m: &Mono) -> El {
         .window_drag()
         .items_center()
         .gap(36.0)
-        .child(
-            col()
-                .gap(3.0)
-                .child(text("keypulse").font(BRAND).color(m.text))
-                .child(text("Counts only. Never what you type.").font(SMALL).color(m.dim)),
-        )
+        .child(text("keypulse").font(BRAND).color(m.text))
         .child(el().grow(1.0))
         .child(stat("stat/keys", "KEYS", group(snap.lifetime_keys), m))
         .child(stat("stat/clicks", "CLICKS", group(snap.lifetime_clicks), m))
