@@ -803,7 +803,7 @@ function profilePanel(
 	</section>`;
 }
 
-const HEATMAP_FLOOR = 10_000;
+const HEATMAP_FLOOR = 2_000;
 
 /** The public /@handle page. Rendered without a session so every viewer gets the same page. */
 export function publicProfile(handle: string, level: "counts" | "heatmap", p: PublicProfile): Raw {

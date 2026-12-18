@@ -466,6 +466,12 @@ describe("public profiles", () => {
 	const YESTERDAY = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 	const TODAY = new Date().toISOString().slice(0, 10);
 
+	// Splits a key total across three keys; KeyQ is 4,321 whenever the total allows.
+	const spread = (total: number) => {
+		const q = Math.min(4321, Math.round(total * 0.1));
+		return { KeyE: Math.round(total * 0.6), KeyQ: q, Space: Math.round(total * 0.4) - q };
+	};
+
 	async function makeUser(
 		sub: string,
 		opts: { handle?: string; visibility?: string; keys?: number } = {},
@@ -489,14 +495,7 @@ describe("public profiles", () => {
 			).bind(sub, TODAY),
 			env.DB.prepare(
 				"INSERT INTO key_totals (user_sub, device_id, code, count) SELECT ?1, 'dev-1', j.key, j.value FROM json_each(?2) j WHERE true",
-			).bind(
-				sub,
-				JSON.stringify({
-					KeyE: Math.round((opts.keys ?? 50_000) * 0.6),
-					KeyQ: 4321,
-					Space: Math.round((opts.keys ?? 50_000) * 0.4) - 4321,
-				}),
-			),
+			).bind(sub, JSON.stringify(spread(opts.keys ?? 50_000))),
 		]);
 		const headers = (extra: Record<string, string> = {}) => ({
 			Cookie: `__Host-kp_session=${cookie}`,
@@ -579,11 +578,16 @@ describe("public profiles", () => {
 			expect(m[1]).toMatch(/^\d\.\d{1,2}$/);
 	});
 
-	it("hides the heatmap below the data floor", async () => {
-		await makeUser("pub-tiny", { handle: "tiny", visibility: "heatmap", keys: 9_000 });
+	it("hides the heatmap below the 2,000-key floor", async () => {
+		await makeUser("pub-tiny", { handle: "tiny", visibility: "heatmap", keys: 1_999 });
 		const body = await (await view("tiny")).text();
 		expect(body).toContain("Not enough data yet");
 		expect(body).not.toContain('class="kb"');
+
+		await makeUser("pub-floor", { handle: "at_floor", visibility: "heatmap", keys: 2_000 });
+		const atFloor = await (await view("at_floor")).text();
+		expect(atFloor).toContain('class="kb"');
+		expect(atFloor).not.toContain("Not enough data yet");
 	});
 
 	it("404s for suspended and disabled accounts", async () => {

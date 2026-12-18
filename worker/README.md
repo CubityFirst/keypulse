@@ -89,7 +89,7 @@ Rules:
 - **Handles:** must match `^[a-z0-9_]{3,30}$` and are stored lowercase. They are unique and looked up case-insensitively, and the page has `rel=canonical`. Some names are reserved. A handle can be renamed once per 24 h, and the old handle frees up straight away with no redirect.
 - **Going private** always succeeds, even if the handle field holds something invalid.
 - **Identical 404s:** private, unknown, invalid and not-in-good-standing handles all get the same 404, with `X-Robots-Tag: noindex, nofollow`. Good standing comes from `IDENTITY.getUser`, cached on the `users` row for 10 minutes. If that lookup fails, the page is a 404.
-- **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 10,000 keys. There are no counts, tooltips or tables in the markup.
+- **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 2,000 keys. There are no counts, tooltips or tables in the markup.
 - **Never public:** name, email, picture, device names, today's figures on their own (they're only in the all-time total), the timeline, and anything else on the dashboard.
 
 ## Heatmap display
