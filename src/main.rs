@@ -61,6 +61,8 @@ pub struct State {
     /// Who the token belongs to, and their picture once decoded.
     pub account: Option<store::Account>,
     pub avatar: Option<rune::Pixels>,
+    /// The pointer is over the account badge, so Privacy Mode shows the name and email.
+    pub identity_hovered: bool,
     pub settings_open: bool,
     /// Which settings tab shows in the header: Account, Pulse or General.
     pub settings_tab: SettingsTab,
@@ -96,6 +98,7 @@ impl State {
             word_pick: None,
             account: None,
             avatar: None,
+            identity_hovered: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
             setup: None,
@@ -172,6 +175,12 @@ impl State {
         self.shared.track_apps.store(on, Relaxed);
         self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
+
+    /// Turns Privacy Mode on or off straight away, and saves that setting alone.
+    pub fn set_privacy(&mut self, on: bool) {
+        self.config.privacy_mode = on;
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
+    }
 }
 
 fn trim_float(v: f64) -> String {
@@ -225,6 +234,7 @@ fn main() {
     let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("lit", view::scene_lit),
+            ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),

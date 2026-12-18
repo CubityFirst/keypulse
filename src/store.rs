@@ -35,6 +35,8 @@ pub struct Config {
     pub advanced_tracking: bool,
     /// Upload how many keys were pressed in each app (by executable name). Off by default.
     pub track_apps: bool,
+    /// Privacy Mode: blur the name and email in the footer until the pointer is over them.
+    pub privacy_mode: bool,
 }
 
 impl Default for Config {
@@ -49,6 +51,7 @@ impl Default for Config {
             push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
             advanced_tracking: false,
             track_apps: false,
+            privacy_mode: false,
         }
     }
 }

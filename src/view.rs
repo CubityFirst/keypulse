@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{
-    Color, Cx, El, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Tx, col, el, icon, oklch,
+    Color, Cx, El, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, icon, oklch,
     oklcha, row, text, text_input,
 };
 
@@ -148,7 +148,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(24.0)
                 .child(header(s, &m))
                 .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
-                .child(footer(s, &m)),
+                .child(footer(s, &m, cx.system_reduced_transparency())),
         )
 }
 
@@ -384,7 +384,8 @@ fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f3
         .child(text(label).font(KEY_FONT).color(m.glow_text))
 }
 
-fn footer(s: &State, m: &Mono) -> El {
+/// `solid`: the system asks for no transparency, so Privacy Mode covers instead of blurring.
+fn footer(s: &State, m: &Mono, solid: bool) -> El {
     let snap = &s.snapshot;
     let threshold = snap.threshold.max(1);
     let frac = (snap.pending_keys as f32 / threshold as f32).clamp(0.0, 1.0);
@@ -418,7 +419,7 @@ fn footer(s: &State, m: &Mono) -> El {
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(row().gap(28.0).items_center().child(account_badge(s, m)).child(progress))
+        .child(row().gap(28.0).items_center().child(account_badge(s, m, solid)).child(progress))
         .child(el().grow(1.0))
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
         .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
@@ -561,6 +562,7 @@ fn general_tab(s: &State, m: &Mono) -> El {
         .child(install_row(s, m))
         .child(advanced_row(s, m))
         .child(apps_row(s, m))
+        .child(privacy_row(s, m))
         .child(el().grow(1.0))
         .child(save_row(None, s, m))
 }
@@ -859,6 +861,32 @@ fn apps_row(s: &State, m: &Mono) -> El {
                 .child(text("Track which apps you type in").font(LABEL).color(m.text))
                 .child(
                     text("Uploads how many keys you press in each app, by program name (code.exe). Only you see it on the site.")
+                        .font(SMALL)
+                        .color(m.dim)
+                        .truncate(),
+                ),
+        )
+}
+
+/// The Privacy Mode switch, which applies straight away.
+fn privacy_row(s: &State, m: &Mono) -> El {
+    let on = s.config.privacy_mode;
+    row()
+        .key("settings/privacy")
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(switch("settings/privacy/switch", "Privacy mode", on, m, |s: &mut State| {
+            let on = !s.config.privacy_mode;
+            s.set_privacy(on);
+        }))
+        .child(
+            col()
+                .gap(3.0)
+                .shrink()
+                .child(text("Privacy mode").font(LABEL).color(m.text))
+                .child(
+                    text("Blurs your name and email at the bottom left until you point at them, for screenshots and streams.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -1206,8 +1234,9 @@ fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl In
 }
 
 /// Bottom left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
-/// Settings), else a prompt that starts the browser sign-in.
-fn account_badge(s: &State, m: &Mono) -> El {
+/// Settings), else a prompt that starts the browser sign-in. Privacy Mode blurs the name and email
+/// until the pointer is over the badge.
+fn account_badge(s: &State, m: &Mono, solid: bool) -> El {
     let name = s.account.as_ref().and_then(Account::display_name);
     let (title, subtitle, face) = match (name, s.has_token) {
         (Some(name), _) => {
@@ -1225,7 +1254,18 @@ fn account_badge(s: &State, m: &Mono) -> El {
     if !subtitle.is_empty() {
         words = words.child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
     }
-    let badge = row().key("account").gap(10.0).items_center().child(face).child(words);
+    let private = s.config.privacy_mode && name.is_some();
+    if private && !s.identity_hovered {
+        words = words.child(privacy_veil(m, solid));
+    }
+    // Tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
+    let badge = row()
+        .key("account")
+        .gap(10.0)
+        .items_center()
+        .on_hover_change(|s: &mut State, inside, _| s.identity_hovered = inside)
+        .child(face)
+        .child(words);
     if s.has_token {
         let help = match name {
             Some(name) => format!("Signed in to keypulse.cubityfir.st as {name}"),
@@ -1239,6 +1279,18 @@ fn account_badge(s: &State, m: &Mono) -> El {
         let label = if s.sign_in.is_some() { "Cancel sign-in" } else { "Sign in" };
         badge.child(button("account/sign-in", label, m, sign_in))
     }
+}
+
+/// Laid over the name and email in Privacy Mode: frosted glass, or a plain cover when the system
+/// asks for no transparency (the blur would be skipped and leave the text showing). It appears
+/// at once, so the name never shows while it fades in, and fades out when the pointer reveals it.
+fn privacy_veil(m: &Mono, solid: bool) -> El {
+    let veil = el()
+        .key("account/veil")
+        .pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0))
+        .radius(8.0)
+        .transition(Transition::asymmetric(Transition::none(), Transition::opacity()));
+    if solid { veil.fill(m.key).border(1.0, m.edge) } else { veil.backdrop_blur(6.0) }
 }
 
 /// A round profile picture, the name's initials, or a person outline.
@@ -1349,6 +1401,11 @@ pub fn scene_lit(s: &mut State) {
     };
     s.has_token = true;
     s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+}
+
+pub fn scene_privacy(s: &mut State) {
+    scene_lit(s);
+    s.config.privacy_mode = true;
 }
 
 pub fn scene_settings(s: &mut State) {
@@ -1608,6 +1665,34 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.state.settings_open, "pressing the account opens Settings");
         assert_eq!(rt.state.settings_tab, SettingsTab::Account);
+    }
+
+    #[test]
+    fn privacy_mode_blurs_the_account_until_hovered() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::General);
+        rt.frame(0.0);
+        assert!(rt.find("account/veil").is_none(), "off by default");
+        press(&mut rt, "settings/privacy/switch");
+        assert!(rt.state.config.privacy_mode);
+        assert!(rt.find("account/veil").is_some());
+
+        let (x, y) = rt.find("account/detail").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.identity_hovered);
+        rt.frame(1.0); // past the fade
+        assert!(rt.find("account/veil").is_none(), "pointing at it shows who it is");
+        let (x, y) = rt.find("settings/privacy/switch").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 + 1.0 / 60.0);
+        assert!(rt.find("account/veil").is_some(), "and moving away hides it again");
+
+        press(&mut rt, "settings/privacy/switch");
+        assert!(!rt.state.config.privacy_mode);
+        assert!(rt.find("account/veil").is_none());
     }
 
     #[test]
