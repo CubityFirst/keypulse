@@ -48,7 +48,7 @@ static HANDOVER: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
 /// What Rune registers: the Start menu shortcut, the Settings › Apps entry and the AppUserModelID.
 #[cfg(windows)]
-fn product() -> rune_update::win_install::ProductSpec {
+pub fn product() -> rune_update::win_install::ProductSpec {
     rune_update::win_install::ProductSpec::new("keypulse", APP_ID, "keypulse.exe", env!("CARGO_PKG_VERSION"))
         .with_scheme("") // No URL scheme: sign-in uses a loopback redirect.
         .with_homepage("https://keypulse.cubityfir.st")
@@ -94,7 +94,10 @@ pub fn run_if_asked() {}
 /// Quits this copy when an uninstall asks it to (`run_if_asked`), so it saves first.
 #[cfg(windows)]
 pub fn quit_when_uninstalled(app: rune::AppHandle<crate::State>) {
-    quit_event::wait_then(move || app.quit());
+    quit_event::wait_then(move || {
+        crate::update::uninstalling(); // Quitting for an uninstall mustn't install an update.
+        app.quit();
+    });
 }
 
 #[cfg(not(windows))]

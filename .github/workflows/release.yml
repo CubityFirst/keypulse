@@ -3,6 +3,11 @@ name: Release
 # Builds the Windows app and attaches it to the GitHub release whenever a release is published.
 # Run it by hand (Actions → Release → Run workflow) to build without publishing; the exe is then
 # kept as a workflow artifact instead.
+#
+# A full release also gets what the in-app updater (src/update.rs) reads: a zip of keypulse.exe and
+# `latest.json`, signed with the KEYPULSE_UPDATE_SIGNING_KEY repository secret. The installed copy
+# reads `latest.json` from the latest release, so it's uploaded last, once the zip it points at is
+# there. Pre-releases skip both: the latest release never points at one.
 on:
   release:
     types: [published]
@@ -16,12 +21,27 @@ jobs:
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
+      TAG: ${{ github.event.release.tag_name }}
+      # The updater offers a release only when it's newer than the version keypulse was built as.
+      SIGN: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
     steps:
       - uses: actions/checkout@v4
 
       # rustup reads rust-toolchain.toml (Rune needs its pinned version) and installs it.
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
+
+      # The updater compares the version built in (Cargo.toml) with the one in `latest.json` (the
+      # tag): if they differ, installed copies would update again and again, or never.
+      - name: Check the tag matches Cargo.toml
+        if: github.event_name == 'release'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ($env:TAG -ne "v$version") {
+            Write-Error "Tag $env:TAG doesn't match Cargo.toml's version $version; tag v$version, or bump the version first."
+            exit 1
+          }
 
       - uses: Swatinem/rust-cache@v2
 
@@ -35,16 +55,53 @@ jobs:
         id: package
         shell: pwsh
         run: |
-          $version = if ("${{ github.event_name }}" -eq "release") { "${{ github.event.release.tag_name }}" } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
+          $version = if ("${{ github.event_name }}" -eq "release") { $env:TAG } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
           $exe = "keypulse-$version-windows-x64.exe"
+          $zip = "keypulse-$version-windows-x64.zip"
           Copy-Item target/release/keypulse.exe $exe
+          # The updater takes a zip with keypulse.exe at its root; it won't run a bare exe.
+          Compress-Archive -Path target/release/keypulse.exe -DestinationPath $zip
           "exe=$exe" >> $env:GITHUB_OUTPUT
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      # Rune's signing tool, from the same revision as the app's rune-update.
+      - name: Sign latest.json
+        if: env.SIGN == 'true'
+        shell: pwsh
+        env:
+          KEYPULSE_UPDATE_SIGNING_KEY: ${{ secrets.KEYPULSE_UPDATE_SIGNING_KEY }}
+          ZIP: ${{ steps.package.outputs.zip }}
+        run: |
+          if (-not $env:KEYPULSE_UPDATE_SIGNING_KEY) {
+            Write-Error "The KEYPULSE_UPDATE_SIGNING_KEY secret isn't set, so installed copies can't update to this release."
+            exit 1
+          }
+          $rev = [regex]::Match((Get-Content Cargo.toml -Raw), 'rune-update = \{[^}]*rev = "([0-9a-f]{40})"').Groups[1].Value
+          if (-not $rev) { Write-Error "Couldn't find rune-update's revision in Cargo.toml."; exit 1 }
+          cargo install --git https://github.com/anomalyco/rune --rev $rev rune-update --features manifest-sign --bin rune-update-sign --root signer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = $env:TAG.Substring(1)
+          # Installed copies refuse a manifest whose sequence is lower than one they've seen, so it
+          # rises with the version: 1.2.3 is 1002003.
+          $parts = $version.Split('.') | ForEach-Object { [int64]$_ }
+          $sequence = $parts[0] * 1000000 + $parts[1] * 1000 + $parts[2]
+          $url = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$env:ZIP"
+          ./signer/bin/rune-update-sign manifest --app keypulse --artifact desktop --channel stable `
+            --version $version --sequence $sequence --target "windows-x64=$env:ZIP@$url" `
+            --key-env KEYPULSE_UPDATE_SIGNING_KEY --out latest.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Attach to release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.package.outputs.exe }}" --clobber
+        run: gh release upload "$env:TAG" "${{ steps.package.outputs.exe }}" "${{ steps.package.outputs.zip }}" --clobber
+
+      - name: Attach latest.json
+        if: env.SIGN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$env:TAG" latest.json --clobber
 
       - name: Keep as artifact
         if: github.event_name == 'workflow_dispatch'

@@ -14,6 +14,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Click and hover heatmaps** for every display, laid out the way your monitors are arranged. They're saved in `heatmap.json` and never uploaded; **Clear heatmaps** on the heatmap page resets them.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
 - **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
+- **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when keypulse quits. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
 - **App tracking** (opt-in): keypresses per program (`code.exe`, …), shown only to you on the site.
@@ -36,9 +37,13 @@ cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: li
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
 
+## Releasing
+
+Bump `version` in `Cargo.toml`, then publish a release tagged `v` plus that version (`v0.2.0`). The Release workflow refuses a tag that doesn't match, builds, and attaches the exe, a zip of it and `latest.json`, which installed copies read to update. It signs `latest.json` with the `KEYPULSE_UPDATE_SIGNING_KEY` repository secret, made with Rune's `rune-update-sign keygen`; the public half is `PUBLIC_KEY` in `src/update.rs`. Pre-releases get no `latest.json`.
+
 ## Data
 
-Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), and the cached account in `account.json` / `avatar.bin`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
+Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), and the cached account in `account.json` / `avatar.bin`, and the updater's state in `update.json`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
 
 The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented in [`worker/README.md`](worker/README.md).
 
@@ -55,6 +60,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | `src/account.rs` | `GET /v1/me` and the profile picture. |
 | `src/connect.rs` | Sign in with cubityfir.st. |
 | `src/install.rs` | Installing, Start with Windows and uninstalling. |
+| `src/update.rs` | Updating the installed copy from GitHub releases. |
 | `src/store.rs` | Config, state and the credential store. |
 | `src/view.rs` | The UI. |
 | `worker/` | The Cloudflare Worker (site and ingest). |

@@ -21,6 +21,7 @@ mod keyboard;
 mod stats;
 mod store;
 mod sync;
+mod update;
 mod view;
 mod words;
 
@@ -70,6 +71,8 @@ pub struct State {
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
     pub installed: bool,
+    /// Checks GitHub releases for a newer keypulse; only runs in the installed copy.
+    pub updater: update::Updater,
     pub start_with_windows: rune::LoginItemStatus,
     /// A Danger zone button pressed once; the next press clears that data.
     pub confirm_clear: Option<Danger>,
@@ -103,6 +106,7 @@ impl State {
             settings_tab: SettingsTab::default(),
             setup: None,
             installed: false,
+            updater: update::Updater::default(),
             start_with_windows: rune::LoginItemStatus::Disabled,
             confirm_clear: None,
             settings_message: None,
@@ -189,6 +193,7 @@ fn trim_float(v: f64) -> String {
 }
 
 fn main() {
+    update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
     install::run_if_asked(); // `--uninstall`: exits when done.
     let headless = rune::is_headless();
     if !headless {
@@ -248,7 +253,8 @@ fn main() {
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
     })
-    .titlebar(Titlebar::new(view::TITLEBAR_H));
+    .titlebar(Titlebar::new(view::TITLEBAR_H))
+    .on_quit(|s, _| s.updater.quitting()); // Installs a downloaded update on the way out.
     let handle = app.handle();
 
     let (command_tx, command_rx) = mpsc::channel();
@@ -277,12 +283,16 @@ fn main() {
 
     let commands = (!headless).then(|| command_tx.clone());
     let word_commands = (!headless).then(|| words_tx.clone());
+    let update_handle = handle.clone();
     app.init(move || {
         let mut state = State::new(shared, config, snapshot, commands);
         state.installed = installed;
         state.setup = offer_install.then(install::Prompt::default);
         state.start_with_windows = install::start_with_windows();
         state.word_commands = word_commands;
+        if !headless {
+            state.updater = update::start(update_handle);
+        }
         state
     })
     .run();
