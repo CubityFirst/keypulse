@@ -384,6 +384,7 @@ impl Engine {
     fn reset_totals(&mut self) {
         self.seal(SealReason::Manual);
         self.saved.lifetime = Default::default();
+        self.days.clear(); // or a week could add up to more than all time
         self.save();
     }
 

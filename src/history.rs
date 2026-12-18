@@ -120,6 +120,14 @@ impl DayLog {
         }
     }
 
+    /// Forgets every day's counts (resetting the lifetime totals). Call after sealing, so the
+    /// counters start from zero too.
+    pub fn clear(&mut self) {
+        self.past = Arc::default();
+        self.current = Tally::default();
+        self.unsaved = true;
+    }
+
     /// Takes the unsaved flag: `true` if anything changed since the last call.
     pub fn take_unsaved(&mut self) -> bool {
         std::mem::take(&mut self.unsaved)
@@ -331,6 +339,12 @@ mod tests {
         assert_eq!(log.view(Tally::default()).current.keys["KeyA"], 7);
         assert!(log.take_unsaved());
         assert!(!log.take_unsaved());
+
+        log.clear();
+        assert!(log.take_unsaved());
+        let view = log.view(Tally::default());
+        assert!(view.past.is_empty() && view.current.is_empty());
+        assert!(log.to_saved().days.is_empty());
     }
 
     #[test]

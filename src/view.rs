@@ -754,7 +754,7 @@ impl Danger {
 
     fn detail(self) -> &'static str {
         match self {
-            Danger::Totals => "Zeroes the keys, clicks, scroll and travel above. Counts not yet pushed still upload.",
+            Danger::Totals => "Zeroes the totals above and the keyboard heatmap. Counts not yet pushed still upload.",
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
