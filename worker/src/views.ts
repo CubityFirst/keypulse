@@ -6,6 +6,8 @@ import {
 	SHAPES,
 	type KeyCap,
 	type KeyboardLayout,
+	type Legend,
+	type Shape,
 	board,
 } from "./keyboard.ts";
 import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
@@ -1002,13 +1004,24 @@ function profilePanel(
 						</select></label
 					>
 				</div>
-				<div class="kb-preview">
-					${keyboardSvg(new Map(), { decorative: true, layout: profile.layout })}
+				<div class="kb-preview" data-kb-preview data-legends="${JSON.stringify(legendLabels())}">
+					${Object.keys(SHAPES).map(
+						(shape) =>
+							html`<div
+								data-shape="${shape}"
+								${shape === profile.layout.shape ? "" : raw("hidden")}
+							>
+								${keyboardSvg(new Map(), {
+									decorative: true,
+									layout: { shape: shape as Shape, legend: profile.layout.legend },
+								})}
+							</div>`,
+					)}
 				</div>
 				<span class="hint"
-					>How your heatmap is drawn, on your dashboard and your public page. The preview shows the
-					saved layout. keypulse counts physical keys, so this redraws your existing data without
-					changing what's recorded.</span
+					>How your heatmap is drawn, on your dashboard and your public page. The preview follows
+					your picks; Save to apply them. keypulse counts physical keys, so this redraws your
+					existing data without changing what's recorded.</span
 				>
 			</fieldset>
 			<p class="hint">
@@ -1019,6 +1032,20 @@ function profilePanel(
 			<div class="row"><button class="btn primary" type="submit">Save</button></div>
 		</form>
 	</section>`;
+}
+
+/** Key labels by legend, then ANSI or ISO, then code, so app.js can relabel the account preview live. */
+function legendLabels(): Record<string, Record<string, Record<string, string>>> {
+	const out: Record<string, Record<string, Record<string, string>>> = {};
+	for (const legend of Object.keys(LEGENDS) as Legend[]) {
+		out[legend] = {};
+		// Some codes differ by shape: Backslash is "\" on ANSI but "#" on ISO.
+		for (const shape of ["ansi", "iso"] as const)
+			out[legend][shape] = Object.fromEntries(
+				board({ shape, legend }).caps.map((cap) => [cap.code, cap.label]),
+			);
+	}
+	return out;
 }
 
 const HEATMAP_FLOOR = 2_000;

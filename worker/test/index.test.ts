@@ -763,6 +763,24 @@ describe("public profiles", () => {
 		).text();
 		expect(account).toMatch(/<option\s+value="iso_split"\s+selected\s*>/);
 		expect(account).toMatch(/<option\s+value="dvorak"\s+selected\s*>/);
+		// The preview carries every shape (only the saved one visible) and every legend's labels,
+		// so app.js can follow the pickers before Save.
+		expect(account).toMatch(/data-shape="iso_split"\s*>/);
+		for (const shape of ["ansi", "iso", "ansi_split"])
+			expect(account).toMatch(new RegExp(`data-shape="${shape}"\\s+hidden`));
+		const legends = JSON.parse(
+			account
+				.match(/data-legends="([^"]*)"/)![1]
+				.replaceAll("&quot;", '"')
+				.replaceAll("&amp;", "&")
+				.replaceAll("&#39;", "'")
+				.replaceAll("&lt;", "<")
+				.replaceAll("&gt;", ">"),
+		);
+		expect(legends.colemak.ansi.KeyE).toBe("F");
+		expect(legends.azerty.iso.IntlBackslash).toBe("<");
+		expect(legends.qwerty.ansi.Backslash).toBe("\\");
+		expect(legends.qwerty.iso.Backslash).toBe("#");
 
 		// Unknown values are refused without touching anything; a form without the fields keeps them.
 		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_shape: "hhkb" });
