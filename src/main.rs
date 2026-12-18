@@ -5,7 +5,8 @@
 //! With Advanced Tracking turned on in Settings, it also counts the words, phrases and
 //! sentences you type, which stay on this computer ([`words`]).
 //!
-//! It also keeps click and hover heatmaps for each display, which stay on this computer too.
+//! It also keeps click and hover heatmaps for each display, and counts per day for the keyboard
+//! heatmap's date ranges, which stay on this computer too.
 //!
 //! Closing the window keeps counting in the tray; quit from the tray menu.
 
@@ -15,6 +16,7 @@
 mod account;
 mod connect;
 mod heatmap;
+mod history;
 mod input;
 mod install;
 mod keyboard;
@@ -34,6 +36,7 @@ use std::time::Duration;
 use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::heatmap::{HeatView, Heatmap};
+use crate::history::{DayLog, DaysView, Range};
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
@@ -55,6 +58,13 @@ pub struct State {
     /// The keyboard, one of the heatmaps, or the Words page.
     pub page: Page,
     pub heat: HeatView,
+    /// Counts per day, for the keyboard heatmap.
+    pub days: DaysView,
+    /// Which days the keyboard heatmap covers.
+    pub range: Range,
+    /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
+    pub range_from: TextEdit,
+    pub range_to: TextEdit,
     /// What Advanced Tracking has counted.
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
@@ -64,9 +74,13 @@ pub struct State {
     pub avatar: Option<rune::Pixels>,
     /// The pointer is over the account badge, so Privacy Mode shows the name and email.
     pub identity_hovered: bool,
+    /// The pointer is over "Signed in as …" on the Account tab, so Privacy Mode shows it.
+    pub signed_in_hovered: bool,
     pub settings_open: bool,
     /// Which settings tab shows in the header: Account, Pulse or General.
     pub settings_tab: SettingsTab,
+    /// Whether the Account tab shows the upload token and ingest URL.
+    pub advanced_setup: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
@@ -97,13 +111,19 @@ impl State {
             has_token: false,
             page: Page::default(),
             heat: HeatView::default(),
+            days: DaysView { today: history::today(), ..DaysView::default() },
+            range: Range::default(),
+            range_from: TextEdit::new(""),
+            range_to: TextEdit::new(""),
             words: WordView::default(),
             word_pick: None,
             account: None,
             avatar: None,
             identity_hovered: false,
+            signed_in_hovered: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            advanced_setup: false,
             setup: None,
             installed: false,
             updater: update::Updater::default(),
@@ -138,7 +158,7 @@ impl State {
     /// Refills the Pulse tab: how many keys, or how many hours, between pushes.
     pub fn reset_pulse_form(&mut self, config: &Config) {
         self.every_keys = TextEdit::new(config.push_every_keys.to_string());
-        self.every_hours = TextEdit::new(trim_float(config.push_every_hours));
+        self.every_hours = TextEdit::new(config.push_every_hours.to_string());
     }
 
     /// Opens settings on `tab`.
@@ -187,10 +207,6 @@ impl State {
     }
 }
 
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
 
 fn main() {
     update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
@@ -239,8 +255,11 @@ fn main() {
     let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("lit", view::scene_lit),
+            ("custom-range", view::scene_custom_range),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
+            ("settings-advanced", view::scene_settings_advanced),
+            ("settings-privacy", view::scene_settings_privacy),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
             ("settings-danger", view::scene_settings_danger),
@@ -249,6 +268,8 @@ fn main() {
             ("words-off", view::scene_words_off),
             ("clicks", view::scene_clicks),
             ("hover", view::scene_hover),
+            ("setup", view::scene_setup),
+            ("setup-options", view::scene_setup_options),
         ],
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
@@ -267,7 +288,8 @@ fn main() {
             eprintln!("keypulse: {err}");
         }
         let heat = Heatmap::new(store.load_heat());
-        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx);
+        let days = DayLog::new(store.load_days(), saved.pending.clone(), history::today());
+        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx, days);
         words::spawn(shared.clone(), store.clone(), handle.clone(), text_rx, words_rx);
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {

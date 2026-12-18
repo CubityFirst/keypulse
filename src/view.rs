@@ -1,6 +1,7 @@
-//! The window: lifetime stats, a keyboard and mouse whose keys glow as they're pressed, click
-//! and hover heatmaps of every display, the words page (Advanced Tracking), the push status, and
-//! settings. Under `rune dev`, function-body edits here hot-patch live.
+//! The window: lifetime stats, a keyboard and mouse shaded by how much each key was used over a
+//! picked range of days and glowing as they're pressed, click and hover heatmaps of every
+//! display, the words page (Advanced Tracking), the push status, and settings. Under `rune dev`,
+//! function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
 //! without rebuilding this view. Heatmap images are `Pixels` the sync thread redraws in place.
@@ -17,8 +18,10 @@ use crate::State;
 use crate::account;
 use crate::connect;
 use crate::heatmap::{self, HeatView};
+use crate::history::{self, Day, DaysView, Range};
 use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
+use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
 use crate::update;
@@ -27,6 +30,9 @@ use crate::words::{self, WordView};
 /// One key unit in points, and the gap between keys.
 const U: f32 = 40.0;
 const GAP: f32 = 4.0;
+/// Between the keyboard and the mouse, and the mouse's width.
+const DEVICES_GAP: f32 = 32.0;
+const MOUSE_W: f32 = 96.0;
 
 const KEY_FONT: TextStyle = TextStyle::new(10.5, 500.0);
 const SMALL: TextStyle = TextStyle::new(11.0, 500.0);
@@ -43,7 +49,7 @@ const DISPLAY_GAP: f32 = 6.0;
 /// What the window's body shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
-    /// The keyboard and mouse, lighting up as you press them.
+    /// The keyboard and mouse, shaded by use over a range of days and lighting up as you press them.
     #[default]
     Keys,
     /// Where buttons were pressed, on every display.
@@ -61,6 +67,7 @@ pub const TITLEBAR_H: f32 = 36.0;
 /// The monochrome palette.
 #[derive(Clone, Copy)]
 struct Mono {
+    dark: bool,
     bg: Color,
     key: Color,
     key_hover: Color,
@@ -78,6 +85,7 @@ impl Mono {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
+                dark,
                 bg: oklch(0.145, 0.0, 0.0),
                 key: oklch(0.19, 0.0, 0.0),
                 key_hover: oklch(0.22, 0.0, 0.0),
@@ -92,6 +100,7 @@ impl Mono {
             }
         } else {
             Self {
+                dark,
                 bg: oklch(0.975, 0.0, 0.0),
                 key: oklch(1.0, 0.0, 0.0),
                 key_hover: oklch(0.96, 0.0, 0.0),
@@ -106,6 +115,27 @@ impl Mono {
             }
         }
     }
+
+    /// Strongest heat, as the opacity of the shade laid over a key.
+    const HEAT_MAX: f32 = 0.6;
+
+    /// The shade laid over a key used `level` (0–1) as much as the busiest one: lighter in dark
+    /// mode, darker in light mode.
+    fn heat(&self, level: f32) -> Color {
+        let a = Self::HEAT_MAX * level.clamp(0.0, 1.0);
+        if self.dark { oklcha(1.0, 0.0, 0.0, a) } else { oklcha(0.0, 0.0, 0.0, a) }
+    }
+
+    /// Label ink that stays legible on a key shaded to `level`.
+    fn heat_ink(&self, level: f32) -> Color {
+        if level < 0.12 {
+            return self.label;
+        }
+        let a = Self::HEAT_MAX * level.min(1.0);
+        // Roughly how light the shaded key looks.
+        let lightness = if self.dark { 0.19 + 0.81 * a } else { 1.0 - a };
+        if lightness > 0.6 { oklch(0.18, 0.0, 0.0) } else { oklch(0.92, 0.0, 0.0) }
+    }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -113,13 +143,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(m.text);
     let body = match s.page {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
-        _ if s.settings_open => settings(s, &m),
-        Page::Keys => row()
-            .key("devices")
-            .gap(32.0)
-            .items_center()
-            .child(keyboard(s, &m))
-            .child(mouse(s, &m)),
+        _ if s.settings_open => settings(s, &m, cx.system_reduced_transparency()),
+        Page::Keys => keys_page(s, &m),
         Page::Clicks | Page::Hover => heatmap(s, &m),
         Page::Words => words_page(s, &m),
     };
@@ -131,26 +156,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .items_center()
         .window_drag()
         .child(text("keypulse").key("brand").font(BRAND).color(m.dim));
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(m.bg)
-        .child(titlebar)
-        .child(
-            col()
-                .key("content")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(28.0)
-                .pt(4.0)
-                .pb(28.0)
-                .gap(24.0)
-                .child(header(s, &m))
-                .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
-                .child(footer(s, &m, cx.system_reduced_transparency())),
-        )
+    let body = el().key("body").grow(1.0).min_h(0.0).center().child(body);
+    let content = col().key("content").w_full().grow(1.0).min_h(0.0).px(28.0).pt(4.0).pb(28.0).gap(24.0);
+    // The install offer stands alone: no tabs, counts, account or upload around it.
+    let content = if s.setup.is_some() {
+        content.child(body)
+    } else {
+        content.child(header(s, &m)).child(body).child(footer(s, &m, cx.system_reduced_transparency()))
+    };
+    col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content)
 }
 
 fn header(s: &State, m: &Mono) -> El {
@@ -169,10 +183,11 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard, the two heatmaps and the Words page or, while settings is open,
-/// between the settings tabs.
+/// Switches the body between the keyboard, the two heatmaps and the Words page, after a gear that opens
+/// settings. While settings is open it switches between the settings tabs, and the gear becomes a back
+/// arrow in the same spot.
 fn tabs(s: &State, m: &Mono) -> El {
-    let strip = row().key("tabs").role("tablist").gap(2.0);
+    let strip = row().key("tabs").role("tablist").gap(2.0).items_center();
     if s.settings_open {
         let settings_tab = |t: SettingsTab, key: &'static str, label: &'static str| {
             tab(key, label, s.settings_tab == t, m, move |s: &mut State| {
@@ -184,6 +199,8 @@ fn tabs(s: &State, m: &Mono) -> El {
             })
         };
         return strip
+            .child(icon_tab("settings/back", "Back", &ARROW_LEFT, m, close_settings))
+            .child(el().w(6.0))
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
             .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
@@ -191,10 +208,31 @@ fn tabs(s: &State, m: &Mono) -> El {
     }
     let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
     strip
+        .child(icon_tab("tab/settings", "Settings", &GEAR, m, |s: &mut State| {
+            s.settings_open = true;
+            s.settings_message = None;
+        }))
+        .child(el().w(6.0))
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
         .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
         .child(page_tab(Page::Hover, "tab/hover", "Hover"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
+}
+
+/// A tab-sized button showing only `glyph`, for leaving or entering settings from the tab strip.
+fn icon_tab<M>(key: &'static str, label: &'static str, glyph: &'static Icon, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(26.0, 26.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(icon(glyph, 14.0).color(m.dim))
 }
 
 /// One tab in a tab strip; `on` is the selected one.
@@ -225,13 +263,59 @@ fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
         .child(text(value).font(STAT.mono()).color(m.text))
 }
 
-fn keyboard(s: &State, m: &Mono) -> El {
+/// The Keys page: the keyboard and mouse shaded by use over the picked range of days, and the
+/// range picker centred under them. A custom date that isn't a real date shades nothing.
+fn keys_page(s: &State, m: &Mono) -> El {
+    let used = picked_span(s).map(|span| s.days.tally(span)).unwrap_or_default();
+    col()
+        .key("keys-page")
+        .gap(18.0)
+        .items_center()
+        .child(
+            row()
+                .key("devices")
+                .gap(DEVICES_GAP)
+                .items_center()
+                .child(keyboard(s, &used, m))
+                .child(mouse(s, &used, m)),
+        )
+        .child(range_bar(s, m))
+}
+
+/// The picked range's first and last day (`None`: all time), or `Err` while a custom date
+/// isn't a real date.
+fn picked_span(s: &State) -> Result<Option<(Day, Day)>, ()> {
+    let custom = match s.range {
+        Range::Custom => match (history::parse(&s.range_from.text), history::parse(&s.range_to.text)) {
+            (Some(from), Some(to)) => (from, to),
+            _ => return Err(()),
+        },
+        _ => (0, 0),
+    };
+    Ok(s.range.span(s.days.today, custom))
+}
+
+/// How busy each of `counts` is next to the busiest, from 0 to 1, on a square-root curve so
+/// quieter keys still show (the site's default scale).
+fn heat_levels(counts: &[u64]) -> Vec<f32> {
+    let most = counts.iter().copied().max().unwrap_or(0);
+    counts.iter().map(|&n| if most == 0 { 0.0 } else { (n as f32 / most as f32).sqrt() }).collect()
+}
+
+fn presses(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", group(n), if n == 1 { one } else { many })
+}
+
+fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
     let mut board = el()
         .key("keyboard")
         .role("group")
         .label("Keyboard")
         .size(WIDTH_U * U - GAP, HEIGHT_U * U - GAP);
+    let counts: Vec<u64> = KEYS.iter().map(|key| used.keys.get(key.code).copied().unwrap_or(0)).collect();
+    let levels = heat_levels(&counts);
     for (i, key) in KEYS.iter().enumerate() {
+        let name = if key.label.is_empty() { key.code } else { key.label };
         board = board.child(glowing(
             format!("key/{}", key.code),
             (key.x * U, key.y * U),
@@ -239,14 +323,20 @@ fn keyboard(s: &State, m: &Mono) -> El {
             6.0,
             key.label,
             &s.shared.glows[i],
+            (levels[i], format!("{name}: {}", presses(counts[i], "press", "presses"))),
             m,
         ));
     }
     board
 }
 
-fn mouse(s: &State, m: &Mono) -> El {
+fn mouse(s: &State, used: &Tally, m: &Mono) -> El {
     let glow = |b: MouseButton| &s.shared.glows[glow_for_button(b)];
+    let u = &used.mouse;
+    // The buttons share a scale of their own: clicks are far fewer than keypresses.
+    let counts = [u.left, u.right, u.middle, u.back, u.forward];
+    let levels = heat_levels(&counts);
+    let heat = |b: MouseButton, name: &str| (levels[b as usize], format!("{name}: {}", presses(counts[b as usize], "click", "clicks")));
     col()
         .key("mouse-panel")
         .gap(12.0)
@@ -256,9 +346,9 @@ fn mouse(s: &State, m: &Mono) -> El {
                 .key("mouse")
                 .role("group")
                 .label("Mouse")
-                .size(96.0, 160.0)
-                .child(glowing("mouse/left".into(), (0.0, 0.0), (45.0, 66.0), 12.0, "L", glow(MouseButton::Left), m))
-                .child(glowing("mouse/right".into(), (51.0, 0.0), (45.0, 66.0), 12.0, "R", glow(MouseButton::Right), m))
+                .size(MOUSE_W, 160.0)
+                .child(glowing("mouse/left".into(), (0.0, 0.0), (45.0, 66.0), 12.0, "L", glow(MouseButton::Left), heat(MouseButton::Left, "Left button"), m))
+                .child(glowing("mouse/right".into(), (51.0, 0.0), (45.0, 66.0), 12.0, "R", glow(MouseButton::Right), heat(MouseButton::Right, "Right button"), m))
                 .child(
                     el()
                         .key("mouse/body")
@@ -268,15 +358,69 @@ fn mouse(s: &State, m: &Mono) -> El {
                         .fill(m.key)
                         .border(1.0, m.edge),
                 )
-                .child(glowing("mouse/forward".into(), (8.0, 84.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Forward), m))
-                .child(glowing("mouse/back".into(), (8.0, 114.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Back), m))
+                .child(glowing("mouse/forward".into(), (8.0, 84.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Forward), heat(MouseButton::Forward, "Forward button"), m))
+                .child(glowing("mouse/back".into(), (8.0, 114.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Back), heat(MouseButton::Back, "Back button"), m))
                 // The wheel lights for a middle click and flashes as it scrolls.
                 .child(
-                    glowing("mouse/middle".into(), (40.0, 14.0), (16.0, 38.0), 8.0, "", glow(MouseButton::Middle), m)
-                        .child(glow_layer((16.0, 38.0), 8.0, "", &s.shared.glows[GLOW_WHEEL], m)),
+                    glowing("mouse/middle".into(), (40.0, 14.0), (16.0, 38.0), 8.0, "", glow(MouseButton::Middle), heat(MouseButton::Middle, "Middle button"), m)
+                        .child(glow_layer((16.0, 38.0), 8.0, "", &s.shared.glows[GLOW_WHEEL], m.glow_text, m)),
                 ),
         )
         .child(text("MOUSE").font(SMALL).color(m.dim))
+}
+
+/// Picks the days the keyboard heatmap covers.
+fn range_bar(s: &State, m: &Mono) -> El {
+    let mut chips = row().key("range").role("tablist").label("Date range").gap(2.0);
+    for range in Range::EVERY {
+        chips = chips.child(tab(range_key(range), range.label(), s.range == range, m, move |s: &mut State| pick_range(s, range)));
+    }
+    let mut bar = row().key("range-bar").gap(12.0).items_center().child(chips);
+    if s.range == Range::Custom {
+        bar = bar
+            .child(date_input("range/from", "From", &s.range_from, m, |s: &mut State| &mut s.range_from))
+            .child(text("to").font(SMALL).color(m.dim))
+            .child(date_input("range/to", "To", &s.range_to, m, |s: &mut State| &mut s.range_to));
+    }
+    bar
+}
+
+fn range_key(range: Range) -> &'static str {
+    match range {
+        Range::Today => "range/today",
+        Range::Yesterday => "range/yesterday",
+        Range::Week => "range/week",
+        Range::Month => "range/month",
+        Range::AllTime => "range/all",
+        Range::Custom => "range/custom",
+    }
+}
+
+/// Picks a range. Custom starts on the last 7 days until other dates are typed.
+fn pick_range(s: &mut State, range: Range) {
+    s.range = range;
+    if range == Range::Custom && s.range_from.text.is_empty() && s.range_to.text.is_empty() {
+        s.range_from = TextEdit::new(history::format(s.days.today - 6));
+        s.range_to = TextEdit::new(history::format(s.days.today));
+    }
+}
+
+/// A small `YYYY-MM-DD` box for the Custom range.
+fn date_input(key: &'static str, label: &'static str, edit: &TextEdit, m: &Mono, bind: fn(&mut State) -> &mut TextEdit) -> El {
+    text_input(edit, SMALL.mono())
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key(key)
+        .label(label)
+        .placeholder("YYYY-MM-DD", m.label)
+        .color(m.text)
+        .w(92.0)
+        .h(26.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .on_edit(bind)
 }
 
 /// Every display, laid out as they're arranged, with the click or hover heatmap drawn over it.
@@ -357,22 +501,28 @@ fn desktop_bounds(heat: &HeatView) -> Option<[i32; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
-/// A key-like element with a glow layer that fades in on press and gently out on release.
-fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, m: &Mono) -> El {
+/// A key-like element shaded by `heat` (how busy it was, 0–1, and its tooltip), with a glow
+/// layer that fades in on press and gently out on release.
+#[allow(clippy::too_many_arguments)]
+fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
+    let (level, help) = heat;
     el()
         .key(key)
         .label(if label.is_empty() { "key" } else { label })
+        .help(help)
         .absolute(at.0, at.1)
         .size(size.0, size.1)
         .radius(radius)
         .fill(m.key)
         .border(1.0, m.edge)
         .center()
-        .child(text(label).font(KEY_FONT).color(m.label))
-        .child(glow_layer(size, radius, label, glow, m))
+        .child(el().absolute(0.0, 0.0).size(size.0, size.1).radius(radius).fill(m.heat(level)))
+        .child(text(label).font(KEY_FONT).color(m.heat_ink(level)))
+        .child(glow_layer(size, radius, label, glow, if level < 0.12 { m.glow_text } else { m.heat_ink(level) }, m))
 }
 
-fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, m: &Mono) -> El {
+/// `ink` is the label's colour while lit: brighter than at rest, unless the key is shaded.
+fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, ink: Color, m: &Mono) -> El {
     el()
         .absolute(0.0, 0.0)
         .size(size.0, size.1)
@@ -382,7 +532,7 @@ fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f3
         .center()
         .opacity(glow.get())
         .live_opacity(glow.smooth(Spring::new(0.06, 0.0)).rest(Spring::new(0.85, 0.0)))
-        .child(text(label).font(KEY_FONT).color(m.glow_text))
+        .child(text(label).font(KEY_FONT).color(ink))
 }
 
 /// `solid`: the system asks for no transparency, so Privacy Mode covers instead of blurring.
@@ -414,29 +564,37 @@ fn footer(s: &State, m: &Mono, solid: bool) -> El {
         );
 
     let (status, status_color) = status_line(snap, m);
-    let (toggle, toggle_icon) = if s.settings_open { ("Close settings", &CLOSE) } else { ("Settings", &GEAR) };
     row()
         .key("footer")
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(row().gap(28.0).items_center().child(account_badge(s, m, solid)).child(progress))
+        .child(match account_badge(s, m, solid) {
+            Some(badge) => row().gap(28.0).items_center().child(badge).child(progress),
+            None => progress,
+        })
         .child(el().grow(1.0))
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
         .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
-        .child(icon_button("settings-toggle", toggle, toggle_icon, m, |s: &mut State| {
-            if s.settings_open {
-                close_settings(s);
-            } else {
-                s.settings_open = true;
-                s.settings_message = None;
-            }
-        }))
 }
 
-/// Leaves settings, discarding unsaved edits.
+/// Leaves settings, saving what was typed. A value that isn't valid keeps settings open on its
+/// tab, saying why.
 fn close_settings(s: &mut State) {
     if !s.settings_open {
+        return;
+    }
+    // Quietly, so a "Saved." never hides why settings stayed open. Account goes second, so its
+    // problem is the one shown when both have one.
+    let pulse_ok = commit_pulse(s, false);
+    let account_ok = commit_account(s, false);
+    if !account_ok {
+        s.settings_tab = SettingsTab::Account;
+        s.advanced_setup = true; // the ingest URL is in there
+        return;
+    }
+    if !pulse_ok {
+        s.settings_tab = SettingsTab::Pulse;
         return;
     }
     s.settings_open = false;
@@ -473,7 +631,8 @@ fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
 /// The settings tabs, picked in the header while settings is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
-    /// Signing in, the upload token, the device name and the ingest URL.
+    /// Who you're signed in as and the device name; the upload token and ingest URL under
+    /// "Advanced setup".
     #[default]
     Account,
     /// How often counts are pushed.
@@ -484,9 +643,10 @@ pub enum SettingsTab {
     Danger,
 }
 
-fn settings(s: &State, m: &Mono) -> El {
+/// `solid`: as for [`footer`].
+fn settings(s: &State, m: &Mono, solid: bool) -> El {
     let panel = match s.settings_tab {
-        SettingsTab::Account => account_tab(s, m),
+        SettingsTab::Account => account_tab(s, m, solid),
         SettingsTab::Pulse => pulse_tab(s, m),
         SettingsTab::General => general_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
@@ -495,7 +655,7 @@ fn settings(s: &State, m: &Mono) -> El {
 }
 
 /// Where counts go and who they belong to. Saves only these fields.
-fn account_tab(s: &State, m: &Mono) -> El {
+fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
     } else {
@@ -512,28 +672,82 @@ fn account_tab(s: &State, m: &Mono) -> El {
     } else {
         button("settings/sign-in", "Sign in with cubityfir.st", m, sign_in)
     };
-    panel("settings/account", "Account")
+    let mut tab = panel("settings/account", "Account")
+        .gap(12.0)
+        .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m, solid).grow(1.0)).child(account_button))
         .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_end()
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0))
-                .child(account_button),
+            field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, |s: &mut State| commit_account(s, true))
+                .w(320.0),
         )
-        .child(
+        .child(advanced_setup_toggle(s.advanced_setup, m));
+    if s.advanced_setup {
+        tab = tab.child(
             row()
+                .key("settings/advanced-setup")
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(1.0).flex_basis(0.0))
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token, |s: &mut State| commit_account(s, true)).grow(1.0).flex_basis(0.0))
                 .child(
-                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint)
-                        .grow(2.0)
+                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint, |s: &mut State| commit_account(s, true))
+                        .grow(1.0)
                         .flex_basis(0.0),
                 ),
-        )
-        .child(el().grow(1.0))
-        .child(save_row(Some(("settings/account/save", save_account)), s, m))
+        );
+    }
+    // Open, the fields fill the panel; closed, the message line sits at the bottom like the
+    // other tabs'.
+    if !s.advanced_setup {
+        tab = tab.child(el().grow(1.0));
+    }
+    tab.child(message_row(s, m))
+}
+
+/// Who the token belongs to, as one line: "Signed in as Ada Lovelace · ada@example.com".
+/// Privacy Mode blurs the name and email until the pointer is over them, like the footer's.
+fn signed_in_as(s: &State, m: &Mono, solid: bool) -> El {
+    let line = row().key("settings/signed-in").gap(6.0).items_center().min_w(0.0);
+    let Some(account) = s.account.as_ref().filter(|_| s.has_token) else {
+        let words = if s.has_token { "Connected with an upload token" } else { "Not signed in" };
+        return line.child(text(words).font(BODY).color(m.dim));
+    };
+    let Some(name) = account.display_name() else {
+        return line.child(text("Signed in").font(BODY).color(m.dim));
+    };
+    // Who, apart from the words around it, so it can be covered on its own. The hover is
+    // tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
+    let mut who = row()
+        .key("settings/signed-in/who")
+        .gap(6.0)
+        .items_center()
+        .min_w(0.0)
+        .on_hover_change(|s: &mut State, inside, _| s.signed_in_hovered = inside)
+        .child(text(name.to_owned()).key("settings/signed-in/name").font(LABEL).color(m.text).truncate());
+    // The email only when it isn't already the name shown.
+    if let Some(email) = account.email.as_deref().filter(|e| *e != name) {
+        who = who
+            .child(text("·").font(BODY).color(m.dim))
+            .child(text(email.to_owned()).key("settings/signed-in/email").font(BODY).color(m.dim).shrink().truncate());
+    }
+    if s.config.privacy_mode && !s.signed_in_hovered {
+        who = who.child(privacy_veil("settings/signed-in/veil", m, solid));
+    }
+    line.child(text("Signed in as").font(BODY).color(m.dim)).child(who.shrink())
+}
+
+/// "Advanced setup", which shows or hides the upload token and ingest URL.
+fn advanced_setup_toggle(open: bool, m: &Mono) -> El {
+    row()
+        .key("settings/advanced-setup/toggle")
+        .role("button")
+        .label("Advanced setup")
+        .expanded(open)
+        .focusable(true)
+        .h(20.0)
+        .gap(6.0)
+        .items_center()
+        .on_press(|s: &mut State| s.advanced_setup = !s.advanced_setup)
+        .child(icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(m.dim))
+        .child(text("Advanced setup").font(LABEL).color(m.dim))
 }
 
 /// How often keypulse pushes: after so many keys, or so many hours, whichever comes first.
@@ -549,15 +763,15 @@ fn pulse_tab(s: &State, m: &Mono) -> El {
             row()
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.0).flex_basis(0.0))
-                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0).flex_basis(0.0)),
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0))
+                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0)),
         )
         .child(text(next).key("settings/pulse/next").font(SMALL).color(m.dim))
         .child(el().grow(1.0))
-        .child(save_row(Some(("settings/pulse/save", save_pulse)), s, m))
+        .child(message_row(s, m))
 }
 
-/// Switches that apply as soon as they're flipped, so this tab has no Save.
+/// Switches that apply as soon as they're flipped.
 fn general_tab(s: &State, m: &Mono) -> El {
     panel("settings/general", "General")
         .child(install_row(s, m))
@@ -623,7 +837,7 @@ impl Danger {
 
     fn detail(self) -> &'static str {
         match self {
-            Danger::Totals => "Zeroes the keys, clicks, scroll and travel above. Counts not yet pushed still upload.",
+            Danger::Totals => "Zeroes the totals above and the keyboard heatmap. Counts not yet pushed still upload.",
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
@@ -712,19 +926,15 @@ fn clear(s: &mut State, danger: Danger) {
 /// The body of a settings tab. Every tab is as tall as the tallest, so switching doesn't move
 /// anything.
 fn panel(key: &'static str, title: &'static str) -> El {
-    col().key(key).role("tabpanel").label(title).w_full().h(200.0).gap(16.0)
+    col().key(key).role("tabpanel").label(title).w_full().h(236.0).gap(16.0)
 }
 
-/// A Save button's key and what it does.
-type Save = (&'static str, fn(&mut State));
-
-/// A tab's Save button, if it has one, and the latest settings message.
-fn save_row(save: Option<Save>, s: &State, m: &Mono) -> El {
-    let mut line = row().gap(12.0).items_center().h(32.0);
-    if let Some((key, on_save)) = save {
-        line = line.child(button(key, "Save", m, on_save));
-    }
-    line.child(text(s.settings_message.clone().unwrap_or_default()).key("settings/message").font(BODY).color(m.dim).shrink().truncate())
+/// The latest settings message: "Saved.", or why something wasn't.
+fn message_row(s: &State, m: &Mono) -> El {
+    row()
+        .items_center()
+        .h(32.0)
+        .child(text(s.settings_message.clone().unwrap_or_default()).key("settings/message").font(BODY).color(m.dim).shrink().truncate())
 }
 
 /// Start with Windows, and installing (or where to uninstall).
@@ -759,55 +969,71 @@ fn toggle_start_with_windows(s: &mut State) {
     }
 }
 
-/// The first-run offer: install for this user, or keep running from here.
+/// The first-run offer, in two steps: install for this user or keep running from here, then the
+/// shortcuts and starting with Windows.
 fn setup(prompt: &install::Prompt, m: &Mono) -> El {
-    let mut actions = row()
-        .gap(12.0)
-        .items_center()
-        .child(button("setup/install", "Install", m, install_now))
-        .child(button("setup/portable", "Keep portable", m, |s: &mut State| {
-            if s.commands.is_some() {
-                install::keep_portable();
+    let page = col().key("setup").w(560.0).gap(14.0);
+    let heading = |title: &'static str, body: &'static str| {
+        [text(title).font(STAT).color(m.text), text(body).w_full().wrap().font(BODY).color(m.dim)]
+    };
+    let set_step = |step: install::Step| {
+        move |s: &mut State| {
+            if let Some(p) = &mut s.setup {
+                p.step = step;
             }
-            s.setup = None;
-        }));
-    if let Some(err) = &prompt.error {
-        actions = actions.child(text(err.clone()).key("setup/error").font(BODY).color(m.text).shrink().truncate());
-    }
-    col()
-        .key("setup")
-        .w(560.0)
-        .gap(14.0)
-        .child(text("Install keypulse?").font(STAT).color(m.text))
-        .child(
-            text(
+        }
+    };
+    match prompt.step {
+        install::Step::Install => page
+            .children(heading(
+                "Install keypulse?",
                 "keypulse will copy itself to your Programs folder (%LOCALAPPDATA%\\Programs\\keypulse) and \
                  appear in Windows Settings › Apps, where you can uninstall it. It doesn't need admin \
                  rights, and your counts carry over.",
+            ))
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(button("setup/next", "Install…", m, set_step(install::Step::Options)))
+                    .child(button("setup/portable", "Keep portable", m, |s: &mut State| {
+                        if s.commands.is_some() {
+                            install::keep_portable();
+                        }
+                        s.setup = None;
+                    })),
             )
-            .w_full()
-            .wrap()
-            .font(BODY)
-            .color(m.dim),
-        )
-        .child(checkbox("setup/start-menu", "Add to Start menu", prompt.start_menu, m, |s: &mut State| {
-            if let Some(p) = &mut s.setup {
-                p.start_menu = !p.start_menu;
-            }
-        }))
-        .child(checkbox(
-            "setup/start-with-windows",
-            "Start with Windows, in the tray",
-            prompt.start_with_windows,
-            m,
-            |s: &mut State| {
-                if let Some(p) = &mut s.setup {
-                    p.start_with_windows = !p.start_with_windows;
+            .child(text("Keep portable runs it from where it is and won't ask again; Settings can install it later.").font(SMALL).color(m.label)),
+        install::Step::Options => {
+            let toggle = |pick: fn(&mut install::Prompt) -> &mut bool| {
+                move |s: &mut State| {
+                    if let Some(p) = &mut s.setup {
+                        let on = pick(p);
+                        *on = !*on;
+                    }
                 }
-            },
-        ))
-        .child(actions)
-        .child(text("Keep portable runs it from where it is and won't ask again; Settings can install it later.").font(SMALL).color(m.label))
+            };
+            let mut actions = row()
+                .gap(12.0)
+                .items_center()
+                .child(button("setup/back", "Back", m, set_step(install::Step::Install)))
+                .child(button("setup/install", "Install", m, install_now));
+            if let Some(err) = &prompt.error {
+                actions = actions.child(text(err.clone()).key("setup/error").font(BODY).color(m.text).shrink().truncate());
+            }
+            page.children(heading("Shortcuts and startup", "Where to find keypulse, and whether it starts when you sign in. You can change starting with Windows in Settings later."))
+                .child(checkbox("setup/start-menu", "Add to Start menu", prompt.start_menu, m, toggle(|p| &mut p.start_menu)))
+                .child(checkbox("setup/desktop", "Create a Desktop shortcut", prompt.desktop_shortcut, m, toggle(|p| &mut p.desktop_shortcut)))
+                .child(checkbox(
+                    "setup/start-with-windows",
+                    "Start with Windows, in the tray",
+                    prompt.start_with_windows,
+                    m,
+                    toggle(|p| &mut p.start_with_windows),
+                ))
+                .child(actions)
+        }
+    }
 }
 
 /// Installs, then quits so `main` can start the installed copy.
@@ -910,7 +1136,7 @@ fn privacy_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Privacy mode").font(LABEL).color(m.text))
                 .child(
-                    text("Blurs your name and email at the bottom left until you point at them, for screenshots and streams.")
+                    text("Blurs your name and email until you point at them, for screenshots and streams.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -1129,14 +1355,14 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
         s.settings_message = Some("Sign-in cancelled.".into());
         return;
     }
-    // Started from the header, Settings is closed: open it so a problem below can be read.
+    // Show a problem under Account, where it can be read.
     let fail = |s: &mut State, message: String| {
         s.open_settings(SettingsTab::Account);
         s.settings_message = Some(message);
     };
     let Some(commands) = s.commands.clone() else { return };
     let Some(endpoint) = s.config.endpoint_url() else {
-        fail(s, "Save a valid ingest URL first.".into());
+        fail(s, "Enter a valid ingest URL first.".into());
         return;
     };
     let flow = match connect::Flow::begin(endpoint, &s.config.device_name, &s.config.device_id) {
@@ -1172,42 +1398,69 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
     });
 }
 
-/// Saves the Account tab, leaving unsaved Pulse edits as typed.
-fn save_account(s: &mut State) {
-    let config = Config { endpoint: s.endpoint.text.trim().to_owned(), device_name: s.device_name.text.trim().to_owned(), ..s.config.clone() };
-    if !config.endpoint.is_empty() && config.endpoint_url().is_none() {
+/// Saves the Account tab if it changed, on Enter, on leaving a field, or on closing settings.
+/// `loud` says "Saving…" and then "Saved."; problems are always said.
+/// Leaves the Pulse tab's edits as typed.
+fn commit_account(s: &mut State, loud: bool) -> bool {
+    let device_name = s.device_name.text.trim().to_owned();
+    let endpoint = s.endpoint.text.trim().to_owned();
+    let url_ok = endpoint.is_empty() || Config { endpoint: endpoint.clone(), ..Config::default() }.endpoint_url().is_some();
+    if !url_ok {
         s.settings_message = Some("The URL must start with https:// (http:// only for localhost).".into());
-        return;
     }
-    let token = Some(s.token.text.trim().to_owned()).filter(|t| !t.is_empty());
+    // A bad URL stays as typed, and so does a token (it belongs to a server); the device name
+    // still saves.
+    let endpoint = if url_ok { endpoint } else { s.config.endpoint.clone() };
+    let token = Some(s.token.text.trim().to_owned()).filter(|t| url_ok && !t.is_empty());
+    if token.is_none() && endpoint == s.config.endpoint && device_name == s.config.device_name {
+        return url_ok; // Nothing changed, so leaving a field quietly does nothing.
+    }
     // A pasted token or another server replaces whatever a browser sign-in would bring back.
-    if (token.is_some() || config.endpoint != s.config.endpoint)
+    if (token.is_some() || endpoint != s.config.endpoint)
         && let Some(flow) = s.sign_in.take()
     {
         flow.store(true, Ordering::Relaxed);
     }
-    s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token, quiet: false });
-    s.reset_account_form(&config);
+    if url_ok && loud {
+        s.settings_message = Some("Saving…".into());
+    }
+    if token.is_some() {
+        s.token = TextEdit::new("");
+    }
+    let config = Config { endpoint, device_name, ..s.config.clone() };
+    s.send(Command::SaveSettings { config: config.clone(), token, quiet: !(url_ok && loud) });
     s.config = config;
+    url_ok
 }
 
-/// Saves the Pulse tab, leaving unsaved Account edits as typed.
-fn save_pulse(s: &mut State) {
-    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
-    let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
-        s.settings_message = Some("Keys must be a whole number above zero.".into());
-        return;
-    };
-    let Some(push_every_hours) = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h)) else {
-        s.settings_message = Some("Hours must be between 0.05 and 720.".into());
-        return;
-    };
+/// Saves the Pulse tab if it changed, like [`commit_account`]: each value on its own, so a bad
+/// one stays as typed without holding back the other. Leaves the Account tab's edits as typed.
+fn commit_pulse(s: &mut State, loud: bool) -> bool {
+    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "").parse::<u64>().ok().filter(|&n| n > 0);
+    let hours = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h));
+    let mut problems = Vec::new();
+    if keys.is_none() {
+        problems.push("Keys must be a whole number above zero.");
+    }
+    if hours.is_none() {
+        problems.push("Hours must be between 0.05 and 720.");
+    }
+    let ok = problems.is_empty();
+    if !ok {
+        s.settings_message = Some(problems.join(" "));
+    }
+    let push_every_keys = keys.unwrap_or(s.config.push_every_keys);
+    let push_every_hours = hours.unwrap_or(s.config.push_every_hours);
+    if push_every_keys == s.config.push_every_keys && push_every_hours == s.config.push_every_hours {
+        return ok;
+    }
+    if ok && loud {
+        s.settings_message = Some("Saving…".into());
+    }
     let config = Config { push_every_keys, push_every_hours, ..s.config.clone() };
-    s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: false });
-    s.reset_pulse_form(&config);
+    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: !(ok && loud) });
     s.config = config;
+    ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1219,6 +1472,7 @@ fn field(
     secret: bool,
     m: &Mono,
     bind: fn(&mut State) -> &mut TextEdit,
+    commit: fn(&mut State) -> bool,
 ) -> El {
     let mut input = text_input(edit, BODY)
         .single_line()
@@ -1233,7 +1487,9 @@ fn field(
         .radius(8.0)
         .fill(m.key)
         .border(1.0, m.edge)
-        .on_edit(bind);
+        .on_edit(bind)
+        .on_submit(move |s: &mut State, _| _ = commit(s))
+        .on_focus_lost(move |s: &mut State, _| _ = commit(s));
     if secret {
         input = input.secure();
     }
@@ -1257,30 +1513,26 @@ fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl In
         .child(text(label).font(LABEL).color(m.text))
 }
 
-/// Bottom left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
-/// Settings), else a prompt that starts the browser sign-in. Privacy Mode blurs the name and email
-/// until the pointer is over the badge.
-fn account_badge(s: &State, m: &Mono, solid: bool) -> El {
-    let name = s.account.as_ref().and_then(Account::display_name);
-    let (title, subtitle, face) = match (name, s.has_token) {
-        (Some(name), _) => {
-            let account = s.account.as_ref().expect("name comes from the account");
-            let subtitle = match (&account.name, &account.email) {
-                (Some(_), Some(email)) if email != name => email.clone(),
-                _ => "Signed in".to_owned(),
-            };
-            (name.to_owned(), subtitle, avatar(s.avatar.as_ref(), Some(name), m))
-        }
-        (None, true) => ("Connected".to_owned(), "Upload token saved".to_owned(), avatar(None, None, m)),
-        (None, false) => ("Not signed in".to_owned(), String::new(), avatar(None, None, m)),
-    };
-    let mut words = col().gap(2.0).max_w(200.0).child(text(title).key("account/name").font(LABEL).color(m.text).truncate());
-    if !subtitle.is_empty() {
-        words = words.child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
+/// Bottom left: who keypulse uploads as, once `/v1/me` has said; pressing it opens Settings. Nothing while
+/// signed out, or while a token's profile is unknown. Privacy Mode blurs the name and email until the
+/// pointer is over the badge.
+fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
+    if !s.has_token {
+        return None;
     }
-    let private = s.config.privacy_mode && name.is_some();
-    if private && !s.identity_hovered {
-        words = words.child(privacy_veil(m, solid));
+    let account = s.account.as_ref()?;
+    let name = account.display_name()?;
+    let subtitle = match (&account.name, &account.email) {
+        (Some(_), Some(email)) if email != name => email.clone(),
+        _ => "Signed in".to_owned(),
+    };
+    let mut words = col()
+        .gap(2.0)
+        .max_w(200.0)
+        .child(text(name).key("account/name").font(LABEL).color(m.text).truncate())
+        .child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
+    if s.config.privacy_mode && !s.identity_hovered {
+        words = words.child(privacy_veil("account/veil", m, solid));
     }
     // Tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
     let badge = row()
@@ -1288,43 +1540,38 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> El {
         .gap(10.0)
         .items_center()
         .on_hover_change(|s: &mut State, inside, _| s.identity_hovered = inside)
-        .child(face)
-        .child(words);
-    if s.has_token {
-        let help = match name {
-            Some(name) => format!("Signed in to keypulse.cubityfir.st as {name}"),
-            None => "Connected to keypulse.cubityfir.st".to_owned(),
-        };
-        badge.role("button").label("Account settings").help(help).focusable(true).on_press(|s: &mut State| {
+        .child(avatar(s.avatar.as_ref(), name, m))
+        .child(words)
+        .role("button")
+        .label("Account settings")
+        .help(format!("Signed in to keypulse.cubityfir.st as {name}"))
+        .focusable(true)
+        .on_press(|s: &mut State| {
             s.open_settings(SettingsTab::Account);
             s.settings_message = None;
-        })
-    } else {
-        let label = if s.sign_in.is_some() { "Cancel sign-in" } else { "Sign in" };
-        badge.child(button("account/sign-in", label, m, sign_in))
-    }
+        });
+    Some(badge)
 }
 
-/// Laid over the name and email in Privacy Mode: frosted glass, or a plain cover when the system
+/// Laid over a name and email in Privacy Mode: frosted glass, or a plain cover when the system
 /// asks for no transparency (the blur would be skipped and leave the text showing). It appears
 /// at once, so the name never shows while it fades in, and fades out when the pointer reveals it.
-fn privacy_veil(m: &Mono, solid: bool) -> El {
+fn privacy_veil(key: &'static str, m: &Mono, solid: bool) -> El {
     let veil = el()
-        .key("account/veil")
+        .key(key)
         .pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0))
         .radius(8.0)
         .transition(Transition::asymmetric(Transition::none(), Transition::opacity()));
     if solid { veil.fill(m.key).border(1.0, m.edge) } else { veil.backdrop_blur(6.0) }
 }
 
-/// A round profile picture, the name's initials, or a person outline.
-fn avatar(picture: Option<&Pixels>, name: Option<&str>, m: &Mono) -> El {
+/// A round profile picture, or the name's initials.
+fn avatar(picture: Option<&Pixels>, name: &str, m: &Mono) -> El {
     const SIZE: f32 = 32.0;
     let circle = el().key("account/avatar").size(SIZE, SIZE).radius(SIZE / 2.0).border(1.0, m.edge);
-    match (picture, name) {
-        (Some(picture), _) => circle.pixels_fit(picture, SurfaceFit::Fill),
-        (None, Some(name)) => circle.fill(m.key).center().child(text(account::initials(name)).font(SMALL).color(m.text)),
-        (None, None) => circle.fill(m.key).center().child(icon(&USER, 16.0).color(m.dim)),
+    match picture {
+        Some(picture) => circle.pixels_fit(picture, SurfaceFit::Fill),
+        None => circle.fill(m.key).center().child(text(account::initials(name)).font(SMALL).color(m.text)),
     }
 }
 
@@ -1359,16 +1606,22 @@ static GEAR: Icon = Icon {
     body: r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z" stroke="currentColor" stroke-width="2" fill="none"/>"#,
 };
 
-static CLOSE: Icon = Icon {
-    name: "keypulse-close",
+static ARROW_LEFT: Icon = Icon {
+    name: "keypulse-arrow-left",
     view: 24.0,
-    body: r#"<path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M12 19l-7-7 7-7M19 12H5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-static USER: Icon = Icon {
-    name: "keypulse-user",
+static CHEVRON_RIGHT: Icon = Icon {
+    name: "keypulse-chevron-right",
     view: 24.0,
-    body: r#"<path d="M17 8a5 5 0 1 1-10 0a5 5 0 1 1 10 0z" stroke="currentColor" stroke-width="2" fill="none"/><path d="M20 21a8 8 0 0 0-16 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>"#,
+    body: r#"<path d="M9 18l6-6-6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static CHEVRON_DOWN: Icon = Icon {
+    name: "keypulse-chevron-down",
+    view: 24.0,
+    body: r#"<path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// `1234567` → `1,234,567`.
@@ -1425,6 +1678,14 @@ pub fn scene_lit(s: &mut State) {
     };
     s.has_token = true;
     s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+    s.days = DaysView::demo(history::from_civil(2026, 12, 18));
+    s.range = Range::Week;
+}
+
+pub fn scene_custom_range(s: &mut State) {
+    scene_lit(s);
+    pick_range(s, Range::Custom);
+    s.range_from = TextEdit::new("2026-11-01");
 }
 
 pub fn scene_privacy(s: &mut State) {
@@ -1433,8 +1694,18 @@ pub fn scene_privacy(s: &mut State) {
 }
 
 pub fn scene_settings(s: &mut State) {
+    scene_lit(s);
     s.settings_open = true;
-    s.has_token = true;
+}
+
+pub fn scene_settings_privacy(s: &mut State) {
+    scene_settings(s);
+    s.config.privacy_mode = true;
+}
+
+pub fn scene_settings_advanced(s: &mut State) {
+    scene_settings(s);
+    s.advanced_setup = true;
 }
 
 pub fn scene_settings_pulse(s: &mut State) {
@@ -1476,6 +1747,16 @@ pub fn scene_hover(s: &mut State) {
     s.page = Page::Hover;
 }
 
+pub fn scene_setup(s: &mut State) {
+    scene_lit(s);
+    s.setup = Some(install::Prompt::default());
+}
+
+pub fn scene_setup_options(s: &mut State) {
+    scene_lit(s);
+    s.setup = Some(install::Prompt { step: install::Step::Options, ..Default::default() });
+}
+
 pub fn scene_error(s: &mut State) {
     s.snapshot.configured = true;
     s.snapshot.queued = 2;
@@ -1509,15 +1790,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_toggle_swaps_the_keyboard_for_the_form() {
+    fn settings_gear_swaps_the_keyboard_for_the_form() {
         let mut rt = runtime();
         rt.frame(0.0);
-        let (x, y) = rt.find("settings-toggle").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        press(&mut rt, "tab/settings");
         assert!(rt.state.settings_open);
-        assert!(rt.find("settings/endpoint").is_some());
+        assert!(rt.find("settings/device").is_some());
         assert!(rt.find("key/KeyA").is_none());
     }
 
@@ -1572,7 +1850,7 @@ mod tests {
     fn advanced_tracking_switch_applies_at_once() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/general");
         press(&mut rt, "settings/advanced/switch");
         assert!(rt.state.config.advanced_tracking);
@@ -1588,7 +1866,7 @@ mod tests {
         rt.state.commands = Some(tx);
         rt.state.words = WordView::demo();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/danger");
 
         press(&mut rt, "settings/danger/words");
@@ -1645,11 +1923,21 @@ mod tests {
         rt.state.setup = Some(install::Prompt::default());
         rt.frame(0.0);
         assert!(rt.find("key/KeyA").is_none(), "the offer replaces the keyboard");
+        assert!(rt.find("tab/keys").is_none() && rt.find("tab/settings").is_none() && rt.find("stat/keys").is_none(), "no header");
+        assert!(rt.find("footer").is_none() && rt.find("push-now").is_none(), "no footer");
+        assert!(rt.find("setup/start-menu").is_none(), "options come on the next step");
+        press(&mut rt, "setup/next");
+        assert!(rt.find("setup/portable").is_none());
         press(&mut rt, "setup/start-menu");
+        press(&mut rt, "setup/desktop");
         press(&mut rt, "setup/start-with-windows");
         let prompt = rt.state.setup.clone().unwrap();
         assert!(!prompt.start_menu);
-        assert!(prompt.start_with_windows);
+        assert!(prompt.desktop_shortcut);
+        assert!(!prompt.start_with_windows, "on by default, so the press turns it off");
+        press(&mut rt, "setup/back");
+        assert_eq!(rt.state.setup.as_ref().unwrap().step, install::Step::Install);
+        assert!(rt.state.setup.as_ref().unwrap().desktop_shortcut, "going back keeps the choices");
         press(&mut rt, "setup/portable");
         assert!(rt.state.setup.is_none());
         assert!(rt.find("key/KeyA").is_some());
@@ -1659,7 +1947,7 @@ mod tests {
     fn settings_offer_install_only_when_portable() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/start-with-windows").is_some());
         press(&mut rt, "settings/install-now");
@@ -1687,13 +1975,17 @@ mod tests {
     fn footer_shows_who_is_signed_in() {
         let mut rt = runtime();
         rt.frame(0.0);
-        assert!(rt.find("account/sign-in").is_some(), "signed out offers sign-in");
+        assert!(rt.find("account").is_none(), "nothing while signed out");
 
         let mut rt = runtime();
         rt.state.has_token = true;
-        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
         rt.frame(0.0);
-        assert!(rt.find("account/sign-in").is_none());
+        assert!(rt.find("account").is_none(), "nothing for a token whose profile is unknown");
+
+        rt.update(|s, _| {
+            s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        });
+        rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("account").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1731,48 +2023,208 @@ mod tests {
     }
 
     #[test]
+    fn privacy_mode_blurs_the_account_tab_until_hovered() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.config.privacy_mode = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/veil").is_some());
+
+        let (x, y) = rt.find("settings/signed-in/name").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.signed_in_hovered);
+        assert!(!rt.state.identity_hovered, "the footer stays covered");
+        rt.frame(1.0); // past the fade
+        assert!(rt.find("settings/signed-in/veil").is_none(), "pointing at it shows who it is");
+        assert!(rt.find("account/veil").is_some());
+        let (x, y) = rt.find("settings/device").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 + 1.0 / 60.0);
+        assert!(rt.find("settings/signed-in/veil").is_some(), "and moving away hides it again");
+    }
+
+    #[test]
+    fn account_tab_says_who_and_tucks_away_token_and_url() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/name").is_some());
+        assert!(rt.find("settings/signed-in/email").is_some());
+        assert!(rt.find("settings/device").is_some(), "device name stays out front");
+        assert!(rt.find("settings/token").is_none(), "token is under Advanced setup");
+        assert!(rt.find("settings/endpoint").is_none(), "ingest URL is under Advanced setup");
+
+        press(&mut rt, "settings/advanced-setup/toggle");
+        assert!(rt.state.advanced_setup);
+        assert!(rt.find("settings/token").is_some());
+        assert!(rt.find("settings/endpoint").is_some());
+        press(&mut rt, "settings/advanced-setup/toggle");
+        assert!(rt.find("settings/token").is_none());
+
+        // The email alone isn't repeated after itself.
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/name").is_some());
+        assert!(rt.find("settings/signed-in/email").is_none());
+    }
+
+    #[test]
     fn header_tabs_switch_pages_or_settings_tabs() {
         let mut rt = runtime();
         rt.frame(0.0);
         press(&mut rt, "tab/words");
         assert_eq!(rt.state.page, Page::Words);
 
-        // In settings the header offers its tabs instead of the pages.
-        press(&mut rt, "settings-toggle");
+        // In settings the header offers its tabs instead of the pages, and a back arrow where the gear was.
+        let gear = rt.find("tab/settings").unwrap();
+        press(&mut rt, "tab/settings");
         assert!(rt.find("tab/keys").is_none());
-        assert!(rt.find("settings/token").is_some(), "Account is the first tab");
+        assert!(rt.find("tab/settings").is_none());
+        assert_eq!(rt.find("settings/back"), Some(gear), "back sits where the gear was");
+        assert!(rt.find("settings/device").is_some(), "Account is the first tab");
         press(&mut rt, "settings/tab/pulse");
-        assert!(rt.find("settings/token").is_none());
+        assert!(rt.find("settings/device").is_none());
         assert!(rt.find("settings/every-keys").is_some());
         press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/apps/switch").is_some());
 
-        // Closing settings brings the pages back, where you left off.
-        press(&mut rt, "settings-toggle");
+        // The back arrow brings the pages back, where you left off.
+        press(&mut rt, "settings/back");
         assert!(!rt.state.settings_open);
         assert_eq!(rt.state.page, Page::Words);
         press(&mut rt, "tab/keys");
         assert!(rt.find("key/KeyA").is_some());
     }
 
+    fn key(rt: &mut Runtime<State>, key: rune::Key) {
+        rt.key(rune::KeyEvent { key, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+    }
+
     #[test]
-    fn each_settings_tab_saves_only_its_own_fields() {
+    fn fields_save_on_enter_or_leaving_them() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
-        rt.state.device_name = TextEdit::new("Desk");
-        press(&mut rt, "settings/tab/pulse");
-        rt.state.every_keys = TextEdit::new("1,000");
-        press(&mut rt, "settings/pulse/save");
-        assert_eq!(rt.state.config.push_every_keys, 1000);
-        assert_eq!(rt.state.device_name.text, "Desk", "an unsaved Account edit survives a Pulse save");
+        press(&mut rt, "tab/settings");
+        assert!(rt.find("settings/account/save").is_none(), "no Save button");
 
-        rt.state.every_hours = TextEdit::new("2");
-        press(&mut rt, "settings/tab/account");
-        press(&mut rt, "settings/account/save");
+        // Enter saves the Account tab.
+        press(&mut rt, "settings/device/input");
+        rt.state.device_name = TextEdit::new("Desk");
+        key(&mut rt, rune::Key::Enter);
         assert_eq!(rt.state.config.device_name, "Desk");
+
+        // Tabbing out of a field saves it, and leaves the other tab's edits as typed.
+        rt.state.every_hours = TextEdit::new("2");
+        press(&mut rt, "settings/tab/pulse");
+        press(&mut rt, "settings/every-keys/input");
+        rt.state.every_keys = TextEdit::new("1,000");
+        key(&mut rt, rune::Key::Tab);
         assert_eq!(rt.state.config.push_every_keys, 1000);
-        assert_eq!(rt.state.every_hours.text, "2", "an unsaved Pulse edit survives an Account save");
+        assert_eq!(rt.state.config.push_every_hours, 2.0);
+
+        // A bad value says why and isn't saved.
+        press(&mut rt, "settings/every-keys/input");
+        rt.state.every_keys = TextEdit::new("0");
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.config.push_every_keys, 1000);
+        assert_eq!(rt.state.settings_message.as_deref(), Some("Keys must be a whole number above zero."));
+    }
+
+    #[test]
+    fn closing_settings_keeps_what_was_typed() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        rt.state.device_name = TextEdit::new("Laptop");
+        close_settings(&mut rt.state);
+        assert_eq!(rt.state.config.device_name, "Laptop");
+        assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn a_bad_value_holds_back_only_itself() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::General);
+        rt.frame(0.0);
+        let endpoint = rt.state.config.endpoint.clone();
+        rt.state.every_keys = TextEdit::new("2,000");
+        rt.state.every_hours = TextEdit::new("nope");
+        rt.state.device_name = TextEdit::new("Laptop");
+        rt.state.endpoint = TextEdit::new("http://example.com");
+
+        // Closing saves the good values, then stays open on the bad URL, still as typed.
+        close_settings(&mut rt.state);
+        assert_eq!(rt.state.config.push_every_keys, 2000);
+        assert_eq!(rt.state.config.device_name, "Laptop");
+        assert_eq!(rt.state.config.endpoint, endpoint);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Account);
+        assert!(rt.state.advanced_setup);
+        assert_eq!(rt.state.endpoint.text, "http://example.com");
+
+        // With the URL fixed (a change that saves), the bad hours keep it open on Pulse, saying why.
+        rt.state.endpoint = TextEdit::new(endpoint.as_str());
+        rt.state.device_name = TextEdit::new("Desk");
+        close_settings(&mut rt.state);
+        assert_eq!(rt.state.config.device_name, "Desk");
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Pulse);
+        assert_eq!(rt.state.every_hours.text, "nope");
+        assert_eq!(rt.state.settings_message.as_deref(), Some("Hours must be between 0.05 and 720."));
+    }
+
+    #[test]
+    fn leaving_an_unchanged_field_says_nothing() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Pulse);
+        rt.frame(0.0);
+        press(&mut rt, "settings/every-keys/input");
+        key(&mut rt, rune::Key::Tab);
+        assert_eq!(rt.state.settings_message, None);
+    }
+
+    #[test]
+    fn keyboard_heatmap_follows_the_picked_range() {
+        let mut rt = runtime();
+        let today = history::from_civil(2026, 12, 18);
+        rt.state.days = DaysView::demo(today);
+        rt.frame(0.0);
+        assert_eq!(rt.state.range, Range::Today, "today by default");
+        let today_keys = rt.state.days.current.keys_total;
+        assert_eq!(rt.state.days.tally(picked_span(&rt.state).unwrap()).keys_total, today_keys);
+
+        press(&mut rt, "range/week");
+        assert_eq!(rt.state.range, Range::Week);
+        assert!(rt.state.days.tally(picked_span(&rt.state).unwrap()).keys_total > today_keys);
+        press(&mut rt, "range/all");
+        assert_eq!(rt.state.days.tally(picked_span(&rt.state).unwrap()), rt.state.days.lifetime);
+
+        // Custom starts on the last 7 days; dates that don't parse shade nothing.
+        assert!(rt.find("range/from").is_none());
+        press(&mut rt, "range/custom");
+        assert_eq!(rt.state.range_from.text, "2026-12-12");
+        assert_eq!(rt.state.range_to.text, "2026-12-18");
+        assert!(rt.find("range/from").is_some());
+        assert_eq!(picked_span(&rt.state), Ok(Range::Week.span(today, (0, 0))));
+        rt.update(|s, _| s.range_from = TextEdit::new("2026-02-30"));
+        rt.frame(1.0);
+        assert_eq!(picked_span(&rt.state), Err(()));
+        assert!(rt.find("key/KeyE").is_some());
+    }
+
+    #[test]
+    fn heat_levels_scale_to_the_busiest_key() {
+        assert_eq!(heat_levels(&[0, 0]), [0.0, 0.0]);
+        assert_eq!(heat_levels(&[100, 25, 0]), [1.0, 0.5, 0.0]);
     }
 
     #[test]

@@ -11,9 +11,10 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 ## Features
 
 - **Live keyboard and mouse** that glow as you use them, with lifetime totals and mouse travel as a real distance.
+- **Keyboard heatmap** that shades each key and mouse button by how much you used it **today**, **yesterday**, in the last **week** (7 days) or **month** (30 days), over **all** time, or between two **custom** dates. Counts per day are kept in `days.json` from the first time this version runs; All uses the lifetime totals, which go back further. Hover a key to see its count.
 - **Click and hover heatmaps** for every display, laid out the way your monitors are arranged. They're saved in `heatmap.json` and never uploaded; **Clear heatmaps** on the heatmap page resets them.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
-- **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
+- **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an optional Desktop shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
 - **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when you **Quit** from the tray. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
@@ -32,7 +33,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, privacy, settings, error, words, words-off, clicks, hover; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, custom-range, privacy, settings, settings-advanced, settings-privacy, error, words, words-off, clicks, hover, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
@@ -43,7 +44,7 @@ Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and c
 
 ## Data
 
-Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), and the cached account in `account.json` / `avatar.bin`, and the updater's state in `update.json`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
+Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), `days.json` (counts per local day, for the keyboard heatmap; never uploaded), the cached account in `account.json` / `avatar.bin`, and the updater's state in `update.json`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
 
 The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented in [`worker/README.md`](worker/README.md).
 
@@ -53,6 +54,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | --- | --- |
 | `src/input/` | Low-level keyboard and mouse hooks, and (`text_windows.rs`) reading keys back as text for Advanced tracking. |
 | `src/heatmap.rs` | Click and hover heatmaps: binning per display and rendering. |
+| `src/history.rs` | Counts per local day and the keyboard heatmap's date ranges. |
 | `src/keyboard.rs` | The 104-key layout and scan-code mapping. |
 | `src/stats.rs` | Lock-free counters, batches and key glows. |
 | `src/sync.rs` | Sealing batches, uploads, retries and saving state. |

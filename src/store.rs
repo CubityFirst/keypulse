@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::heatmap::HeatSaved;
+use crate::history::DaysSaved;
 use crate::stats::{Batch, Tally};
 use crate::words::WordStats;
 
@@ -35,7 +36,7 @@ pub struct Config {
     pub advanced_tracking: bool,
     /// Upload how many keys were pressed in each app (by executable name). Off by default.
     pub track_apps: bool,
-    /// Privacy Mode: blur the name and email in the footer until the pointer is over them.
+    /// Privacy Mode: blur the name and email (footer and Account tab) until the pointer is over them.
     pub privacy_mode: bool,
 }
 
@@ -184,6 +185,16 @@ impl Store {
         self.write("heatmap.json", heat);
     }
 
+    /// Counts per day, for the keyboard heatmap's date ranges. Never uploaded. Written compact:
+    /// it grows by a day at a time and is rewritten on every save.
+    pub fn load_days(&self) -> DaysSaved {
+        self.read("days.json").unwrap_or_default()
+    }
+
+    pub fn save_days(&self, days: &DaysSaved) {
+        self.write_with("days.json", days, false);
+    }
+
     pub fn load_account(&self) -> Option<Account> {
         self.read("account.json")
     }
@@ -282,11 +293,16 @@ impl Store {
 
     /// Writes via a temporary file and a rename, so a crash never leaves half a file.
     fn write<T: Serialize>(&self, name: &str, value: &T) {
+        self.write_with(name, value, true);
+    }
+
+    fn write_with<T: Serialize>(&self, name: &str, value: &T, pretty: bool) {
         let Some(dir) = &self.dir else { return };
         let result = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
             let tmp = dir.join(format!("{name}.tmp"));
-            std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+            let bytes = if pretty { serde_json::to_vec_pretty(value)? } else { serde_json::to_vec(value)? };
+            std::fs::write(&tmp, bytes)?;
             std::fs::rename(&tmp, dir.join(name))
         })();
         if let Err(err) = result {

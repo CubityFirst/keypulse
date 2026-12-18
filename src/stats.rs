@@ -191,6 +191,31 @@ impl Tally {
         a.hwheel += b.hwheel;
         a.distance_px += b.distance_px;
     }
+
+    /// What was counted since `earlier`, an older reading of the same counters.
+    pub fn since(&self, earlier: &Tally) -> Tally {
+        let keys = self
+            .keys
+            .iter()
+            .map(|(code, &n)| (code.clone(), n.saturating_sub(earlier.keys.get(code).copied().unwrap_or(0))))
+            .filter(|&(_, n)| n > 0)
+            .collect();
+        let (a, b) = (&self.mouse, &earlier.mouse);
+        Tally {
+            keys_total: self.keys_total.saturating_sub(earlier.keys_total),
+            keys,
+            mouse: MouseTally {
+                left: a.left.saturating_sub(b.left),
+                right: a.right.saturating_sub(b.right),
+                middle: a.middle.saturating_sub(b.middle),
+                back: a.back.saturating_sub(b.back),
+                forward: a.forward.saturating_sub(b.forward),
+                wheel: a.wheel.saturating_sub(b.wheel),
+                hwheel: a.hwheel.saturating_sub(b.hwheel),
+                distance_px: a.distance_px.saturating_sub(b.distance_px),
+            },
+        }
+    }
 }
 
 /// Keypresses per foreground window handle while app tracking is on, until the sync thread
