@@ -169,6 +169,12 @@ impl Tally {
             && self.mouse.distance_px == 0
     }
 
+    /// Whether anything was typed, clicked or scrolled. Pointer travel alone doesn't count:
+    /// a bumped desk or a jittery sensor moves it while nobody is there.
+    pub fn has_input(&self) -> bool {
+        self.keys_total > 0 || self.mouse.clicks() > 0 || self.mouse.wheel > 0 || self.mouse.hwheel > 0
+    }
+
     pub fn add(&mut self, other: &Tally) {
         self.keys_total += other.keys_total;
         for (code, n) in &other.keys {
@@ -283,6 +289,24 @@ mod tests {
 
         c.restore(&tally);
         assert_eq!(c.snapshot(), tally);
+    }
+
+    #[test]
+    fn pointer_travel_alone_is_not_input() {
+        let mut travel = Tally::default();
+        travel.mouse.distance_px = 3;
+        assert!(!travel.is_empty());
+        assert!(!travel.has_input());
+
+        let mut key = travel.clone();
+        key.keys_total = 1;
+        let mut click = travel.clone();
+        click.mouse.left = 1;
+        let mut scroll = travel.clone();
+        scroll.mouse.hwheel = 1;
+        for t in [key, click, scroll] {
+            assert!(t.has_input(), "{t:?}");
+        }
     }
 
     #[test]

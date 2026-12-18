@@ -1,6 +1,6 @@
 //! The sync thread: seals pending counts into batches when the keypress threshold or the time
 //! interval is reached, uploads them to the Worker with retries, saves state, and feeds the
-//! window a [`Snapshot`].
+//! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -164,7 +164,14 @@ impl Engine {
         let now = now_ms();
         let pending = self.shared.counters.keys_total();
         if let Some(reason) = seal_reason(pending, now - self.saved.batch_started_at, &self.config) {
-            self.seal(reason);
+            if reason == SealReason::Interval && !self.shared.counters.snapshot().has_input() {
+                // Nothing typed, clicked or scrolled (away overnight, say): push nothing and
+                // start a new interval, keeping any pointer travel for the next batch.
+                self.saved.batch_started_at = now;
+                self.dirty = true;
+            } else {
+                self.seal(reason);
+            }
         }
         self.poll_upload();
         self.start_upload();
@@ -182,8 +189,8 @@ impl Engine {
         }
     }
 
-    /// Moves the pending counts into a batch on the outbox. An interval with nothing counted
-    /// just restarts the clock.
+    /// Moves the pending counts into a batch on the outbox. With nothing counted it just
+    /// restarts the clock.
     fn seal(&mut self, reason: SealReason) {
         let now = now_ms();
         let tally = self.shared.counters.drain();
