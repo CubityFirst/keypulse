@@ -73,9 +73,13 @@ pub struct State {
     pub avatar: Option<rune::Pixels>,
     /// The pointer is over the account badge, so Privacy Mode shows the name and email.
     pub identity_hovered: bool,
+    /// The pointer is over "Signed in as …" on the Account tab, so Privacy Mode shows it.
+    pub signed_in_hovered: bool,
     pub settings_open: bool,
     /// Which settings tab shows in the header: Account, Pulse or General.
     pub settings_tab: SettingsTab,
+    /// Whether the Account tab shows the upload token and ingest URL.
+    pub advanced_setup: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
@@ -113,8 +117,10 @@ impl State {
             account: None,
             avatar: None,
             identity_hovered: false,
+            signed_in_hovered: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            advanced_setup: false,
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
@@ -148,7 +154,7 @@ impl State {
     /// Refills the Pulse tab: how many keys, or how many hours, between pushes.
     pub fn reset_pulse_form(&mut self, config: &Config) {
         self.every_keys = TextEdit::new(config.push_every_keys.to_string());
-        self.every_hours = TextEdit::new(trim_float(config.push_every_hours));
+        self.every_hours = TextEdit::new(config.push_every_hours.to_string());
     }
 
     /// Opens settings on `tab`.
@@ -197,10 +203,6 @@ impl State {
     }
 }
 
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
 
 fn main() {
     install::run_if_asked(); // `--uninstall`: exits when done.
@@ -251,6 +253,8 @@ fn main() {
             ("custom-range", view::scene_custom_range),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
+            ("settings-advanced", view::scene_settings_advanced),
+            ("settings-privacy", view::scene_settings_privacy),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
             ("settings-danger", view::scene_settings_danger),
