@@ -2,6 +2,7 @@
 
 import { env } from "cloudflare:workers";
 import { accountStanding } from "./auth.ts";
+import { DEFAULT_LAYOUT, type KeyboardLayout, isLegend, isShape } from "./keyboard.ts";
 import { loadPublicProfile } from "./stats.ts";
 import { isLocalDev, redirect } from "./util.ts";
 import * as views from "./views.ts";
@@ -34,26 +35,46 @@ export interface ProfileSettings {
 	handle: string | null;
 	visibility: Visibility;
 	handleChangedAt: number | null;
+	layout: KeyboardLayout;
 }
 
 const isVisibility = (v: unknown): v is Visibility =>
 	typeof v === "string" && (VISIBILITIES as readonly string[]).includes(v);
 
+/** Stored layout columns to a layout, falling back per field to the default for unknown values. */
+export function toLayout(row: { keyboard_shape?: unknown; keyboard_legend?: unknown } | null) {
+	return {
+		shape: isShape(row?.keyboard_shape) ? row.keyboard_shape : DEFAULT_LAYOUT.shape,
+		legend: isLegend(row?.keyboard_legend) ? row.keyboard_legend : DEFAULT_LAYOUT.legend,
+	} satisfies KeyboardLayout;
+}
+
 export async function loadProfileSettings(sub: string): Promise<ProfileSettings> {
 	const row = await env.DB.prepare(
-		"SELECT handle, profile_visibility, handle_changed_at FROM users WHERE sub = ?",
+		"SELECT handle, profile_visibility, handle_changed_at, keyboard_shape, keyboard_legend FROM users WHERE sub = ?",
 	)
 		.bind(sub)
 		.first<{
 			handle: string | null;
 			profile_visibility: string;
 			handle_changed_at: number | null;
+			keyboard_shape: string;
+			keyboard_legend: string;
 		}>();
 	return {
 		handle: row?.handle ?? null,
 		visibility: isVisibility(row?.profile_visibility) ? row.profile_visibility : "private",
 		handleChangedAt: row?.handle_changed_at ?? null,
+		layout: toLayout(row),
 	};
+}
+
+export async function loadKeyboardLayout(sub: string): Promise<KeyboardLayout> {
+	return toLayout(
+		await env.DB.prepare("SELECT keyboard_shape, keyboard_legend FROM users WHERE sub = ?")
+			.bind(sub)
+			.first(),
+	);
 }
 
 /** Messages shown on /account after a save. Keys travel in the redirect's query string. */
@@ -65,6 +86,7 @@ export const PROFILE_MESSAGES: Record<string, string> = {
 	required: "Choose a handle to make your profile public.",
 	cooldown: "You can change your handle once every 24 hours. Try again later.",
 	visibility: "Choose a privacy level.",
+	keyboard: "Choose a keyboard shape and key labels from the lists.",
 	private_kept: "Saved as private. Your handle wasn't changed: ",
 };
 
@@ -91,14 +113,24 @@ export async function handleProfilePost(request: Request, sub: string): Promise<
 	const visibility = rawVisibility;
 	const now = Date.now();
 	const current = await loadProfileSettings(sub);
+	// A form without the layout fields (e.g. a page loaded before they existed) keeps the saved layout.
+	const rawShape = form.get("keyboard_shape") ?? current.layout.shape;
+	const rawLegend = form.get("keyboard_legend") ?? current.layout.legend;
+	if (!isShape(rawShape) || !isLegend(rawLegend))
+		return redirect("/account?profile=keyboard#profile");
+	const layout: KeyboardLayout = { shape: rawShape, legend: rawLegend };
+	const savePrivate = () =>
+		env.DB.prepare(
+			"UPDATE users SET profile_visibility = 'private', keyboard_shape = ?, keyboard_legend = ? WHERE sub = ?",
+		)
+			.bind(layout.shape, layout.legend, sub)
+			.run();
 	const check = checkHandle(typeof rawHandle === "string" ? rawHandle : "", current, now);
 
 	if (!check.ok) {
 		if (visibility !== "private") return redirect(`/account?profile=${check.code}#profile`);
 		// Going private must always work, even with a bad handle in the field.
-		await env.DB.prepare("UPDATE users SET profile_visibility = 'private' WHERE sub = ?")
-			.bind(sub)
-			.run();
+		await savePrivate();
 		return redirect(`/account?profile=private_kept&detail=${check.code}#profile`);
 	}
 	if (visibility !== "private" && !check.handle)
@@ -109,16 +141,14 @@ export async function handleProfilePost(request: Request, sub: string): Promise<
 	const changedAt = changed && current.handle !== null ? now : current.handleChangedAt;
 	try {
 		await env.DB.prepare(
-			"UPDATE users SET handle = ?, profile_visibility = ?, handle_changed_at = ? WHERE sub = ?",
+			"UPDATE users SET handle = ?, profile_visibility = ?, handle_changed_at = ?, keyboard_shape = ?, keyboard_legend = ? WHERE sub = ?",
 		)
-			.bind(check.handle, visibility, changedAt, sub)
+			.bind(check.handle, visibility, changedAt, layout.shape, layout.legend, sub)
 			.run();
 	} catch (err) {
 		if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
 			if (visibility === "private") {
-				await env.DB.prepare("UPDATE users SET profile_visibility = 'private' WHERE sub = ?")
-					.bind(sub)
-					.run();
+				await savePrivate();
 				return redirect("/account?profile=private_kept&detail=taken#profile");
 			}
 			return redirect("/account?profile=taken#profile");
@@ -162,7 +192,7 @@ export async function handlePublicProfile(rawHandle: string, url: URL): Promise<
 	const handle = rawHandle.toLowerCase();
 	if (!HANDLE.test(handle)) return publicNotFound();
 	const row = await env.DB.prepare(
-		"SELECT sub, handle, profile_visibility, standing_ok, standing_checked_at FROM users WHERE handle = ?",
+		"SELECT sub, handle, profile_visibility, standing_ok, standing_checked_at, keyboard_shape, keyboard_legend FROM users WHERE handle = ?",
 	)
 		.bind(handle)
 		.first<{
@@ -171,6 +201,8 @@ export async function handlePublicProfile(rawHandle: string, url: URL): Promise<
 			profile_visibility: string;
 			standing_ok: number | null;
 			standing_checked_at: number | null;
+			keyboard_shape: string;
+			keyboard_legend: string;
 		}>();
 	if (!row || !isVisibility(row.profile_visibility) || row.profile_visibility === "private") {
 		return publicNotFound();
@@ -179,7 +211,7 @@ export async function handlePublicProfile(rawHandle: string, url: URL): Promise<
 
 	const level = row.profile_visibility;
 	const profile = await loadPublicProfile(row.sub, level);
-	const res = views.page(views.publicProfile(row.handle, level, profile), {
+	const res = views.page(views.publicProfile(row.handle, level, profile, toLayout(row)), {
 		title: `@${row.handle}`,
 		session: null,
 		canonical: `${url.origin}/@${row.handle}`,

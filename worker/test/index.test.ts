@@ -3,8 +3,9 @@ import { env, exports } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
 import { distance } from "../src/html.ts";
+import { KNOWN_CODES, LEGENDS, SHAPES, board } from "../src/keyboard.ts";
 import { loadDashboard } from "../src/stats.ts";
-import { dashboard } from "../src/views.ts";
+import { dashboard, keyboardSvg } from "../src/views.ts";
 
 const ORIGIN = "https://keypulse.cubityfir.st";
 const SUB = "user-1";
@@ -713,6 +714,62 @@ describe("public profiles", () => {
 		});
 	});
 
+	it("saves the keyboard layout and draws the dashboard and public heatmap with it", async () => {
+		const u = await makeUser("pub-kb", { handle: "kb_user", visibility: "heatmap" });
+		const layout = () =>
+			env.DB.prepare("SELECT keyboard_shape, keyboard_legend FROM users WHERE sub = ?")
+				.bind("pub-kb")
+				.first();
+		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "qwerty" });
+
+		let res = await u.save({
+			handle: "kb_user",
+			visibility: "heatmap",
+			keyboard_shape: "iso_split",
+			keyboard_legend: "dvorak",
+		});
+		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
+		expect(await layout()).toEqual({ keyboard_shape: "iso_split", keyboard_legend: "dvorak" });
+
+		// Physical KeyE is "." on Dvorak; ISO Enter is drawn as an L-shaped path; Space is split.
+		const pub = await (await view("kb_user")).text();
+		expect(pub).toMatch(/data-code="KeyE" role="img" aria-label="\.: high usage"/);
+		expect(pub).toContain('data-code="IntlBackslash"');
+		expect(pub).toMatch(/data-code="Enter"[^>]*>\s*<path class="base"/);
+		expect(pub.match(/data-code="Space"/g)).toHaveLength(2);
+
+		const dash = await exports.default.fetch(`${ORIGIN}/`, { headers: u.headers() });
+		const dashBody = await dash.text();
+		expect(dashBody).toMatch(/data-code="KeyE" tabindex="0" role="img" aria-label="\.: 30,000"/);
+		expect(dashBody).toContain('data-code="IntlBackslash"');
+
+		const account = await (
+			await exports.default.fetch(`${ORIGIN}/account`, { headers: u.headers() })
+		).text();
+		expect(account).toContain('<option value="iso_split" selected>');
+		expect(account).toContain('<option value="dvorak" selected>');
+
+		// Unknown values are refused without touching anything; a form without the fields keeps them.
+		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_shape: "hhkb" });
+		expect(res.headers.get("Location")).toBe("/account?profile=keyboard#profile");
+		expect(await settings("pub-kb")).toMatchObject({ profile_visibility: "heatmap" });
+		res = await u.save({ handle: "kb_user", visibility: "heatmap" });
+		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
+		expect(await layout()).toEqual({ keyboard_shape: "iso_split", keyboard_legend: "dvorak" });
+
+		// Going private with a bad handle still saves the layout.
+		res = await u.save({
+			handle: "!!",
+			visibility: "private",
+			keyboard_shape: "ansi",
+			keyboard_legend: "colemak",
+		});
+		expect(res.headers.get("Location")).toBe(
+			"/account?profile=private_kept&detail=invalid#profile",
+		);
+		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
+	});
+
 	it("shows the profile panel on /account", async () => {
 		const u = await makeUser("pub-panel", { handle: "panel_user", visibility: "heatmap" });
 		const res = await exports.default.fetch(`${ORIGIN}/account?profile=saved`, {
@@ -832,5 +889,81 @@ describe("GET /v1/me and POST /v1/token/revoke", () => {
 		expect((await revoke("not-a-kp-token")).status).toBe(401);
 		const get = await exports.default.fetch(`${ORIGIN}/v1/token/revoke`);
 		expect(get.status).toBe(405);
+	});
+});
+
+describe("keyboard layouts", () => {
+	const shapes = Object.keys(SHAPES) as Array<keyof typeof SHAPES>;
+	const legends = Object.keys(LEGENDS) as Array<keyof typeof LEGENDS>;
+
+	it("draws every key once (Space once per half on split boards), inside the board", () => {
+		for (const shape of shapes)
+			for (const legend of legends) {
+				const b = board({ shape, legend });
+				const codes = b.caps.map((c) => c.code);
+				const iso = shape.startsWith("iso");
+				expect(codes.length).toBe((iso ? 105 : 104) + (shape.endsWith("_split") ? 1 : 0));
+				expect(new Set(codes).size).toBe(iso ? 105 : 104);
+				for (const c of codes) expect(KNOWN_CODES.has(c)).toBe(true);
+				for (const c of b.caps) {
+					expect(c.x).toBeGreaterThanOrEqual(0);
+					expect(c.x + c.w).toBeLessThanOrEqual(b.width);
+					expect(c.y + c.h).toBeLessThanOrEqual(b.height);
+				}
+				// No two keys overlap. ISO Enter is checked as its two rectangles.
+				const boxes = b.caps.flatMap((c) =>
+					c.notch
+						? [
+								{ ...c, h: 1 },
+								{ ...c, x: c.x + c.notch, y: c.y + 1, w: c.w - c.notch, h: c.h - 1 },
+							]
+						: [c],
+				);
+				for (const [i, a] of boxes.entries())
+					for (const z of boxes.slice(i + 1)) {
+						const overlap =
+							a.x < z.x + z.w - 1e-9 &&
+							z.x < a.x + a.w - 1e-9 &&
+							a.y < z.y + z.h - 1e-9 &&
+							z.y < a.y + a.h - 1e-9;
+						if (overlap) expect(`${a.code} overlaps ${z.code} in ${shape}`).toBe("");
+					}
+			}
+	});
+
+	it("labels keys by legend and keeps physical codes", () => {
+		const label = (
+			legend: keyof typeof LEGENDS,
+			code: string,
+			shape: keyof typeof SHAPES = "ansi",
+		) => board({ shape, legend }).caps.find((c) => c.code === code)?.label;
+		expect(label("qwerty", "KeyQ")).toBe("Q");
+		expect(label("dvorak", "KeyQ")).toBe("'");
+		expect(label("dvorak", "KeyS")).toBe("O");
+		expect(label("colemak", "KeyE")).toBe("F");
+		expect(label("azerty", "KeyQ")).toBe("A");
+		expect(label("qwertz", "KeyY")).toBe("Z");
+		expect(label("qwerty", "Backslash", "iso")).toBe("#");
+		expect(label("qwertz", "IntlBackslash", "iso")).toBe("<");
+	});
+
+	it("renders ISO Enter as one closed path in every layer", () => {
+		const svg = String(
+			keyboardSvg(new Map([["Enter", 5]]), { layout: { shape: "iso", legend: "qwerty" } }),
+		);
+		const enter = /<g class="[^"]*" data-code="Enter"[\s\S]*?<\/g>/.exec(svg)?.[0] ?? "";
+		expect(enter.match(/<path class="(base|heat|rim)" d="M[^"]+Z"/g)).toHaveLength(3);
+	});
+
+	it("accepts the ISO key from the app", async () => {
+		const token = await seedUser("iso-user");
+		const res = await ingest(token, batch({ keys: { IntlBackslash: 3 }, keys_total: 3 }));
+		expect(res.status).toBe(200);
+		const row = await env.DB.prepare(
+			"SELECT count FROM key_totals WHERE user_sub = ? AND code = 'IntlBackslash'",
+		)
+			.bind("iso-user")
+			.first();
+		expect(row).toEqual({ count: 3 });
 	});
 });

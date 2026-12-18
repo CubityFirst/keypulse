@@ -1,4 +1,7 @@
-// Full-size ANSI layout keyed by KeyboardEvent.code. Units are key widths (1u).
+// Full-size keyboards keyed by KeyboardEvent.code. Units are key widths (1u).
+//
+// The app records physical keys, so a layout only changes how the board is drawn: its shape
+// (ANSI or ISO, joined or split) and the labels printed on the keys (QWERTY, Dvorak, …).
 
 export interface KeyCap {
 	code: string;
@@ -7,14 +10,13 @@ export interface KeyCap {
 	y: number;
 	w: number;
 	h: number;
+	/** ISO Enter: the lower row is this many units narrower on the left. */
+	notch?: number;
 }
 
-const caps: KeyCap[] = [];
-function row(
-	y: number,
-	x0: number,
-	keys: Array<[code: string, label: string, w?: number, h?: number] | number>,
-) {
+type Spec = [code: string, label: string, w?: number, h?: number] | number;
+
+function row(caps: KeyCap[], y: number, x0: number, keys: Spec[]) {
 	let x = x0;
 	for (const k of keys) {
 		if (typeof k === "number") {
@@ -30,127 +32,313 @@ function row(
 const letters = (s: string) => s.split("").map((c) => [`Key${c}`, c] as [string, string]);
 const NAV = 15.25;
 const PAD = 18.5;
+const SPLIT_GAP = 1;
 
-// Function row
-row(0, 0, [
-	["Escape", "Esc"],
-	1,
-	["F1", "F1"],
-	["F2", "F2"],
-	["F3", "F3"],
-	["F4", "F4"],
-	0.5,
-	["F5", "F5"],
-	["F6", "F6"],
-	["F7", "F7"],
-	["F8", "F8"],
-	0.5,
-	["F9", "F9"],
-	["F10", "F10"],
-	["F11", "F11"],
-	["F12", "F12"],
-]);
-row(0, NAV, [
-	["PrintScreen", "PrtSc"],
-	["ScrollLock", "ScrLk"],
-	["Pause", "Pause"],
-]);
+function build(iso: boolean): KeyCap[] {
+	const caps: KeyCap[] = [];
+	// Function row
+	row(caps, 0, 0, [
+		["Escape", "Esc"],
+		1,
+		["F1", "F1"],
+		["F2", "F2"],
+		["F3", "F3"],
+		["F4", "F4"],
+		0.5,
+		["F5", "F5"],
+		["F6", "F6"],
+		["F7", "F7"],
+		["F8", "F8"],
+		0.5,
+		["F9", "F9"],
+		["F10", "F10"],
+		["F11", "F11"],
+		["F12", "F12"],
+	]);
+	row(caps, 0, NAV, [
+		["PrintScreen", "PrtSc"],
+		["ScrollLock", "ScrLk"],
+		["Pause", "Pause"],
+	]);
 
-// Number row
-row(1.25, 0, [
-	["Backquote", "`"],
-	..."1234567890".split("").map((d) => [`Digit${d}`, d] as [string, string]),
-	["Minus", "-"],
-	["Equal", "="],
-	["Backspace", "Backspace", 2],
-]);
-row(1.25, NAV, [
-	["Insert", "Ins"],
-	["Home", "Home"],
-	["PageUp", "PgUp"],
-]);
-row(1.25, PAD, [
-	["NumLock", "Num"],
-	["NumpadDivide", "/"],
-	["NumpadMultiply", "*"],
-	["NumpadSubtract", "-"],
-]);
+	// Number row
+	row(caps, 1.25, 0, [
+		["Backquote", "`"],
+		..."1234567890".split("").map((d) => [`Digit${d}`, d] as [string, string]),
+		["Minus", "-"],
+		["Equal", "="],
+		["Backspace", "Backspace", 2],
+	]);
+	row(caps, 1.25, NAV, [
+		["Insert", "Ins"],
+		["Home", "Home"],
+		["PageUp", "PgUp"],
+	]);
+	row(caps, 1.25, PAD, [
+		["NumLock", "Num"],
+		["NumpadDivide", "/"],
+		["NumpadMultiply", "*"],
+		["NumpadSubtract", "-"],
+	]);
 
-// Top letter row
-row(2.25, 0, [
-	["Tab", "Tab", 1.5],
-	...letters("QWERTYUIOP"),
-	["BracketLeft", "["],
-	["BracketRight", "]"],
-	["Backslash", "\\", 1.5],
-]);
-row(2.25, NAV, [
-	["Delete", "Del"],
-	["End", "End"],
-	["PageDown", "PgDn"],
-]);
-row(2.25, PAD, [
-	["Numpad7", "7"],
-	["Numpad8", "8"],
-	["Numpad9", "9"],
-	["NumpadAdd", "+", 1, 2],
-]);
+	// Top letter row. ISO moves Backslash down a row and makes Enter two rows tall.
+	row(caps, 2.25, 0, [
+		["Tab", "Tab", 1.5],
+		...letters("QWERTYUIOP"),
+		["BracketLeft", "["],
+		["BracketRight", "]"],
+		iso ? ["Enter", "Enter", 1.5, 2] : ["Backslash", "\\", 1.5],
+	]);
+	if (iso) caps[caps.length - 1].notch = 0.25;
+	row(caps, 2.25, NAV, [
+		["Delete", "Del"],
+		["End", "End"],
+		["PageDown", "PgDn"],
+	]);
+	row(caps, 2.25, PAD, [
+		["Numpad7", "7"],
+		["Numpad8", "8"],
+		["Numpad9", "9"],
+		["NumpadAdd", "+", 1, 2],
+	]);
 
-// Home row
-row(3.25, 0, [
-	["CapsLock", "Caps", 1.75],
-	...letters("ASDFGHJKL"),
-	["Semicolon", ";"],
-	["Quote", "'"],
-	["Enter", "Enter", 2.25],
-]);
-row(3.25, PAD, [
-	["Numpad4", "4"],
-	["Numpad5", "5"],
-	["Numpad6", "6"],
-]);
+	// Home row
+	row(caps, 3.25, 0, [
+		["CapsLock", "Caps", 1.75],
+		...letters("ASDFGHJKL"),
+		["Semicolon", ";"],
+		["Quote", "'"],
+		iso ? ["Backslash", "#"] : ["Enter", "Enter", 2.25],
+	]);
+	row(caps, 3.25, PAD, [
+		["Numpad4", "4"],
+		["Numpad5", "5"],
+		["Numpad6", "6"],
+	]);
 
-// Bottom letter row
-row(4.25, 0, [
-	["ShiftLeft", "Shift", 2.25],
-	...letters("ZXCVBNM"),
-	["Comma", ","],
-	["Period", "."],
-	["Slash", "/"],
-	["ShiftRight", "Shift", 2.75],
-]);
-row(4.25, NAV + 1, [["ArrowUp", "↑"]]);
-row(4.25, PAD, [
-	["Numpad1", "1"],
-	["Numpad2", "2"],
-	["Numpad3", "3"],
-	["NumpadEnter", "Ent", 1, 2],
-]);
+	// Bottom letter row. ISO splits the left Shift to fit one more key.
+	row(caps, 4.25, 0, [
+		...(iso
+			? ([
+					["ShiftLeft", "Shift", 1.25],
+					["IntlBackslash", "\\"],
+				] as Spec[])
+			: ([["ShiftLeft", "Shift", 2.25]] as Spec[])),
+		...letters("ZXCVBNM"),
+		["Comma", ","],
+		["Period", "."],
+		["Slash", "/"],
+		["ShiftRight", "Shift", 2.75],
+	]);
+	row(caps, 4.25, NAV + 1, [["ArrowUp", "↑"]]);
+	row(caps, 4.25, PAD, [
+		["Numpad1", "1"],
+		["Numpad2", "2"],
+		["Numpad3", "3"],
+		["NumpadEnter", "Ent", 1, 2],
+	]);
 
-// Space row
-row(5.25, 0, [
-	["ControlLeft", "Ctrl", 1.25],
-	["MetaLeft", "Win", 1.25],
-	["AltLeft", "Alt", 1.25],
-	["Space", "", 6.25],
-	["AltRight", "Alt", 1.25],
-	["MetaRight", "Win", 1.25],
-	["ContextMenu", "Menu", 1.25],
-	["ControlRight", "Ctrl", 1.25],
-]);
-row(5.25, NAV, [
-	["ArrowLeft", "←"],
-	["ArrowDown", "↓"],
-	["ArrowRight", "→"],
-]);
-row(5.25, PAD, [
-	["Numpad0", "0", 2],
-	["NumpadDecimal", "."],
-]);
+	// Space row
+	row(caps, 5.25, 0, [
+		["ControlLeft", "Ctrl", 1.25],
+		["MetaLeft", "Win", 1.25],
+		["AltLeft", "Alt", 1.25],
+		["Space", "", 6.25],
+		["AltRight", "Alt", 1.25],
+		["MetaRight", "Win", 1.25],
+		["ContextMenu", "Menu", 1.25],
+		["ControlRight", "Ctrl", 1.25],
+	]);
+	row(caps, 5.25, NAV, [
+		["ArrowLeft", "←"],
+		["ArrowDown", "↓"],
+		["ArrowRight", "→"],
+	]);
+	row(caps, 5.25, PAD, [
+		["Numpad0", "0", 2],
+		["NumpadDecimal", "."],
+	]);
+	return caps;
+}
 
-export const KEYBOARD: readonly KeyCap[] = caps;
-export const KEYBOARD_WIDTH = PAD + 4;
-export const KEYBOARD_HEIGHT = 6.25;
+// Keys typed by the left hand on a split board; everything else moves right by SPLIT_GAP.
+const LEFT_HAND = new Set([
+	"Escape",
+	"F1",
+	"F2",
+	"F3",
+	"F4",
+	"Backquote",
+	"Digit1",
+	"Digit2",
+	"Digit3",
+	"Digit4",
+	"Digit5",
+	"Tab",
+	"KeyQ",
+	"KeyW",
+	"KeyE",
+	"KeyR",
+	"KeyT",
+	"CapsLock",
+	"KeyA",
+	"KeyS",
+	"KeyD",
+	"KeyF",
+	"KeyG",
+	"ShiftLeft",
+	"IntlBackslash",
+	"KeyZ",
+	"KeyX",
+	"KeyC",
+	"KeyV",
+	"KeyB",
+	"ControlLeft",
+	"MetaLeft",
+	"AltLeft",
+]);
+const SPLIT_AT = 7.25; // where B meets N: the Space bar is cut here into one per half
+
+function split(caps: KeyCap[]): KeyCap[] {
+	return caps.flatMap((cap) => {
+		if (cap.code === "Space") {
+			return [
+				{ ...cap, w: SPLIT_AT - cap.x },
+				{ ...cap, x: SPLIT_AT + SPLIT_GAP, w: cap.x + cap.w - SPLIT_AT },
+			];
+		}
+		return LEFT_HAND.has(cap.code) ? [cap] : [{ ...cap, x: cap.x + SPLIT_GAP }];
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Key labels. Only keys that differ from the US QWERTY labels above are listed.
+
+type Labels = Record<string, string>;
+const lettersAt = (rows: [codes: string, labels: string][]): Labels => {
+	const out: Labels = {};
+	for (const [codes, labels] of rows) {
+		const cs = codes.split(" ");
+		const ls = [...labels];
+		cs.forEach((c, i) => (out[c] = ls[i]));
+	}
+	return out;
+};
+const TOP = "KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight";
+const HOME = "KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote";
+const BOTTOM = "KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash";
+// On ISO boards the US layouts are usually the UK variant of these two keys.
+const ISO_US: Labels = { Backslash: "#", IntlBackslash: "\\" };
+
+export const LEGENDS = {
+	qwerty: { name: "QWERTY", labels: {}, iso: ISO_US },
+	dvorak: {
+		name: "Dvorak",
+		labels: {
+			Minus: "[",
+			Equal: "]",
+			...lettersAt([
+				[TOP, "',.PYFGCRL/="],
+				[HOME, "AOEUIDHTNS-"],
+				[BOTTOM, ";QJKXBMWVZ"],
+			]),
+		},
+		iso: ISO_US,
+	},
+	colemak: {
+		name: "Colemak",
+		labels: lettersAt([
+			[TOP, "QWFPGJLUY;[]"],
+			[HOME, "ARSTDHNEIO'"],
+			[BOTTOM, "ZXCVBKM,./"],
+		]),
+		iso: ISO_US,
+	},
+	azerty: {
+		name: "AZERTY (French)",
+		labels: {
+			Backquote: "²",
+			Minus: ")",
+			Equal: "=",
+			Backslash: "*",
+			IntlBackslash: "<",
+			...lettersAt([
+				[TOP, "AZERTYUIOP^$"],
+				[HOME, "QSDFGHJKLMù"],
+				[BOTTOM, "WXCVBN,;:!"],
+			]),
+		},
+		iso: {},
+	},
+	qwertz: {
+		name: "QWERTZ (German)",
+		labels: {
+			Backquote: "^",
+			Minus: "ß",
+			Equal: "´",
+			Backslash: "#",
+			IntlBackslash: "<",
+			...lettersAt([
+				[TOP, "QWERTZUIOPÜ+"],
+				[HOME, "ASDFGHJKLÖÄ"],
+				[BOTTOM, "YXCVBNM,.-"],
+			]),
+		},
+		iso: {},
+	},
+} satisfies Record<string, { name: string; labels: Labels; iso: Labels }>;
+
+export const SHAPES = {
+	ansi: "ANSI (US)",
+	iso: "ISO (UK and Europe)",
+	ansi_split: "Split ANSI",
+	iso_split: "Split ISO",
+} as const;
+
+export type Legend = keyof typeof LEGENDS;
+export type Shape = keyof typeof SHAPES;
+export interface KeyboardLayout {
+	shape: Shape;
+	legend: Legend;
+}
+export const DEFAULT_LAYOUT: KeyboardLayout = { shape: "ansi", legend: "qwerty" };
+
+export const isShape = (v: unknown): v is Shape =>
+	typeof v === "string" && Object.hasOwn(SHAPES, v);
+export const isLegend = (v: unknown): v is Legend =>
+	typeof v === "string" && Object.hasOwn(LEGENDS, v);
+
+export interface Board {
+	caps: readonly KeyCap[];
+	width: number;
+	height: number;
+}
+
+const boards = new Map<string, Board>();
+
+/** The keys to draw for a layout. Cached; callers must not mutate the result. */
+export function board(layout: KeyboardLayout = DEFAULT_LAYOUT): Board {
+	const id = `${layout.shape}/${layout.legend}`;
+	const hit = boards.get(id);
+	if (hit) return hit;
+	const iso = layout.shape.startsWith("iso");
+	const isSplit = layout.shape.endsWith("_split");
+	const legend = LEGENDS[layout.legend];
+	const labels: Labels = { ...legend.labels, ...(iso ? legend.iso : {}) };
+	let caps = build(iso).map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
+	if (isSplit) caps = split(caps);
+	const b: Board = {
+		caps,
+		width: PAD + 4 + (isSplit ? SPLIT_GAP : 0),
+		height: 6.25,
+	};
+	boards.set(id, b);
+	return b;
+}
 
 /** Codes accepted from the app as-is; anything else is folded into "Other". */
-export const KNOWN_CODES: ReadonlySet<string> = new Set([...caps.map((c) => c.code), "Other"]);
+export const KNOWN_CODES: ReadonlySet<string> = new Set([
+	...build(false).map((c) => c.code),
+	...build(true).map((c) => c.code),
+	"Other",
+]);
