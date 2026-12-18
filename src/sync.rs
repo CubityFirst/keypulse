@@ -208,6 +208,7 @@ impl Engine {
         loop {
             match self.commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown(done)) => {
+                    self.collect_heat();
                     self.save();
                     let _ = done.send(());
                     return;
@@ -217,11 +218,13 @@ impl Engine {
                 Ok(Command::SignIn { flow, origin, outcome }) => self.signed_in(flow, origin, outcome),
                 Ok(Command::SignOut) => self.sign_out(),
                 Ok(Command::ClearHeatmaps) => {
+                    self.collect_heat(); // so what came before the press is cleared with it
                     self.heat.clear();
                     self.save();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.collect_heat();
                     self.save();
                     return;
                 }
@@ -271,7 +274,10 @@ impl Engine {
     fn collect_heat(&mut self) {
         if self.last_monitor_scan.is_none_or(|t| t.elapsed() >= MONITOR_SCAN_EVERY) {
             self.last_monitor_scan = Some(Instant::now());
-            self.heat.set_monitors(input::monitors());
+            if self.heat.set_monitors(input::monitors()) {
+                // A display swapped for another at the same place needs its own images.
+                self.last_heat_view = None;
+            }
         }
         for event in self.heat_events.try_iter() {
             self.heat.record(event);
