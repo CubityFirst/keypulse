@@ -1,8 +1,9 @@
-//! The window: lifetime stats, a keyboard and mouse whose keys glow as they're pressed, the
-//! words page (Advanced Tracking), the push status, and settings. Under `rune dev`, function-body edits here hot-patch live.
+//! The window: lifetime stats, a keyboard and mouse whose keys glow as they're pressed, click
+//! and hover heatmaps of every display, the words page (Advanced Tracking), the push status, and
+//! settings. Under `rune dev`, function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
-//! without rebuilding this view.
+//! without rebuilding this view. Heatmap images are `Pixels` the sync thread redraws in place.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,7 @@ use rune::{
 use crate::State;
 use crate::account;
 use crate::connect;
+use crate::heatmap::{self, HeatView};
 use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
 use crate::store::{Account, Config};
@@ -32,12 +34,21 @@ const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
 const STAT: TextStyle = TextStyle::new(20.0, 600.0);
 const BRAND: TextStyle = TextStyle::new(12.0, 650.0);
 
+/// The heatmap page's display layout is scaled to fit this box, in points.
+const HEAT_AREA: (f32, f32) = (1000.0, 212.0);
+/// Space between neighbouring displays in the heatmap layout.
+const DISPLAY_GAP: f32 = 6.0;
+
 /// What the window's body shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     /// The keyboard and mouse, lighting up as you press them.
     #[default]
     Keys,
+    /// Where buttons were pressed, on every display.
+    Clicks,
+    /// Where the pointer rested, on every display.
+    Hover,
     /// Advanced Tracking: the words, phrases and sentences you type most.
     Words,
 }
@@ -108,6 +119,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .items_center()
             .child(keyboard(s, &m))
             .child(mouse(s, &m)),
+        Page::Clicks | Page::Hover => heatmap(s, &m),
         Page::Words => words_page(s, &m),
     };
     let titlebar = row()
@@ -156,7 +168,7 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard and the Words page or, while settings is open,
+/// Switches the body between the keyboard, the two heatmaps and the Words page or, while settings is open,
 /// between the settings tabs.
 fn tabs(s: &State, m: &Mono) -> El {
     let strip = row().key("tabs").role("tablist").gap(2.0);
@@ -175,8 +187,17 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"));
     }
-    let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
-    strip.child(page_tab(Page::Keys, "tab/keys", "Keys")).child(page_tab(Page::Words, "tab/words", "Words"))
+    let page_tab = |page: Page, key: &'static str, label: &'static str| {
+        tab(key, label, s.page == page, m, move |s: &mut State| {
+            s.page = page;
+            s.confirm_clear_heat = false;
+        })
+    };
+    strip
+        .child(page_tab(Page::Keys, "tab/keys", "Keys"))
+        .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
+        .child(page_tab(Page::Hover, "tab/hover", "Hover"))
+        .child(page_tab(Page::Words, "tab/words", "Words"))
 }
 
 /// One tab in a tab strip; `on` is the selected one.
@@ -259,6 +280,95 @@ fn mouse(s: &State, m: &Mono) -> El {
                 ),
         )
         .child(text("MOUSE").font(SMALL).color(m.dim))
+}
+
+/// Every display, laid out as they're arranged, with the click or hover heatmap drawn over it.
+fn heatmap(s: &State, m: &Mono) -> El {
+    let heat = &s.heat;
+    let clicks = s.page == Page::Clicks;
+    let Some(bounds) = desktop_bounds(heat) else {
+        return text("Looking for displays…").key("heatmap/empty").font(BODY).color(m.dim);
+    };
+    let [left, top, width, height] = bounds;
+    let scale = (HEAT_AREA.0 / width as f32).min(HEAT_AREA.1 / height as f32);
+    let mut desktop = el()
+        .key("heatmap/desktop")
+        .role("group")
+        .label(if clicks { "Click heatmap" } else { "Hover heatmap" })
+        .size(width as f32 * scale, height as f32 * scale);
+    for d in &heat.displays {
+        let [x, y, w, h] = d.rect;
+        let at = ((x - left) as f32 * scale + DISPLAY_GAP / 2.0, (y - top) as f32 * scale + DISPLAY_GAP / 2.0);
+        let size = (w as f32 * scale - DISPLAY_GAP, h as f32 * scale - DISPLAY_GAP);
+        let name = if d.primary { format!("{} · main", d.number) } else { d.number.to_string() };
+        desktop = desktop.child(
+            el()
+                .key(format!("display/{}", d.number))
+                .label(format!("Display {name}, {w} × {h}"))
+                .absolute(at.0, at.1)
+                .size(size.0, size.1)
+                .radius(6.0)
+                .fill(m.key)
+                .border(1.0, m.edge)
+                .child(
+                    el().absolute(0.0, 0.0)
+                        .size(size.0, size.1)
+                        .radius(6.0)
+                        .pixels(if clicks { &d.clicks } else { &d.hover })
+                        .pixels_tint(m.text),
+                )
+                .child(
+                    // On a chip, so the label stays legible over a hotspot.
+                    row()
+                        .absolute(6.0, 6.0)
+                        .gap(6.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(m.key)
+                        .child(text(name).font(SMALL).color(m.text))
+                        .child(text(format!("{w}×{h}")).font(SMALL).color(m.label)),
+                ),
+        );
+    }
+    let count = heat.displays.len();
+    let displays = if count == 1 { "1 display".to_owned() } else { format!("{count} displays") };
+    let caption = if clicks {
+        let n = heat.clicks;
+        format!("{} {} on {displays} · stays on this computer", group(n), if n == 1 { "click" } else { "clicks" })
+    } else {
+        let min = (heat.dwell_ms / 60_000) as i64;
+        let rest = if min < 1 { "Under a minute".to_owned() } else { duration(min) };
+        format!("{rest} of pointer rests on {displays} · stays on this computer")
+    };
+    col()
+        .key("heatmap")
+        .gap(12.0)
+        .items_center()
+        .child(desktop)
+        .child(
+            row()
+                .gap(16.0)
+                .items_center()
+                .child(text(caption).key("heatmap/caption").font(SMALL).color(m.dim))
+                .child(button(
+                    "heatmap/clear",
+                    if s.confirm_clear_heat { "Press again to clear" } else { "Clear heatmaps" },
+                    m,
+                    clear_heatmaps,
+                )),
+        )
+}
+
+/// The rectangle around every display, `[x, y, w, h]` in physical pixels.
+fn desktop_bounds(heat: &HeatView) -> Option<[i32; 4]> {
+    let first = heat.displays.first()?.rect;
+    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0] + first[2], first[1] + first[3]);
+    for d in &heat.displays[1..] {
+        let [x, y, w, h] = d.rect;
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+    }
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
 /// A key-like element with a glow layer that fades in on press and gently out on release.
@@ -655,6 +765,16 @@ fn apps_row(s: &State, m: &Mono) -> El {
                         .truncate(),
                 ),
         )
+}
+
+/// Clears the click and hover heatmaps on the second press.
+fn clear_heatmaps(s: &mut State) {
+    if !s.confirm_clear_heat {
+        s.confirm_clear_heat = true;
+        return;
+    }
+    s.confirm_clear_heat = false;
+    s.send(Command::ClearHeatmaps);
 }
 
 /// Clears Advanced Tracking's counts on the second press.
@@ -1182,6 +1302,17 @@ pub fn scene_words_off(s: &mut State) {
     s.page = Page::Words;
 }
 
+pub fn scene_clicks(s: &mut State) {
+    scene_lit(s);
+    s.page = Page::Clicks;
+    s.heat = heatmap::demo();
+}
+
+pub fn scene_hover(s: &mut State) {
+    scene_clicks(s);
+    s.page = Page::Hover;
+}
+
 pub fn scene_error(s: &mut State) {
     s.snapshot.configured = true;
     s.snapshot.queued = 2;
@@ -1293,6 +1424,46 @@ mod tests {
         press(&mut rt, "settings/clear-words");
         assert!(rt.state.words.maps.is_empty());
         assert_eq!(rt.state.settings_message.as_deref(), Some("Word data cleared."));
+    }
+
+    #[test]
+    fn heatmap_tabs_show_every_display() {
+        let mut rt = runtime();
+        rt.state.heat = heatmap::demo();
+        rt.frame(0.0);
+        press(&mut rt, "tab/clicks");
+        assert_eq!(rt.state.page, Page::Clicks);
+        assert!(rt.find("display/1").is_some());
+        assert!(rt.find("display/2").is_some());
+        assert!(rt.find("key/KeyA").is_none());
+        press(&mut rt, "tab/hover");
+        assert_eq!(rt.state.page, Page::Hover);
+        assert!(rt.find("display/1").is_some());
+        press(&mut rt, "tab/keys");
+        assert!(rt.find("key/KeyA").is_some());
+    }
+
+    #[test]
+    fn clearing_heatmaps_takes_two_presses() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        rt.state.heat = heatmap::demo();
+        press(&mut rt, "tab/clicks");
+        press(&mut rt, "heatmap/clear");
+        assert!(rt.state.confirm_clear_heat, "the first press only asks");
+        press(&mut rt, "tab/hover");
+        assert!(!rt.state.confirm_clear_heat, "switching tabs drops the question");
+        press(&mut rt, "heatmap/clear");
+        press(&mut rt, "heatmap/clear");
+        assert!(!rt.state.confirm_clear_heat);
+    }
+
+    #[test]
+    fn desktop_bounds_cover_every_display() {
+        let mut heat = heatmap::demo();
+        assert_eq!(desktop_bounds(&heat), Some([0, 0, 4480, 1440]));
+        heat.displays.clear();
+        assert_eq!(desktop_bounds(&heat), None);
     }
 
     #[test]

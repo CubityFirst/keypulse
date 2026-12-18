@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::heatmap::HeatSaved;
 use crate::stats::{Batch, Tally};
 use crate::words::WordStats;
 
@@ -168,6 +169,16 @@ impl Store {
 
     pub fn save_saved(&self, saved: &Saved) {
         self.write("state.json", saved);
+    }
+
+    /// The click and hover heatmaps. Kept apart from `state.json`, which they would dwarf,
+    /// and never uploaded.
+    pub fn load_heat(&self) -> HeatSaved {
+        self.read("heatmap.json").unwrap_or_default()
+    }
+
+    pub fn save_heat(&self, heat: &HeatSaved) {
+        self.write("heatmap.json", heat);
     }
 
     pub fn load_account(&self) -> Option<Account> {
