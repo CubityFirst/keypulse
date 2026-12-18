@@ -2,7 +2,7 @@
 //! interval is reached, uploads them to the Worker with retries, saves state, and feeds the
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
 //! With app tracking on, it also resolves the hook's per-window counts to app names. It also
-//! keeps the click and hover heatmaps.
+//! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,7 @@ use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::connect::{self, Outcome};
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
+use crate::history::{self, DayLog, DaysView};
 use crate::input;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store};
@@ -31,6 +32,8 @@ const ACCOUNT_RETRY: Duration = Duration::from_secs(5 * 60);
 const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
 /// How often the heatmap images redraw while the window is open and the pointer is busy.
 const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
+/// How often the keyboard heatmap catches up while the window is open and keys are pressed.
+const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
 
 pub enum Command {
     PushNow,
@@ -114,6 +117,9 @@ pub struct Engine {
     last_monitor_scan: Option<Instant>,
     last_heat_render: Option<Instant>,
     last_heat_view: Option<HeatSignature>,
+    days: DayLog,
+    last_days_publish: Option<Instant>,
+    last_days_view: Option<DaysView>,
 }
 
 /// The result of one `/v1/me` check, with the picture when it changed: its bytes and the
@@ -149,6 +155,7 @@ impl Engine {
         input_error: Option<String>,
         heat: Heatmap,
         heat_events: Receiver<heatmap::Event>,
+        days: DayLog,
     ) {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
@@ -184,6 +191,9 @@ impl Engine {
             last_monitor_scan: None,
             last_heat_render: None,
             last_heat_view: None,
+            days,
+            last_days_publish: None,
+            last_days_view: None,
         };
         std::thread::Builder::new()
             .name("keypulse-sync".into())
@@ -260,6 +270,7 @@ impl Engine {
         self.poll_account();
         self.start_account_check();
         self.collect_heat();
+        self.days.credit(&self.shared.counters.snapshot(), history::today());
 
         let activity = self.shared.counters.activity();
         if activity != self.last_activity {
@@ -272,7 +283,24 @@ impl Engine {
         if visible {
             self.publish();
             self.publish_heat();
+            self.publish_days();
         }
+    }
+
+    /// Hands the window the counts per day, at most once a second, when they've changed.
+    fn publish_days(&mut self) {
+        if self.last_days_publish.is_some_and(|t| t.elapsed() < DAYS_PUBLISH_EVERY) {
+            return;
+        }
+        self.last_days_publish = Some(Instant::now());
+        let mut lifetime = self.saved.lifetime.clone();
+        lifetime.add(&self.shared.counters.snapshot());
+        let view = self.days.view(lifetime);
+        if self.last_days_view.as_ref() == Some(&view) {
+            return;
+        }
+        self.last_days_view = Some(view.clone());
+        self.handle.update(move |s, _| s.days = view);
     }
 
     /// Bins the hook's click and rest events, and keeps the display layout current.
@@ -324,6 +352,7 @@ impl Engine {
     fn seal(&mut self, reason: SealReason) {
         let now = now_ms();
         let tally = self.shared.counters.drain();
+        self.days.sealed(&tally, history::today());
         let started_at = std::mem::replace(&mut self.saved.batch_started_at, now);
         if tally.is_empty() {
             return;
@@ -355,6 +384,7 @@ impl Engine {
     fn reset_totals(&mut self) {
         self.seal(SealReason::Manual);
         self.saved.lifetime = Default::default();
+        self.days.clear(); // or a week could add up to more than all time
         self.save();
     }
 
@@ -764,10 +794,17 @@ impl Engine {
     }
 
     fn save(&mut self) {
-        self.saved.pending = self.shared.counters.snapshot();
+        // The days are credited up to exactly what's saved as pending, which the counters are
+        // restored with at startup, so nothing is counted twice or missed.
+        let pending = self.shared.counters.snapshot();
+        self.days.credit(&pending, history::today());
+        self.saved.pending = pending;
         self.store.save_saved(&self.saved);
         if self.heat.take_unsaved() {
             self.store.save_heat(self.heat.saved());
+        }
+        if self.days.take_unsaved() {
+            self.store.save_days(&self.days.to_saved());
         }
         self.dirty = false;
         self.last_save = Instant::now();
