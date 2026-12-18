@@ -1,5 +1,15 @@
 // Served at /static/*. Kept inline so the Worker has no build step for assets.
 
+// The switch-pulse mark, same shapes as assets/icon.svg in the app.
+const ICON_PATHS = `<path d="M32 256H112A16 16 0 0 0 128 240V208A80 80 0 0 1 208 128H304A80 80 0 0 1 384 208V240A16 16 0 0 0 400 256H480V128A96 96 0 0 0 384 32H128A96 96 0 0 0 32 128Z"/><path d="M32 320H112A80 80 0 0 0 192 240V208A16 16 0 0 1 208 192H304A16 16 0 0 1 320 208V240A80 80 0 0 0 400 320H480V384A96 96 0 0 1 384 480H128A96 96 0 0 1 32 384Z"/>`;
+
+/** Inline mark for page markup; takes the surrounding text colour. */
+export const ICON_INLINE = (cls: string) =>
+	`<svg class="${cls}" viewBox="0 0 512 512" fill="currentColor" aria-hidden="true" focusable="false">${ICON_PATHS}</svg>`;
+
+/** Standalone favicon; follows the browser's light/dark scheme. */
+export const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="#111"><style>@media (prefers-color-scheme: dark) { svg { fill: #f0f0f0 } }</style>${ICON_PATHS}</svg>`;
+
 export const CSS = String.raw`
 :root {
 	color-scheme: dark light;
@@ -47,7 +57,7 @@ a:hover { text-decoration-color: currentColor; }
 
 .top { display: flex; align-items: center; gap: 24px; padding: 14px 28px; border-bottom: 1px solid var(--edge); }
 .brand { font-weight: 650; font-size: 15px; letter-spacing: -0.01em; text-decoration: none; display: flex; align-items: center; gap: 10px; }
-.brand-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text); box-shadow: 0 0 12px var(--glow-edge); }
+.brand-mark { width: 18px; height: 18px; flex: none; }
 .nav { display: flex; gap: 4px; flex: 1; }
 .nav a { text-decoration: none; color: var(--dim); padding: 4px 10px; border-radius: 6px; font-weight: 500; font-size: 13px; }
 .nav a:hover { color: var(--text); background: var(--track); }
@@ -156,6 +166,7 @@ summary { cursor: pointer; }
 .connect { max-width: 460px; }
 .connect h1 { margin-bottom: 12px; line-height: 1.35; }
 .connect h1 b { font-weight: 650; }
+.connect-mark .brand-mark { width: 22px; height: 22px; }
 .connect-mark { width: 44px; height: 44px; margin: 0 auto 20px; border-radius: 12px; border: 1px solid var(--edge-strong); display: grid; place-items: center; background: var(--key); box-shadow: 0 0 24px var(--glow); }
 .connect-actions { justify-content: center; }
 .profile-form { display: grid; gap: 18px; max-width: 620px; }
@@ -354,6 +365,6 @@ export const JS = String.raw`
 /** Content hash for cache-busting the asset URLs. */
 export const ASSET_VERSION = (() => {
 	let h = 0x811c9dc5;
-	for (const ch of CSS + JS) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193);
+	for (const ch of CSS + JS + FAVICON_SVG) h = Math.imul(h ^ ch.charCodeAt(0), 0x01000193);
 	return (h >>> 0).toString(36);
 })();

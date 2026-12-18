@@ -206,6 +206,19 @@ describe("site", () => {
 		expect(await res.text()).toContain("Sign in with cubityfir.st");
 	});
 
+	it("links and serves the switch-pulse favicon", async () => {
+		const page = await (await exports.default.fetch(`${ORIGIN}/`)).text();
+		const href = page.match(/<link rel="icon" href="([^"]+)" type="image\/svg\+xml"/)?.[1];
+		expect(href).toMatch(/^\/static\/icon\.svg\?v=/);
+		expect(page).toContain('<svg class="brand-mark"');
+		for (const path of [href!, "/favicon.ico"]) {
+			const res = await exports.default.fetch(`${ORIGIN}${path}`);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("Content-Type")).toBe("image/svg+xml");
+			expect(await res.text()).toContain('viewBox="0 0 512 512"');
+		}
+	});
+
 	it("redirects protected pages to sign-in", async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/devices`, { redirect: "manual" });
 		expect(res.status).toBe(303);
