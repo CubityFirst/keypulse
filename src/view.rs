@@ -490,7 +490,8 @@ fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
 /// The settings tabs, picked in the header while settings is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
-    /// Signing in, the upload token, the device name and the ingest URL.
+    /// Who you're signed in as and the device name; the upload token and ingest URL under
+    /// "Advanced setup".
     #[default]
     Account,
     /// How often counts are pushed.
@@ -529,28 +530,75 @@ fn account_tab(s: &State, m: &Mono) -> El {
     } else {
         button("settings/sign-in", "Sign in with cubityfir.st", m, sign_in)
     };
-    panel("settings/account", "Account")
+    let mut tab = panel("settings/account", "Account")
+        .gap(12.0)
+        .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m).grow(1.0)).child(account_button))
         .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_end()
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0))
-                .child(account_button),
+            field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name)
+                .w(320.0),
         )
-        .child(
+        .child(advanced_setup_toggle(s.advanced_setup, m));
+    if s.advanced_setup {
+        tab = tab.child(
             row()
+                .key("settings/advanced-setup")
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(1.0).flex_basis(0.0))
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0).flex_basis(0.0))
                 .child(
                     field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint)
-                        .grow(2.0)
+                        .grow(1.0)
                         .flex_basis(0.0),
                 ),
-        )
-        .child(el().grow(1.0))
-        .child(save_row(Some(("settings/account/save", save_account)), s, m))
+        );
+    }
+    // Open, the fields fill the panel; closed, Save sits at the bottom like the other tabs'.
+    if !s.advanced_setup {
+        tab = tab.child(el().grow(1.0));
+    }
+    tab.child(save_row(Some(("settings/account/save", save_account)), s, m))
+}
+
+/// Who the token belongs to, as one line: "Signed in as Ada Lovelace · ada@example.com".
+fn signed_in_as(s: &State, m: &Mono) -> El {
+    let line = row().key("settings/signed-in").gap(6.0).items_center().min_w(0.0);
+    let Some(account) = s.account.as_ref().filter(|_| s.has_token) else {
+        let words = if s.has_token { "Connected with an upload token" } else { "Not signed in" };
+        return line.child(text(words).font(BODY).color(m.dim));
+    };
+    let Some(name) = account.display_name() else {
+        return line.child(text("Signed in").font(BODY).color(m.dim));
+    };
+    // Who, apart from the words around it, so it can be covered on its own.
+    let mut who = row()
+        .key("settings/signed-in/who")
+        .gap(6.0)
+        .items_center()
+        .min_w(0.0)
+        .child(text(name.to_owned()).key("settings/signed-in/name").font(LABEL).color(m.text).truncate());
+    // The email only when it isn't already the name shown.
+    if let Some(email) = account.email.as_deref().filter(|e| *e != name) {
+        who = who
+            .child(text("·").font(BODY).color(m.dim))
+            .child(text(email.to_owned()).key("settings/signed-in/email").font(BODY).color(m.dim).shrink().truncate());
+    }
+    line.child(text("Signed in as").font(BODY).color(m.dim)).child(who.shrink())
+}
+
+/// "Advanced setup", which shows or hides the upload token and ingest URL.
+fn advanced_setup_toggle(open: bool, m: &Mono) -> El {
+    row()
+        .key("settings/advanced-setup/toggle")
+        .role("button")
+        .label("Advanced setup")
+        .expanded(open)
+        .focusable(true)
+        .h(20.0)
+        .gap(6.0)
+        .items_center()
+        .on_press(|s: &mut State| s.advanced_setup = !s.advanced_setup)
+        .child(icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(m.dim))
+        .child(text("Advanced setup").font(LABEL).color(m.dim))
 }
 
 /// How often keypulse pushes: after so many keys, or so many hours, whichever comes first.
@@ -706,7 +754,7 @@ fn clear(s: &mut State, danger: Danger) {
 /// The body of a settings tab. Every tab is as tall as the tallest, so switching doesn't move
 /// anything.
 fn panel(key: &'static str, title: &'static str) -> El {
-    col().key(key).role("tabpanel").label(title).w_full().h(200.0).gap(16.0)
+    col().key(key).role("tabpanel").label(title).w_full().h(236.0).gap(16.0)
 }
 
 /// A Save button's key and what it does.
@@ -1350,6 +1398,18 @@ static ARROW_LEFT: Icon = Icon {
     body: r#"<path d="M12 19l-7-7 7-7M19 12H5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static CHEVRON_RIGHT: Icon = Icon {
+    name: "keypulse-chevron-right",
+    view: 24.0,
+    body: r#"<path d="M9 18l6-6-6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static CHEVRON_DOWN: Icon = Icon {
+    name: "keypulse-chevron-down",
+    view: 24.0,
+    body: r#"<path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// `1234567` → `1,234,567`.
 pub fn group(n: u64) -> String {
     let digits = n.to_string();
@@ -1414,6 +1474,11 @@ pub fn scene_privacy(s: &mut State) {
 pub fn scene_settings(s: &mut State) {
     scene_lit(s);
     s.settings_open = true;
+}
+
+pub fn scene_settings_advanced(s: &mut State) {
+    scene_settings(s);
+    s.advanced_setup = true;
 }
 
 pub fn scene_settings_pulse(s: &mut State) {
@@ -1493,7 +1558,7 @@ mod tests {
         rt.frame(0.0);
         press(&mut rt, "tab/settings");
         assert!(rt.state.settings_open);
-        assert!(rt.find("settings/endpoint").is_some());
+        assert!(rt.find("settings/device").is_some());
         assert!(rt.find("key/KeyA").is_none());
     }
 
@@ -1700,6 +1765,36 @@ mod tests {
     }
 
     #[test]
+    fn account_tab_says_who_and_tucks_away_token_and_url() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/name").is_some());
+        assert!(rt.find("settings/signed-in/email").is_some());
+        assert!(rt.find("settings/device").is_some(), "device name stays out front");
+        assert!(rt.find("settings/token").is_none(), "token is under Advanced setup");
+        assert!(rt.find("settings/endpoint").is_none(), "ingest URL is under Advanced setup");
+
+        press(&mut rt, "settings/advanced-setup/toggle");
+        assert!(rt.state.advanced_setup);
+        assert!(rt.find("settings/token").is_some());
+        assert!(rt.find("settings/endpoint").is_some());
+        press(&mut rt, "settings/advanced-setup/toggle");
+        assert!(rt.find("settings/token").is_none());
+
+        // The email alone isn't repeated after itself.
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/name").is_some());
+        assert!(rt.find("settings/signed-in/email").is_none());
+    }
+
+    #[test]
     fn header_tabs_switch_pages_or_settings_tabs() {
         let mut rt = runtime();
         rt.frame(0.0);
@@ -1712,9 +1807,9 @@ mod tests {
         assert!(rt.find("tab/keys").is_none());
         assert!(rt.find("tab/settings").is_none());
         assert_eq!(rt.find("settings/back"), Some(gear), "back sits where the gear was");
-        assert!(rt.find("settings/token").is_some(), "Account is the first tab");
+        assert!(rt.find("settings/device").is_some(), "Account is the first tab");
         press(&mut rt, "settings/tab/pulse");
-        assert!(rt.find("settings/token").is_none());
+        assert!(rt.find("settings/device").is_none());
         assert!(rt.find("settings/every-keys").is_some());
         press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/apps/switch").is_some());

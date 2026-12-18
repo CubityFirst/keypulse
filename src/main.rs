@@ -66,6 +66,8 @@ pub struct State {
     pub settings_open: bool,
     /// Which settings tab shows in the header: Account, Pulse or General.
     pub settings_tab: SettingsTab,
+    /// Whether the Account tab shows the upload token and ingest URL.
+    pub advanced_setup: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
@@ -101,6 +103,7 @@ impl State {
             identity_hovered: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
+            advanced_setup: false,
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
@@ -236,6 +239,7 @@ fn main() {
             ("lit", view::scene_lit),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
+            ("settings-advanced", view::scene_settings_advanced),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
             ("settings-danger", view::scene_settings_danger),
