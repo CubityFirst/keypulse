@@ -11,6 +11,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 ## Features
 
 - **Live keyboard and mouse** that glow as you use them, with lifetime totals and mouse travel as a real distance.
+- **Click and hover heatmaps** for every display, laid out the way your monitors are arranged. They're saved in `heatmap.json` and never uploaded; **Clear heatmaps** on the heatmap page resets them.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
 - **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
@@ -30,14 +31,14 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, settings, error, words, words-off; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, settings, error, words, words-off, clicks, hover; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
 
 ## Data
 
-Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), and the cached account in `account.json` / `avatar.bin`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
+Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), and the cached account in `account.json` / `avatar.bin`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
 
 The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented in [`worker/README.md`](worker/README.md).
 
@@ -46,6 +47,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | Path | What it does |
 | --- | --- |
 | `src/input/` | Low-level keyboard and mouse hooks, and (`text_windows.rs`) reading keys back as text for Advanced tracking. |
+| `src/heatmap.rs` | Click and hover heatmaps: binning per display and rendering. |
 | `src/keyboard.rs` | The 104-key layout and scan-code mapping. |
 | `src/stats.rs` | Lock-free counters, batches and key glows. |
 | `src/sync.rs` | Sealing batches, uploads, retries and saving state. |

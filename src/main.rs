@@ -5,6 +5,8 @@
 //! With Advanced Tracking turned on in Settings, it also counts the words, phrases and
 //! sentences you type, which stay on this computer ([`words`]).
 //!
+//! It also keeps click and hover heatmaps for each display, which stay on this computer too.
+//!
 //! Closing the window keeps counting in the tray; quit from the tray menu.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -12,6 +14,7 @@
 
 mod account;
 mod connect;
+mod heatmap;
 mod input;
 mod install;
 mod keyboard;
@@ -29,6 +32,7 @@ use std::time::Duration;
 
 use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
+use crate::heatmap::{HeatView, Heatmap};
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
@@ -47,8 +51,9 @@ pub struct State {
     pub word_commands: Option<Sender<words::Command>>,
     pub config: Config,
     pub has_token: bool,
-    /// The keyboard, or the Words page.
+    /// The keyboard, one of the heatmaps, or the Words page.
     pub page: Page,
+    pub heat: HeatView,
     /// What Advanced Tracking has counted.
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
@@ -66,6 +71,8 @@ pub struct State {
     pub start_with_windows: rune::LoginItemStatus,
     /// "Clear word data" was pressed once; the next press clears it.
     pub confirm_clear_words: bool,
+    /// "Clear heatmaps" was pressed once; the next press clears them.
+    pub confirm_clear_heat: bool,
     pub settings_message: Option<String>,
     /// The browser sign-in in progress, as its cancel flag.
     pub sign_in: Option<Arc<AtomicBool>>,
@@ -86,6 +93,7 @@ impl State {
             config: Config::default(),
             has_token: false,
             page: Page::default(),
+            heat: HeatView::default(),
             words: WordView::default(),
             word_pick: None,
             account: None,
@@ -96,6 +104,7 @@ impl State {
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
             confirm_clear_words: false,
+            confirm_clear_heat: false,
             settings_message: None,
             sign_in: None,
             endpoint: TextEdit::new(""),
@@ -225,6 +234,8 @@ fn main() {
             ("error", view::scene_error),
             ("words", view::scene_words),
             ("words-off", view::scene_words_off),
+            ("clicks", view::scene_clicks),
+            ("hover", view::scene_hover),
         ],
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
@@ -237,11 +248,13 @@ fn main() {
     let mut tray = None;
     if !headless {
         let (text_tx, text_rx) = mpsc::channel();
-        let input_error = input::start(shared.clone(), text_tx).err();
+        let (heat_tx, heat_rx) = mpsc::channel();
+        let input_error = input::start(shared.clone(), text_tx, heat_tx).err();
         if let Some(err) = &input_error {
             eprintln!("keypulse: {err}");
         }
-        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error);
+        let heat = Heatmap::new(store.load_heat());
+        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx);
         words::spawn(shared.clone(), store.clone(), handle.clone(), text_rx, words_rx);
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {

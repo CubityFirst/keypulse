@@ -1,7 +1,8 @@
 //! The sync thread: seals pending counts into batches when the keypress threshold or the time
 //! interval is reached, uploads them to the Worker with retries, saves state, and feeds the
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
-//! With app tracking on, it also resolves the hook's per-window counts to app names.
+//! With app tracking on, it also resolves the hook's per-window counts to app names. It also
+//! keeps the click and hover heatmaps.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ use rune::AppHandle;
 use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::connect::{self, Outcome};
+use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::input;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store};
@@ -25,6 +27,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often to re-check who the token belongs to, and how soon to retry after a failure.
 const ACCOUNT_EVERY: Duration = Duration::from_secs(60 * 60);
 const ACCOUNT_RETRY: Duration = Duration::from_secs(5 * 60);
+/// How often to look for displays being connected, moved or resized.
+const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
+/// How often the heatmap images redraw while the window is open and the pointer is busy.
+const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 
 pub enum Command {
     PushNow,
@@ -35,6 +41,8 @@ pub enum Command {
     SignIn { flow: Arc<AtomicBool>, origin: String, outcome: Outcome },
     /// Revoke the token on the server (best effort), forget it and the cached account.
     SignOut,
+    /// Zero the click and hover heatmaps.
+    ClearHeatmaps,
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -97,6 +105,11 @@ pub struct Engine {
     account: Option<Account>,
     account_job: Option<Receiver<AccountCheck>>,
     next_account_check: Instant,
+    heat: Heatmap,
+    heat_events: Receiver<heatmap::Event>,
+    last_monitor_scan: Option<Instant>,
+    last_heat_render: Option<Instant>,
+    last_heat_view: Option<HeatSignature>,
 }
 
 /// The result of one `/v1/me` check, with the picture when it changed: its bytes and the
@@ -130,6 +143,8 @@ impl Engine {
         handle: AppHandle<State>,
         commands: Receiver<Command>,
         input_error: Option<String>,
+        heat: Heatmap,
+        heat_events: Receiver<heatmap::Event>,
     ) {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
@@ -160,6 +175,11 @@ impl Engine {
             account: None,
             account_job: None,
             next_account_check: Instant::now(),
+            heat,
+            heat_events,
+            last_monitor_scan: None,
+            last_heat_render: None,
+            last_heat_view: None,
         };
         std::thread::Builder::new()
             .name("keypulse-sync".into())
@@ -196,6 +216,10 @@ impl Engine {
                 Ok(Command::SaveSettings { config, token }) => self.save_settings(config, token),
                 Ok(Command::SignIn { flow, origin, outcome }) => self.signed_in(flow, origin, outcome),
                 Ok(Command::SignOut) => self.sign_out(),
+                Ok(Command::ClearHeatmaps) => {
+                    self.heat.clear();
+                    self.save();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.save();
@@ -227,6 +251,7 @@ impl Engine {
         self.start_upload();
         self.poll_account();
         self.start_account_check();
+        self.collect_heat();
 
         let activity = self.shared.counters.activity();
         if activity != self.last_activity {
@@ -238,7 +263,35 @@ impl Engine {
         }
         if visible {
             self.publish();
+            self.publish_heat();
         }
+    }
+
+    /// Bins the hook's click and rest events, and keeps the display layout current.
+    fn collect_heat(&mut self) {
+        if self.last_monitor_scan.is_none_or(|t| t.elapsed() >= MONITOR_SCAN_EVERY) {
+            self.last_monitor_scan = Some(Instant::now());
+            self.heat.set_monitors(input::monitors());
+        }
+        for event in self.heat_events.try_iter() {
+            self.heat.record(event);
+        }
+    }
+
+    /// Redraws the heatmap images, at most once a second, and hands the window a new
+    /// [`HeatView`] when the displays or totals change.
+    fn publish_heat(&mut self) {
+        if !self.heat.is_stale() || self.last_heat_render.is_some_and(|t| t.elapsed() < HEAT_RENDER_EVERY) {
+            return;
+        }
+        self.last_heat_render = Some(Instant::now());
+        let view: HeatView = self.heat.render();
+        let signature = view.signature();
+        if self.last_heat_view.as_ref() == Some(&signature) {
+            return;
+        }
+        self.last_heat_view = Some(signature);
+        self.handle.update(move |s, _| s.heat = view);
     }
 
     /// Turns the hook's per-window counts into per-app counts on the pending batch. Runs every
@@ -690,6 +743,9 @@ impl Engine {
     fn save(&mut self) {
         self.saved.pending = self.shared.counters.snapshot();
         self.store.save_saved(&self.saved);
+        if self.heat.take_unsaved() {
+            self.store.save_heat(self.heat.saved());
+        }
         self.dirty = false;
         self.last_save = Instant::now();
     }

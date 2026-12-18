@@ -8,11 +8,15 @@
 //!
 //! With app tracking on (also off by default), each counted press also notes the foreground
 //! window, which the sync thread later resolves to an app name with [`window_app`].
+//!
+//! Pointer positions go to the heatmaps ([`crate::heatmap`]), which bin them per display and
+//! keep them on this computer.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
 
+use crate::heatmap::{Event, LINGER_CAP_MS, Monitor};
 use crate::keyboard::{self, GLOW_WHEEL, MouseButton, glow_for_button};
 use crate::stats::Shared;
 use crate::words::Edit;
@@ -23,16 +27,28 @@ mod text_windows;
 mod windows;
 
 /// Starts capturing keyboard and mouse input system-wide. While Advanced Tracking is on, key
-/// presses and clicks also go to `text`.
-pub fn start(shared: Arc<Shared>, text: Sender<TextEvent>) -> Result<(), String> {
+/// presses and clicks also go to `text`. Click positions and pointer rests go to `heat`.
+pub fn start(shared: Arc<Shared>, text: Sender<TextEvent>, heat: Sender<Event>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows::start(Input::new(shared).with_text(text))
+        windows::start(Input::new(shared).with_text(text).with_heat(heat))
     }
     #[cfg(not(windows))]
     {
-        let _ = (shared, text);
+        let _ = (shared, text, heat);
         Err("Global input capture is only implemented on Windows so far.".into())
+    }
+}
+
+/// The connected displays in physical pixels, matching the coordinates the hook reports.
+pub fn monitors() -> Vec<Monitor> {
+    #[cfg(windows)]
+    {
+        windows::monitors()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
 }
 
@@ -142,9 +158,12 @@ pub struct Input {
     down: Box<[AtomicBool]>,
     wheel_rest: [AtomicI32; 2],
     last_pos: AtomicU64,
+    /// When the pointer arrived at `last_pos`, in the hook's millisecond clock.
+    last_move_ms: AtomicU32,
     has_pos: AtomicBool,
     travel_rest: AtomicU64,
     text: Option<Sender<TextEvent>>,
+    heat: Option<Sender<Event>>,
 }
 
 impl Input {
@@ -154,15 +173,28 @@ impl Input {
             down: (0..KEY_SLOTS).map(|_| AtomicBool::new(false)).collect(),
             wheel_rest: Default::default(),
             last_pos: AtomicU64::new(0),
+            last_move_ms: AtomicU32::new(0),
             has_pos: AtomicBool::new(false),
             travel_rest: AtomicU64::new(0f64.to_bits()),
             text: None,
+            heat: None,
         }
     }
 
     pub fn with_text(mut self, text: Sender<TextEvent>) -> Self {
         self.text = Some(text);
         self
+    }
+
+    pub fn with_heat(mut self, heat: Sender<Event>) -> Self {
+        self.heat = Some(heat);
+        self
+    }
+
+    fn heat(&self, event: Event) {
+        if let Some(tx) = &self.heat {
+            let _ = tx.send(event);
+        }
     }
 
     /// The switch generation to stamp on an event, if Advanced Tracking wants input right now.
@@ -227,9 +259,11 @@ impl Input {
         }
     }
 
-    pub fn button(&self, button: MouseButton, down: bool) {
+    /// A mouse button went down or up with the pointer at `(x, y)`.
+    pub fn button(&self, button: MouseButton, down: bool, x: i32, y: i32) {
         let glow = glow_for_button(button);
         if down {
+            self.heat(Event::Click { x, y });
             if let Some(generation) = self.text_generation() {
                 self.text(TextEvent::Click { generation }, generation);
             }
@@ -252,14 +286,20 @@ impl Input {
         }
     }
 
-    /// The pointer moved to `(x, y)` in screen pixels.
-    pub fn moved(&self, x: i32, y: i32) {
+    /// The pointer moved to `(x, y)` in screen pixels at `time_ms` (the hook's millisecond
+    /// clock, which wraps). The time since the previous move is how long it rested there.
+    pub fn moved(&self, x: i32, y: i32, time_ms: u32) {
         let packed = ((x as u32 as u64) << 32) | y as u32 as u64;
         let prev = self.last_pos.swap(packed, Relaxed);
+        let prev_ms = self.last_move_ms.swap(time_ms, Relaxed);
         if !self.has_pos.swap(true, Relaxed) {
             return;
         }
         let (px, py) = ((prev >> 32) as u32 as i32, prev as u32 as i32);
+        let rested = time_ms.wrapping_sub(prev_ms).min(LINGER_CAP_MS);
+        if rested > 0 {
+            self.heat(Event::Dwell { x: px, y: py, ms: rested });
+        }
         let step = f64::hypot((x - px) as f64, (y - py) as f64);
         if step > MAX_STEP_PX {
             return;
@@ -335,24 +375,45 @@ mod tests {
     fn clicks_reach_the_words_thread_only_while_tracking() {
         let (tx, rx) = std::sync::mpsc::channel();
         let input = Input::new(Arc::new(Shared::default())).with_text(tx);
-        input.button(MouseButton::Left, true);
+        input.button(MouseButton::Left, true, 0, 0);
         assert!(rx.try_recv().is_err());
         input.shared.advanced.store(true, Relaxed);
-        input.button(MouseButton::Left, true);
+        input.button(MouseButton::Left, true, 0, 0);
         assert_eq!(rx.try_recv(), Ok(TextEvent::Click { generation: 0 }));
         input.shared.advanced_toggles.store(7, Relaxed);
-        input.button(MouseButton::Left, true);
+        input.button(MouseButton::Left, true, 0, 0);
         assert_eq!(rx.try_recv(), Ok(TextEvent::Click { generation: 7 }), "stamped when captured");
     }
 
     #[test]
     fn travel_keeps_fractions_and_skips_warps() {
         let input = input();
-        input.moved(0, 0);
+        input.moved(0, 0, 0);
         for i in 1..=10 {
-            input.moved(i, i); // ten steps of √2
+            input.moved(i, i, 0); // ten steps of √2
         }
-        input.moved(9000, 9000);
+        input.moved(9000, 9000, 0);
         assert_eq!(input.shared.counters.snapshot().mouse.distance_px, 14);
+    }
+
+    #[test]
+    fn rests_and_clicks_feed_the_heatmap() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = input().with_heat(tx);
+        input.moved(10, 20, u32::MAX - 99); // the first position has no rest yet
+        input.moved(30, 40, 400); // 500 ms at (10, 20), across the clock wrapping
+        input.moved(31, 40, 400); // no time passed: nothing to report
+        input.button(MouseButton::Left, true, 31, 40);
+        input.button(MouseButton::Left, false, 31, 40);
+        input.moved(0, 0, 400 + 3_600_000); // an hour away counts as the cap
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(
+            events,
+            [
+                Event::Dwell { x: 10, y: 20, ms: 500 },
+                Event::Click { x: 31, y: 40 },
+                Event::Dwell { x: 31, y: 40, ms: LINGER_CAP_MS },
+            ]
+        );
     }
 }

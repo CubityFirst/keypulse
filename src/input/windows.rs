@@ -13,9 +13,11 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 
-use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
@@ -27,11 +29,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::Input;
 use super::text_windows::app_name as process_name;
+use crate::heatmap::Monitor;
 use crate::keyboard::MouseButton;
 
 static INPUT: OnceLock<Input> = OnceLock::new();
 
 const XBUTTON1: u16 = 1;
+/// `MONITORINFOF_PRIMARY`.
+const PRIMARY: u32 = 1;
 
 pub fn start(input: Input) -> Result<(), String> {
     INPUT.set(input).map_err(|_| "Input capture already started.".to_owned())?;
@@ -112,16 +117,18 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if info.flags & LLMHF_INJECTED == 0 {
             let high = (info.mouseData >> 16) as u16;
             let x_button = || if high == XBUTTON1 { MouseButton::Back } else { MouseButton::Forward };
+            // Low-level hooks always report per-monitor-aware physical coordinates.
+            let (x, y) = (info.pt.x, info.pt.y);
             match wparam as u32 {
-                WM_MOUSEMOVE => input.moved(info.pt.x, info.pt.y),
-                WM_LBUTTONDOWN => input.button(MouseButton::Left, true),
-                WM_LBUTTONUP => input.button(MouseButton::Left, false),
-                WM_RBUTTONDOWN => input.button(MouseButton::Right, true),
-                WM_RBUTTONUP => input.button(MouseButton::Right, false),
-                WM_MBUTTONDOWN => input.button(MouseButton::Middle, true),
-                WM_MBUTTONUP => input.button(MouseButton::Middle, false),
-                WM_XBUTTONDOWN => input.button(x_button(), true),
-                WM_XBUTTONUP => input.button(x_button(), false),
+                WM_MOUSEMOVE => input.moved(x, y, info.time),
+                WM_LBUTTONDOWN => input.button(MouseButton::Left, true, x, y),
+                WM_LBUTTONUP => input.button(MouseButton::Left, false, x, y),
+                WM_RBUTTONDOWN => input.button(MouseButton::Right, true, x, y),
+                WM_RBUTTONUP => input.button(MouseButton::Right, false, x, y),
+                WM_MBUTTONDOWN => input.button(MouseButton::Middle, true, x, y),
+                WM_MBUTTONUP => input.button(MouseButton::Middle, false, x, y),
+                WM_XBUTTONDOWN => input.button(x_button(), true, x, y),
+                WM_XBUTTONUP => input.button(x_button(), false, x, y),
                 WM_MOUSEWHEEL => input.wheel(high as i16 as i32, false),
                 WM_MOUSEHWHEEL => input.wheel(high as i16 as i32, true),
                 _ => {}
@@ -176,6 +183,43 @@ fn hosted_app(frame: HWND, frame_pid: u32) -> Option<u32> {
     // SAFETY: `visit` matches WNDENUMPROC and only runs during this call.
     unsafe { EnumChildWindows(frame, Some(visit), &mut search as *mut Search as LPARAM) };
     (search.found != 0).then_some(search.found)
+}
+
+/// The connected displays, in the same physical pixels the mouse hook reports.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `data` is the `&mut Vec<Monitor>` passed to `EnumDisplayMonitors` below, which
+        // calls this synchronously while that borrow is live.
+        let out = unsafe { &mut *(data as *mut Vec<Monitor>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `info` is a MONITORINFOEXW with `cbSize` set, which GetMonitorInfoW accepts
+        // through a MONITORINFO pointer.
+        if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) } != 0 {
+            let r = info.monitorInfo.rcMonitor;
+            let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+            out.push(Monitor {
+                device: String::from_utf16_lossy(&info.szDevice[..len]),
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
+                primary: info.monitorInfo.dwFlags & PRIMARY != 0,
+            });
+        }
+        1
+    }
+    let mut out = Vec::new();
+    // SAFETY: plain Win32 calls; the callback only runs during EnumDisplayMonitors, while
+    // `out` is borrowed. The thread's DPI awareness is restored afterwards.
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(each), (&raw mut out) as LPARAM);
+        if !previous.is_null() {
+            SetThreadDpiAwarenessContext(previous);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
