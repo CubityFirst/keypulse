@@ -116,9 +116,10 @@ export async function handleProfilePost(request: Request, sub: string): Promise<
 	// A form without the layout fields (e.g. a page loaded before they existed) keeps the saved layout.
 	const rawShape = form.get("keyboard_shape") ?? current.layout.shape;
 	const rawLegend = form.get("keyboard_legend") ?? current.layout.legend;
-	if (!isShape(rawShape) || !isLegend(rawLegend))
-		return redirect("/account?profile=keyboard#profile");
-	const layout: KeyboardLayout = { shape: rawShape, legend: rawLegend };
+	const valid = isShape(rawShape) && isLegend(rawLegend);
+	// Going private must still work with a bad layout; it just keeps the saved one.
+	if (!valid && visibility !== "private") return redirect("/account?profile=keyboard#profile");
+	const layout: KeyboardLayout = valid ? { shape: rawShape, legend: rawLegend } : current.layout;
 	const savePrivate = () =>
 		env.DB.prepare(
 			"UPDATE users SET profile_visibility = 'private', keyboard_shape = ?, keyboard_legend = ? WHERE sub = ?",

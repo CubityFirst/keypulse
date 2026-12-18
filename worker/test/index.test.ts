@@ -737,6 +737,7 @@ describe("public profiles", () => {
 		expect(pub).toContain('data-code="IntlBackslash"');
 		expect(pub).toMatch(/data-code="Enter"[^>]*>\s*<path class="base"/);
 		expect(pub.match(/data-code="Space"/g)).toHaveLength(2);
+		expect(pub.match(/aria-label="Space: /g)).toHaveLength(1); // the second half is aria-hidden
 
 		const dash = await exports.default.fetch(`${ORIGIN}/`, { headers: u.headers() });
 		const dashBody = await dash.text();
@@ -746,8 +747,8 @@ describe("public profiles", () => {
 		const account = await (
 			await exports.default.fetch(`${ORIGIN}/account`, { headers: u.headers() })
 		).text();
-		expect(account).toContain('<option value="iso_split" selected>');
-		expect(account).toContain('<option value="dvorak" selected>');
+		expect(account).toMatch(/<option\s+value="iso_split"\s+selected\s*>/);
+		expect(account).toMatch(/<option\s+value="dvorak"\s+selected\s*>/);
 
 		// Unknown values are refused without touching anything; a form without the fields keeps them.
 		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_shape: "hhkb" });
@@ -767,6 +768,13 @@ describe("public profiles", () => {
 		expect(res.headers.get("Location")).toBe(
 			"/account?profile=private_kept&detail=invalid#profile",
 		);
+		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
+
+		// Going private works even with a bad layout, which is then left as it was.
+		await u.save({ handle: "kb_user", visibility: "heatmap" });
+		res = await u.save({ handle: "kb_user", visibility: "private", keyboard_legend: "nope" });
+		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
+		expect(await settings("pub-kb")).toMatchObject({ profile_visibility: "private" });
 		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
 	});
 
@@ -943,7 +951,10 @@ describe("keyboard layouts", () => {
 		expect(label("colemak", "KeyE")).toBe("F");
 		expect(label("azerty", "KeyQ")).toBe("A");
 		expect(label("qwertz", "KeyY")).toBe("Z");
+		expect(label("azerty", "Digit2")).toBe("é");
 		expect(label("qwerty", "Backslash", "iso")).toBe("#");
+		expect(label("dvorak", "Backslash", "iso")).toBe("\\");
+		expect(label("colemak", "Backslash", "iso_split")).toBe("\\");
 		expect(label("qwertz", "IntlBackslash", "iso")).toBe("<");
 	});
 

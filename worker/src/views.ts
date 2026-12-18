@@ -319,13 +319,15 @@ export function keyboardSvg(
 	let max = 0;
 	for (const cap of kb.caps) max = Math.max(max, counts.get(cap.code) ?? 0);
 	const total = [...counts.values()].reduce((a, b) => a + b, 0);
-	const ranked = [...counts.entries()].filter(([c]) => c !== "Other").sort((a, b) => b[1] - a[1]);
+	const drawn = new Set(kb.caps.map((c) => c.code));
+	const ranked = [...counts.entries()].filter(([c]) => drawn.has(c)).sort((a, b) => b[1] - a[1]);
+	const labelled = new Set<string>(); // split boards draw Space twice; only the first is announced
 	const top = new Set(ranked.slice(0, 3).map(([c]) => c));
 
 	const keys = kb.caps.map((cap) => {
 		const n = counts.get(cap.code) ?? 0;
 		const t = max > 0 ? Math.sqrt(n / max) : 0;
-		// Label centre: ISO Enter's label sits in its narrower lower part.
+		// Label centre: ISO Enter's label is centred over its narrower lower part, on the row line.
 		const lx = (cap.x + (cap.notch ?? 0) + (cap.w - (cap.notch ?? 0)) / 2) * U;
 		const ly = (cap.y + cap.h / 2) * U;
 		// Public heatmaps snap to PUBLIC_STEPS bands so before/after comparisons can't recover counts.
@@ -342,13 +344,16 @@ export function keyboardSvg(
 		].join(" ");
 		const name = cap.label || cap.code;
 		let a11y: Raw | string = "";
-		if (opts.public) {
+		if (labelled.has(cap.code)) {
+			a11y = raw('aria-hidden="true"');
+		} else if (opts.public) {
 			a11y = html`role="img" aria-label="${name}: ${band(level)}"`;
 		} else if (!opts.decorative) {
 			const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
 			const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
 			a11y = html`tabindex="0" role="img" aria-label="${name}: ${full(n)}" data-tip="${tip}"`;
 		}
+		labelled.add(cap.code);
 		const p = opts.public ? 2 : 3;
 		return html`<g class="${cls}" data-code="${cap.code}" ${a11y}>
 			${capShape("base", cap, 0)} ${opts.live ? capShape("glow", cap, 0.5) : ""}
@@ -884,8 +889,9 @@ function profilePanel(
 					${keyboardSvg(new Map(), { decorative: true, layout: profile.layout })}
 				</div>
 				<span class="hint"
-					>How your heatmap is drawn, on your dashboard and your public page. keypulse counts
-					physical keys, so this redraws your existing data without changing what's recorded.</span
+					>How your heatmap is drawn, on your dashboard and your public page. The preview shows the
+					saved layout. keypulse counts physical keys, so this redraws your existing data without
+					changing what's recorded.</span
 				>
 			</fieldset>
 			<p class="hint">

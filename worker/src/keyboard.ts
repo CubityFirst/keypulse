@@ -212,30 +212,31 @@ function split(caps: KeyCap[]): KeyCap[] {
 }
 
 // ---------------------------------------------------------------------------
-// Key labels. Only keys that differ from the US QWERTY labels above are listed.
+// Key labels. Only keys that differ from the QWERTY labels above are listed. ISO boards default to
+// UK punctuation (# by Enter, \ by left Shift); Dvorak and Colemak keep US punctuation.
 
 type Labels = Record<string, string>;
 const lettersAt = (rows: [codes: string, labels: string][]): Labels => {
 	const out: Labels = {};
 	for (const [codes, labels] of rows) {
 		const cs = codes.split(" ");
-		const ls = [...labels];
+		const ls = labels.split("");
 		cs.forEach((c, i) => (out[c] = ls[i]));
 	}
 	return out;
 };
+const DIGITS = "Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0";
 const TOP = "KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight";
 const HOME = "KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote";
 const BOTTOM = "KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash";
-// On ISO boards the US layouts are usually the UK variant of these two keys.
-const ISO_US: Labels = { Backslash: "#", IntlBackslash: "\\" };
 
 export const LEGENDS = {
-	qwerty: { name: "QWERTY", labels: {}, iso: ISO_US },
+	qwerty: { name: "QWERTY", labels: {} },
 	dvorak: {
 		name: "Dvorak",
 		labels: {
 			Minus: "[",
+			Backslash: "\\",
 			Equal: "]",
 			...lettersAt([
 				[TOP, "',.PYFGCRL/="],
@@ -243,16 +244,17 @@ export const LEGENDS = {
 				[BOTTOM, ";QJKXBMWVZ"],
 			]),
 		},
-		iso: ISO_US,
 	},
 	colemak: {
 		name: "Colemak",
-		labels: lettersAt([
-			[TOP, "QWFPGJLUY;[]"],
-			[HOME, "ARSTDHNEIO'"],
-			[BOTTOM, "ZXCVBKM,./"],
-		]),
-		iso: ISO_US,
+		labels: {
+			Backslash: "\\",
+			...lettersAt([
+				[TOP, "QWFPGJLUY;[]"],
+				[HOME, "ARSTDHNEIO'"],
+				[BOTTOM, "ZXCVBKM,./"],
+			]),
+		},
 	},
 	azerty: {
 		name: "AZERTY (French)",
@@ -263,12 +265,12 @@ export const LEGENDS = {
 			Backslash: "*",
 			IntlBackslash: "<",
 			...lettersAt([
+				[DIGITS, "&é\"'(-è_çà"],
 				[TOP, "AZERTYUIOP^$"],
 				[HOME, "QSDFGHJKLMù"],
 				[BOTTOM, "WXCVBN,;:!"],
 			]),
 		},
-		iso: {},
 	},
 	qwertz: {
 		name: "QWERTZ (German)",
@@ -284,9 +286,8 @@ export const LEGENDS = {
 				[BOTTOM, "YXCVBNM,.-"],
 			]),
 		},
-		iso: {},
 	},
-} satisfies Record<string, { name: string; labels: Labels; iso: Labels }>;
+} satisfies Record<string, { name: string; labels: Labels }>;
 
 export const SHAPES = {
 	ansi: "ANSI (US)",
@@ -323,8 +324,7 @@ export function board(layout: KeyboardLayout = DEFAULT_LAYOUT): Board {
 	if (hit) return hit;
 	const iso = layout.shape.startsWith("iso");
 	const isSplit = layout.shape.endsWith("_split");
-	const legend = LEGENDS[layout.legend];
-	const labels: Labels = { ...legend.labels, ...(iso ? legend.iso : {}) };
+	const labels: Labels = LEGENDS[layout.legend].labels;
 	let caps = build(iso).map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
 	if (isSplit) caps = split(caps);
 	const b: Board = {
