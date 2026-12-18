@@ -145,8 +145,6 @@ form.inline { display: inline; margin: 0; }
 .secret { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px solid var(--glow-edge); border-radius: 8px; padding: 10px 12px; box-shadow: 0 0 24px var(--glow); }
 .secret code { flex: 1; font: 500 13px var(--mono); word-break: break-all; user-select: all; }
 .notice { border: 1px solid var(--edge-strong); border-radius: 10px; padding: 12px 14px; color: var(--dim); font-size: 13px; }
-.badge { font: 500 11px var(--sans); border: 1px solid var(--edge-strong); border-radius: 999px; padding: 1px 8px; color: var(--dim); }
-pre.claims { margin: 0; font: 12px/1.6 var(--mono); white-space: pre-wrap; word-break: break-all; color: var(--dim); }
 
 .hero { min-height: calc(100vh - 140px); display: grid; place-items: center; text-align: center; }
 .hero > div { width: min(680px, 100%); }
@@ -156,11 +154,9 @@ pre.claims { margin: 0; font: 12px/1.6 var(--mono); white-space: pre-wrap; word-
 .empty { text-align: center; padding: 40px 20px; color: var(--dim); }
 .h-sm, .hero h1.h-sm { font-size: 24px; letter-spacing: -0.015em; }
 .mb16 { margin-bottom: 16px; }
-.mt12 { margin-top: 12px; }
 .mt14 { margin-top: 14px; }
 .ink { color: var(--text); }
 .profile { gap: 16px; margin-bottom: 28px; }
-.k-col { width: 160px; }
 .note { margin: 14px 0 0; font-size: 12.5px; }
 summary { cursor: pointer; }
 .connect { max-width: 460px; }
