@@ -4,12 +4,20 @@
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
 //! without rebuilding this view.
 
-use rune::{Color, Cx, El, IntoPressHandler, Live, LoginItemStatus, Spring, TextStyle, TextEdit, Tx, col, el, oklch, oklcha, row, text, text_input};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rune::{
+    Color, Cx, El, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Tx, col, el, icon, oklch,
+    oklcha, row, text, text_input,
+};
 
 use crate::State;
+use crate::account;
+use crate::connect;
 use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
-use crate::store::Config;
+use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
 use crate::words::{self, WordView};
 
@@ -22,7 +30,7 @@ const SMALL: TextStyle = TextStyle::new(11.0, 500.0);
 const BODY: TextStyle = TextStyle::new(12.5, 400.0);
 const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
 const STAT: TextStyle = TextStyle::new(20.0, 600.0);
-const BRAND: TextStyle = TextStyle::new(15.0, 650.0);
+const BRAND: TextStyle = TextStyle::new(12.0, 650.0);
 
 /// What the window's body shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,7 +110,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(mouse(s, &m)),
         Page::Words => words_page(s, &m),
     };
-    let titlebar = el().key("titlebar").w_full().h(TITLEBAR_H).window_drag();
+    let titlebar = row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_H)
+        .px(28.0)
+        .items_center()
+        .window_drag()
+        .child(text("keypulse").key("brand").font(BRAND).color(m.dim));
     col()
         .key("root")
         .w_full()
@@ -133,13 +148,7 @@ fn header(s: &State, m: &Mono) -> El {
         .window_drag()
         .items_center()
         .gap(36.0)
-        .child(
-            row()
-                .gap(20.0)
-                .items_center()
-                .child(text("keypulse").font(BRAND).color(m.text))
-                .child(tabs(s, m)),
-        )
+        .child(row().gap(20.0).items_center().child(account_badge(s, m)).child(tabs(s, m)))
         .child(el().grow(1.0))
         .child(stat("stat/keys", "KEYS", group(snap.lifetime_keys), m))
         .child(stat("stat/clicks", "CLICKS", group(snap.lifetime_clicks), m))
@@ -300,7 +309,7 @@ fn footer(s: &State, m: &Mono) -> El {
         );
 
     let (status, status_color) = status_line(snap, m);
-    let toggle = if s.settings_open { "Done" } else { "Settings" };
+    let (toggle, toggle_icon) = if s.settings_open { ("Close settings", &CLOSE) } else { ("Settings", &GEAR) };
     row()
         .key("footer")
         .w_full()
@@ -309,8 +318,8 @@ fn footer(s: &State, m: &Mono) -> El {
         .child(progress)
         .child(el().grow(1.0))
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
-        .child(button("push-now", "Push now", m, |s: &mut State| s.send(Command::PushNow)))
-        .child(button("settings-toggle", toggle, m, |s: &mut State| {
+        .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
+        .child(icon_button("settings-toggle", toggle, toggle_icon, m, |s: &mut State| {
             if s.settings_open {
                 close_settings(s);
             } else {
@@ -340,7 +349,7 @@ fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
         return (err.clone(), m.text);
     }
     if !snap.configured {
-        return ("Not connected — paste an upload token in Settings.".into(), m.dim);
+        return ("Not connected — sign in under Settings.".into(), m.dim);
     }
     let last = match snap.last_push_ago_min {
         None => "Never pushed".to_owned(),
@@ -360,13 +369,31 @@ fn settings(s: &State, m: &Mono) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
     } else {
-        "kp_… — create one under Devices on keypulse.cubityfir.st"
+        "Sign in, or paste a kp_… token from Devices on keypulse.cubityfir.st"
+    };
+    // Signed in: sign out (then sign in again to switch accounts). Otherwise: sign in.
+    let account_button = if s.sign_in.is_some() {
+        button("settings/sign-in", "Cancel sign-in", m, sign_in)
+    } else if s.has_token {
+        button("settings/sign-out", "Sign out", m, |s: &mut State| {
+            s.settings_message = Some("Signing out…".into());
+            s.send(Command::SignOut);
+        })
+    } else {
+        button("settings/sign-in", "Sign in with cubityfir.st", m, sign_in)
     };
     col()
         .key("settings")
         .w(640.0)
         .gap(14.0)
-        .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_end()
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0))
+                .child(account_button),
+        )
         .child(field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint))
         .child(
             row()
@@ -750,6 +777,56 @@ fn words_caption(w: &WordView) -> String {
     parts.join(" · ")
 }
 
+/// Starts the browser sign-in ([`connect`]), or cancels the one in progress.
+fn sign_in(s: &mut State, tx: &mut Tx) {
+    if let Some(flow) = s.sign_in.take() {
+        flow.store(true, Ordering::Relaxed);
+        s.settings_message = Some("Sign-in cancelled.".into());
+        return;
+    }
+    // Started from the header, Settings is closed: open it so a problem below can be read.
+    let fail = |s: &mut State, message: String| {
+        s.settings_open = true;
+        s.settings_message = Some(message);
+    };
+    let Some(commands) = s.commands.clone() else { return };
+    let Some(endpoint) = s.config.endpoint_url() else {
+        fail(s, "Save a valid ingest URL first.".into());
+        return;
+    };
+    let flow = match connect::Flow::begin(endpoint, &s.config.device_name, &s.config.device_id) {
+        Ok(flow) => flow,
+        Err(err) => {
+            fail(s, err);
+            return;
+        }
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    // Redacted: the URL carries the PKCE challenge and state, which don't belong in logs.
+    let this = cancel.clone();
+    let opened = tx.open_url_redacted_then(flow.url(), move |s: &mut State, result, _| {
+        // Only this sign-in: a late failure from a cancelled one mustn't end a newer one.
+        if let Err(err) = result
+            && s.sign_in.as_ref().is_some_and(|current| Arc::ptr_eq(current, &this))
+        {
+            this.store(true, Ordering::Relaxed);
+            s.sign_in = None;
+            s.settings_open = true;
+            s.settings_message = Some(format!("Couldn't open the browser: {err}"));
+        }
+    });
+    if let Err(err) = opened {
+        fail(s, format!("Couldn't open the browser: {err}"));
+        return;
+    }
+    s.sign_in = Some(cancel.clone());
+    s.settings_message = Some("Finish signing in in your browser…".into());
+    let (id, origin) = (cancel.clone(), flow.origin().to_owned());
+    connect::spawn(flow, cancel, move |outcome| {
+        let _ = commands.send(Command::SignIn { flow: id, origin, outcome });
+    });
+}
+
 fn save_settings(s: &mut State) {
     let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
     let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
@@ -773,6 +850,12 @@ fn save_settings(s: &mut State) {
         return;
     }
     let token = Some(s.token.text.trim().to_owned()).filter(|t| !t.is_empty());
+    // A pasted token or another server replaces whatever a browser sign-in would bring back.
+    if (token.is_some() || config.endpoint != s.config.endpoint)
+        && let Some(flow) = s.sign_in.take()
+    {
+        flow.store(true, Ordering::Relaxed);
+    }
     s.settings_message = Some("Saving…".into());
     s.send(Command::SaveSettings { config: config.clone(), token });
     s.reset_form(config);
@@ -824,6 +907,96 @@ fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl In
         .on_press(on_press)
         .child(text(label).font(LABEL).color(m.text))
 }
+
+/// Top left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
+/// Settings), else a prompt that starts the browser sign-in.
+fn account_badge(s: &State, m: &Mono) -> El {
+    let name = s.account.as_ref().and_then(Account::display_name);
+    let (title, subtitle, face) = match (name, s.has_token) {
+        (Some(name), _) => {
+            let account = s.account.as_ref().expect("name comes from the account");
+            let subtitle = match (&account.name, &account.email) {
+                (Some(_), Some(email)) if email != name => email.clone(),
+                _ => "Signed in".to_owned(),
+            };
+            (name.to_owned(), subtitle, avatar(s.avatar.as_ref(), Some(name), m))
+        }
+        (None, true) => ("Connected".to_owned(), "Upload token saved".to_owned(), avatar(None, None, m)),
+        (None, false) => ("Not signed in".to_owned(), String::new(), avatar(None, None, m)),
+    };
+    let mut words = col().gap(2.0).max_w(200.0).child(text(title).key("account/name").font(LABEL).color(m.text).truncate());
+    if !subtitle.is_empty() {
+        words = words.child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
+    }
+    let badge = row().key("account").gap(10.0).items_center().child(face).child(words);
+    if s.has_token {
+        let help = match name {
+            Some(name) => format!("Signed in to keypulse.cubityfir.st as {name}"),
+            None => "Connected to keypulse.cubityfir.st".to_owned(),
+        };
+        badge.role("button").label("Account settings").help(help).focusable(true).on_press(|s: &mut State| {
+            s.settings_open = true;
+            s.settings_message = None;
+        })
+    } else {
+        let label = if s.sign_in.is_some() { "Cancel sign-in" } else { "Sign in" };
+        badge.child(button("account/sign-in", label, m, sign_in))
+    }
+}
+
+/// A round profile picture, the name's initials, or a person outline.
+fn avatar(picture: Option<&Pixels>, name: Option<&str>, m: &Mono) -> El {
+    const SIZE: f32 = 32.0;
+    let circle = el().key("account/avatar").size(SIZE, SIZE).radius(SIZE / 2.0).border(1.0, m.edge);
+    match (picture, name) {
+        (Some(picture), _) => circle.pixels_fit(picture, SurfaceFit::Fill),
+        (None, Some(name)) => circle.fill(m.key).center().child(text(account::initials(name)).font(SMALL).color(m.text)),
+        (None, None) => circle.fill(m.key).center().child(icon(&USER, 16.0).color(m.dim)),
+    }
+}
+
+/// A square button showing only `glyph`; `label` is its tooltip and accessible name.
+fn icon_button<M>(key: &'static str, label: &'static str, glyph: &'static Icon, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(32.0, 32.0)
+        .center()
+        .radius(8.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(icon(glyph, 16.0).color(m.text))
+}
+
+// Lucide-style glyphs (24-unit grid, 2-unit strokes).
+static UPLOAD: Icon = Icon {
+    name: "keypulse-upload",
+    view: 24.0,
+    body: r#"<path d="M12 15V3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 8l-5-5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static GEAR: Icon = Icon {
+    name: "keypulse-gear",
+    view: 24.0,
+    body: r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+
+static CLOSE: Icon = Icon {
+    name: "keypulse-close",
+    view: 24.0,
+    body: r#"<path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static USER: Icon = Icon {
+    name: "keypulse-user",
+    view: 24.0,
+    body: r#"<path d="M17 8a5 5 0 1 1-10 0a5 5 0 1 1 10 0z" stroke="currentColor" stroke-width="2" fill="none"/><path d="M20 21a8 8 0 0 0-16 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>"#,
+};
 
 /// `1234567` → `1,234,567`.
 pub fn group(n: u64) -> String {
@@ -877,6 +1050,8 @@ pub fn scene_lit(s: &mut State) {
         configured: true,
         ..Snapshot::default()
     };
+    s.has_token = true;
+    s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
 }
 
 pub fn scene_settings(s: &mut State) {
@@ -1025,6 +1200,24 @@ mod tests {
         rt.state.settings_open = true;
         rt.frame(0.0);
         assert!(rt.find("settings/install-now").is_none());
+    }
+
+    #[test]
+    fn header_shows_who_is_signed_in() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        assert!(rt.find("account/sign-in").is_some(), "signed out offers sign-in");
+
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.frame(0.0);
+        assert!(rt.find("account/sign-in").is_none());
+        let (x, y) = rt.find("account").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.settings_open, "pressing the account opens Settings");
     }
 
     #[test]

@@ -61,6 +61,28 @@ impl Config {
     }
 }
 
+/// Who the upload token belongs to, as `GET /v1/me` last said. Cached in `account.json` so the
+/// window shows it straight away, even offline; the picture's bytes live in `avatar.bin`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Account {
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// Profile picture URL (`https://` only).
+    pub picture: Option<String>,
+    /// The picture URL that `avatar.bin` was downloaded from, if it's cached.
+    pub avatar_source: Option<String>,
+    /// [`crate::account::fingerprint`] of the token this account was looked up with.
+    pub token_fingerprint: Option<String>,
+}
+
+impl Account {
+    /// The name to show: the display name, else the email.
+    pub fn display_name(&self) -> Option<&str> {
+        [self.name.as_deref(), self.email.as_deref()].into_iter().flatten().map(str::trim).find(|s| !s.is_empty())
+    }
+}
+
 /// Everything counted, kept across restarts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +161,48 @@ impl Store {
 
     pub fn save_saved(&self, saved: &Saved) {
         self.write("state.json", saved);
+    }
+
+    pub fn load_account(&self) -> Option<Account> {
+        self.read("account.json")
+    }
+
+    /// Saves the account, or forgets it (and its picture) when `None`.
+    pub fn save_account(&self, account: Option<&Account>) {
+        match account {
+            Some(account) => self.write("account.json", account),
+            None => {
+                if let Some(dir) = &self.dir {
+                    // Leftovers of interrupted writes or unreadable files carry the account too.
+                    for name in ["account.json", "account.json.tmp", "account.json.bad", "avatar.bin", "avatar.bin.tmp"] {
+                        let _ = std::fs::remove_file(dir.join(name));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cached profile picture, still encoded (PNG, JPEG, …).
+    pub fn load_avatar(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.dir.as_ref()?.join("avatar.bin")).ok()
+    }
+
+    /// Saves (or with `None` removes) the cached picture; `true` if that worked.
+    pub fn save_avatar(&self, bytes: Option<&[u8]>) -> bool {
+        let Some(dir) = &self.dir else { return true };
+        let path = dir.join("avatar.bin");
+        let result = match bytes {
+            Some(bytes) => std::fs::create_dir_all(dir).and_then(|()| {
+                let tmp = dir.join("avatar.bin.tmp");
+                std::fs::write(&tmp, bytes)?;
+                std::fs::rename(&tmp, &path)
+            }),
+            None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+        };
+        if let Err(err) = &result {
+            eprintln!("keypulse: couldn't save avatar.bin: {err}");
+        }
+        result.is_ok()
     }
 
     /// The upload token: `KEYPULSE_TOKEN` if set, else the OS credential store.
