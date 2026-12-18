@@ -476,11 +476,11 @@ fn heatmap(s: &State, m: &Mono) -> El {
     let displays = if count == 1 { "1 display".to_owned() } else { format!("{count} displays") };
     let caption = if clicks {
         let n = heat.clicks;
-        format!("{} {} on {displays} · stays on this computer", group(n), if n == 1 { "click" } else { "clicks" })
+        format!("{} {} on {displays}", group(n), if n == 1 { "click" } else { "clicks" })
     } else {
         let min = (heat.dwell_ms / 60_000) as i64;
         let rest = if min < 1 { "Under a minute".to_owned() } else { duration(min) };
-        format!("{rest} of pointer rests on {displays} · stays on this computer")
+        format!("{rest} of pointer rests on {displays}")
     };
     col()
         .key("heatmap")
