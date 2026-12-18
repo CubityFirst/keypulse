@@ -1,0 +1,839 @@
+import { ASSET_VERSION } from "./static.ts";
+import type { Session } from "./auth.ts";
+import { KEYBOARD, KEYBOARD_HEIGHT, KEYBOARD_WIDTH } from "./keyboard.ts";
+import { type Raw, ago, compact, full, html, isoDate, raw } from "./html.ts";
+import type { ConnectParams } from "./appconnect.ts";
+import type { ProfileSettings } from "./profile.ts";
+import type { Dashboard, DayRow, Device, PublicProfile, UploadToken } from "./stats.ts";
+
+function csp(formActionExtra: string[] = []): string {
+	return [
+		"default-src 'none'",
+		"style-src 'self'",
+		"script-src 'self'",
+		"img-src 'self' https: data:",
+		"connect-src 'self'",
+		["form-action 'self' https://auth.cubityfir.st", ...formActionExtra].join(" "),
+		"frame-ancestors 'none'",
+		"base-uri 'none'",
+	].join("; ");
+}
+
+export function page(
+	body: Raw,
+	opts: {
+		title?: string;
+		session?: Session | null;
+		nav?: string;
+		status?: number;
+		/** Extra origins forms on this page may submit or redirect to. */
+		formActionExtra?: string[];
+		/** Absolute canonical URL for this page. */
+		canonical?: string;
+	} = {},
+): Response {
+	const { session, nav } = opts;
+	const doc = html`<!doctype html>
+		<html lang="en">
+			<head>
+				<meta charset="utf-8" />
+				<meta name="viewport" content="width=device-width, initial-scale=1" />
+				<title>${opts.title ? `${opts.title} · keypulse` : "keypulse"}</title>
+				${opts.canonical ? html`<link rel="canonical" href="${opts.canonical}" />` : ""}
+				<link rel="stylesheet" href="/static/app.css?v=${ASSET_VERSION}" />
+				<script src="/static/app.js?v=${ASSET_VERSION}" defer></script>
+			</head>
+			<body>
+				<header class="top">
+					<a class="brand" href="/"><span class="brand-dot"></span>keypulse</a>
+					${
+						session
+							? html`<nav class="nav">
+										${navLink("/", "Overview", nav)} ${navLink("/devices", "Devices", nav)}
+										${navLink("/account", "Account", nav)}
+									</nav>
+									<div class="who">
+										${avatar(session)}
+										<span>${session.user.name ?? session.user.email ?? "Signed in"}</span>
+										<form class="inline" method="post" action="/auth/logout">
+											<button class="btn quiet sm" type="submit">Sign out</button>
+										</form>
+									</div>`
+							: html`<nav class="nav"></nav>`
+					}
+				</header>
+				<main>${body}</main>
+				<footer><span>Counts only. Never what you type.</span><span>keypulse</span></footer>
+			</body>
+		</html>`;
+	return new Response(doc.value, {
+		status: opts.status ?? 200,
+		headers: {
+			"Content-Type": "text/html; charset=utf-8",
+			"Cache-Control": "no-store",
+			"Content-Security-Policy": csp(opts.formActionExtra),
+			"X-Content-Type-Options": "nosniff",
+			"Referrer-Policy": "same-origin",
+		},
+	});
+}
+
+function navLink(href: string, label: string, current?: string) {
+	return html`<a href="${href}" ${current === href ? raw('aria-current="page"') : ""}>${label}</a>`;
+}
+
+function initials(session: Session): string {
+	const src = session.user.name ?? session.user.email ?? "?";
+	const parts = src
+		.replace(/@.*/, "")
+		.split(/[\s._-]+/)
+		.filter(Boolean);
+	return ((parts[0]?.[0] ?? "?") + (parts[1]?.[0] ?? "")).toUpperCase();
+}
+
+function avatar(session: Session, size = "") {
+	const pic = session.user.picture;
+	return html`<span class="avatar ${size}" aria-hidden="true"
+		>${initials(session)}${
+			pic && pic.startsWith("https://")
+				? html`<img data-avatar src="${pic}" alt="" referrerpolicy="no-referrer" />`
+				: ""
+		}</span
+	>`;
+}
+
+// ---------------------------------------------------------------------------
+
+export function landing(): Raw {
+	return html`<section class="hero">
+		<div>
+			${keyboardSvg(new Map(), { decorative: true, live: true })}
+			<h1>keypulse</h1>
+			<p>
+				Your keystrokes and clicks, counted on your own machines and charted here. Counts only,
+				never what you type.
+			</p>
+			<a class="btn primary" href="/auth/login">Sign in with cubityfir.st</a>
+		</div>
+	</section>`;
+}
+
+export function signInError(message: string): Raw {
+	return html`<section class="hero">
+		<div>
+			<h1 class="h-sm">Couldn't sign you in</h1>
+			<p>${message}</p>
+			<a class="btn primary" href="/auth/login">Try again</a>
+		</div>
+	</section>`;
+}
+
+const RANGES = [
+	[30, "30 days"],
+	[90, "90 days"],
+	[365, "1 year"],
+] as const;
+
+export function dashboard(d: Dashboard, days: number, session: Session): Raw {
+	const qs = (o: { device?: string | null; days?: number }) => {
+		const p = new URLSearchParams();
+		const dev = o.device === undefined ? d.deviceFilter : o.device;
+		const n = o.days ?? days;
+		if (dev) p.set("device", dev);
+		if (n !== 30) p.set("days", String(n));
+		const s = p.toString();
+		return s ? `/?${s}` : "/";
+	};
+	const firstName = (session.user.name ?? "").split(" ")[0];
+	const hasData = d.allTime.keys > 0 || d.allTime.clicks > 0 || d.devices.length > 0;
+
+	if (!hasData) {
+		return html`<h1>${firstName ? `Hi, ${firstName}` : "Overview"}</h1>
+			<p class="sub">Nothing uploaded yet.</p>
+			${
+				d.hasToken
+					? html`<div class="panel empty">
+							<p>
+								You have an upload token. Once the keypulse app sends its first batch, your stats
+								will show up here.
+							</p>
+							<a class="btn" href="/devices">Manage upload tokens</a>
+						</div>`
+					: html`<div class="panel empty">
+							<p>
+								Create an upload token, paste it into the keypulse app's settings, and your first
+								batch will show up here.
+							</p>
+							<a class="btn primary" href="/devices">Create an upload token</a>
+						</div>`
+			}`;
+	}
+
+	const devName = d.devices.find((x) => x.device_id === d.deviceFilter)?.name;
+	return html`<h1>${firstName ? `Hi, ${firstName}` : "Overview"}</h1>
+		<p class="sub">
+			${devName ? html`Showing <b>${devName}</b> only.` : "All your devices."} Days are UTC.
+		</p>
+
+		<div class="filters" role="group" aria-label="Filters">
+			<div class="seg" aria-label="Device">
+				<a href="${qs({ device: null })}" aria-current="${String(!d.deviceFilter)}">All devices</a>
+				${d.devices.map(
+					(dev) =>
+						html`<a
+							href="${qs({ device: dev.device_id })}"
+							aria-current="${String(d.deviceFilter === dev.device_id)}"
+							>${dev.name}</a
+						>`,
+				)}
+			</div>
+			<div class="seg" aria-label="Range">
+				${RANGES.map(([n, label]) => html`<a href="${qs({ days: n })}" aria-current="${String(days === n)}">${label}</a>`)}
+			</div>
+		</div>
+
+		<div class="tiles">
+			${tile("Keys, all time", d.allTime.keys, `${full(d.today.keys)} today`)}
+			${tile("Clicks, all time", d.allTime.clicks, `${full(d.today.clicks)} today`)}
+			${tile("Scroll notches, all time", d.allTime.scroll, `${full(d.today.scroll)} today`)}
+			${tile("Mouse travel, all time", d.allTime.distance_px, `px · ≈ ${km(d.allTime.distance_px)} at 96 dpi`)}
+		</div>
+
+		<section class="panel" aria-labelledby="h-heat">
+			<div class="panel-head">
+				<h2 id="h-heat">Keyboard heatmap · all time</h2>
+				${heatControls(false)}
+			</div>
+			${keyboardSvg(d.keys)} ${keyTable(d.keys)}
+		</section>
+
+		<section class="panel" aria-labelledby="h-time">
+			<div class="panel-head">
+				<h2 id="h-time">Keys per day · last ${days} days</h2>
+				<span class="muted num">${full(d.days.reduce((s, r) => s + r.keys, 0))} keys in range</span>
+			</div>
+			${timeline(d.days)} ${dayTable(d.days)}
+		</section>
+
+		<section class="panel" aria-labelledby="h-dev">
+			<div class="panel-head">
+				<h2 id="h-dev">Devices</h2>
+				<a class="muted" href="/devices">Manage</a>
+			</div>
+			${devicesTable(d.devices)}
+		</section>`;
+}
+
+function tile(label: string, value: number, delta: string) {
+	return html`<div class="tile" title="${full(value)}">
+		<div class="label">${label}</div>
+		<div class="value num">${compact(value)}</div>
+		<div class="delta">${delta}</div>
+	</div>`;
+}
+
+function km(px: number): string {
+	const meters = (px / 96) * 0.0254;
+	return meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${Math.round(meters)} m`;
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard heatmap: one sequential ramp (surface → ink), sqrt-scaled.
+
+const U = 40; // px per key unit in the viewBox
+const PUBLIC_STEPS = 8;
+const HOT_AT = 0.45;
+const band = (level: number) =>
+	level === 0
+		? "little or no usage"
+		: level <= 2
+			? "low usage"
+			: level <= 5
+				? "medium usage"
+				: "high usage";
+const GAP = 4;
+
+export function keyboardSvg(
+	counts: Map<string, number>,
+	// live: keys light up as they are pressed in this page (nothing is recorded or sent).
+	// public: shading only, quantised to a few steps, with no counts anywhere in the markup.
+	opts: { decorative?: boolean; live?: boolean; public?: boolean } = {},
+): Raw {
+	let max = 0;
+	for (const cap of KEYBOARD) max = Math.max(max, counts.get(cap.code) ?? 0);
+	const total = [...counts.values()].reduce((a, b) => a + b, 0);
+	const ranked = [...counts.entries()].filter(([c]) => c !== "Other").sort((a, b) => b[1] - a[1]);
+	const top = new Set(ranked.slice(0, 3).map(([c]) => c));
+
+	const keys = KEYBOARD.map((cap) => {
+		const n = counts.get(cap.code) ?? 0;
+		const t = max > 0 ? Math.sqrt(n / max) : 0;
+		const x = cap.x * U + GAP / 2;
+		const y = cap.y * U + GAP / 2;
+		const w = cap.w * U - GAP;
+		const h = cap.h * U - GAP;
+		// Public heatmaps snap to PUBLIC_STEPS bands so before/after comparisons can't recover counts.
+		// Rounding down also hides rarely used keys, so a single press never flips a key on.
+		const level = opts.public ? Math.min(PUBLIC_STEPS, Math.floor(t * PUBLIC_STEPS)) : 0;
+		const shade = opts.public ? level / PUBLIC_STEPS : t;
+		const heat = (opts.public ? level > 0 : n > 0) ? 0.06 + 0.86 * shade : 0;
+		// Label colour flips where light-on-fill and dark-on-fill contrast are equal (~0.45 overlay).
+		const cls = [
+			"cap",
+			heat > 0 ? "warm" : "",
+			heat > HOT_AT ? "hot" : "",
+			!opts.public && top.has(cap.code) ? "top" : "",
+		].join(" ");
+		const name = cap.label || cap.code;
+		let a11y: Raw | string = "";
+		if (opts.public) {
+			a11y = html`role="img" aria-label="${name}: ${band(level)}"`;
+		} else if (!opts.decorative) {
+			const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
+			const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
+			a11y = html`tabindex="0" role="img" aria-label="${name}: ${full(n)}" data-tip="${tip}"`;
+		}
+		return html`<g class="${cls}" data-code="${cap.code}" ${a11y}>
+			<rect class="base" x="${x}" y="${y}" width="${w}" height="${h}" rx="6" />
+			${opts.live ? html`<rect class="glow" x="${x + 0.5}" y="${y + 0.5}" width="${w - 1}" height="${h - 1}" rx="5.5" />` : ""}
+			${heat > 0 ? html`<rect class="heat" x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill-opacity="${heat.toFixed(opts.public ? 2 : 3)}" data-v="${opts.public ? shade : n}" />` : ""}
+			${heat > 0 ? html`<rect class="rim" x="${x + 0.5}" y="${y + 0.5}" width="${w - 1}" height="${h - 1}" rx="5.5" stroke-opacity="${(0.15 + 0.6 * shade).toFixed(opts.public ? 2 : 3)}" />` : ""}
+			<text x="${x + w / 2}" y="${y + h / 2}">${cap.label}</text>
+		</g>`;
+	});
+
+	return html`<svg
+		class="kb"
+		${opts.live ? raw("data-live") : ""}
+		${opts.decorative ? "" : html`data-heat="${opts.public ? "levels" : "counts"}" data-max="${opts.public ? 1 : max}"`}
+		viewBox="0 0 ${KEYBOARD_WIDTH * U} ${KEYBOARD_HEIGHT * U}"
+		${
+			opts.decorative
+				? raw('aria-hidden="true"')
+				: raw('role="group" aria-label="Keyboard heatmap"')
+		}
+	>
+		${keys}
+	</svg>`;
+}
+
+export const PALETTES = ["grayscale", "viridis", "magma", "inferno", "plasma", "cividis"] as const;
+
+/** Palette (and, on the private dashboard, scale) pickers. Hidden until app.js wires them up. */
+function heatControls(publicPage: boolean): Raw {
+	const label = (p: string) => p[0].toUpperCase() + p.slice(1);
+	return html`<div class="heat-controls">
+		<div class="legend-ramp">
+			<span>fewer</span><span class="ramp" data-heat-ramp></span><span>more</span>
+		</div>
+		<div class="heat-pickers" data-heat-controls hidden>
+			<label
+				><span class="sr-only">Colours</span>
+				<select data-heat-palette aria-label="Heatmap colours">
+					${PALETTES.map((p) => html`<option value="${p}">${label(p)}</option>`)}
+				</select></label
+			>
+			${
+				publicPage
+					? ""
+					: html`<label
+							><span class="sr-only">Scale</span>
+							<select data-heat-scale aria-label="Heatmap scale">
+								<option value="sqrt">Square root</option>
+								<option value="linear">Linear</option>
+								<option value="log">Log</option>
+							</select></label
+						>`
+			}
+		</div>
+	</div>`;
+}
+
+function keyTable(counts: Map<string, number>): Raw {
+	const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+	if (!rows.length) return html``;
+	const label = new Map(KEYBOARD.map((k) => [k.code, k.label || k.code]));
+	return html`<details class="table-view">
+		<summary>Show as table</summary>
+		<div class="table-scroll">
+			<table>
+				<thead>
+					<tr>
+						<th>Key</th>
+						<th>Code</th>
+						<th class="r">Presses</th>
+					</tr>
+				</thead>
+				<tbody>
+					${rows.map(
+						([code, n]) =>
+							html`<tr>
+								<td>${label.get(code) ?? code}</td>
+								<td class="mono muted">${code}</td>
+								<td class="r num">${full(n)}</td>
+							</tr>`,
+					)}
+				</tbody>
+			</table>
+		</div>
+	</details>`;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline: single-series columns, one baseline, recessive grid.
+
+function niceMax(v: number): { max: number; step: number } {
+	if (v <= 0) return { max: 4, step: 1 };
+	const rough = v / 4;
+	const mag = 10 ** Math.floor(Math.log10(rough));
+	const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= rough) ?? 10 * mag;
+	return { max: Math.ceil(v / step) * step, step };
+}
+
+function timeline(days: DayRow[]): Raw {
+	const W = 1000;
+	const H = 220;
+	const left = 44;
+	const bottom = 24;
+	const top = 18;
+	const plotW = W - left;
+	const plotH = H - bottom - top;
+	const peak = Math.max(...days.map((d) => d.keys));
+	const { max, step } = niceMax(peak);
+	const slot = plotW / days.length;
+	const barW = Math.min(24, Math.max(2, slot - 2));
+	const y = (v: number) => top + plotH - (v / max) * plotH;
+	const r = Math.min(4, barW / 2);
+	const peakIdx = days.findIndex((d) => d.keys === peak && peak > 0);
+
+	const grid = [];
+	for (let v = 0; v <= max; v += step) {
+		grid.push(html`<line x1="${left}" x2="${W}" y1="${y(v)}" y2="${y(v)}" />`);
+	}
+	const ticks = [];
+	for (let v = 0; v <= max; v += step) {
+		ticks.push(
+			html`<text x="${left - 8}" y="${y(v)}" text-anchor="end" dominant-baseline="central"
+				>${compact(v)}</text
+			>`,
+		);
+	}
+	const labelEvery = Math.ceil(days.length / 8);
+	const xLabels = days.map((d, i) =>
+		(days.length - 1 - i) % labelEvery === 0
+			? html`<text x="${left + slot * i + slot / 2}" y="${H - 6}" text-anchor="middle"
+					>${shortDay(d.day)}</text
+				>`
+			: "",
+	);
+
+	const cols = days.map((d, i) => {
+		const cx = left + slot * i + slot / 2;
+		const x = cx - barW / 2;
+		const h = (d.keys / max) * plotH;
+		const base = top + plotH;
+		const bar =
+			h <= 0
+				? ""
+				: h < r
+					? html`<rect class="bar" x="${x}" y="${base - h}" width="${barW}" height="${h}" />`
+					: html`<path
+							class="bar"
+							d="M${x},${base} V${base - h + r} Q${x},${base - h} ${x + r},${base - h} H${x + barW - r} Q${x + barW},${base - h} ${x + barW},${base - h + r} V${base} Z"
+						/>`;
+		return html`<g
+			class="col"
+			tabindex="0"
+			role="img"
+			aria-label="${d.day}: ${full(d.keys)} keys"
+			data-tip="${d.day}|${full(d.keys)} keys|${full(d.clicks)} clicks · ${full(d.scroll)} scroll"
+		>
+			<rect class="hit" x="${left + slot * i}" y="${top}" width="${slot}" height="${plotH}" />
+			${bar}
+			${i === peakIdx && days.length <= 90 ? html`<text class="end-label" x="${cx}" y="${base - h - 6}" text-anchor="middle">${compact(d.keys)}</text>` : ""}
+		</g>`;
+	});
+
+	return html`<svg class="chart" viewBox="0 0 ${W} ${H}" role="group" aria-label="Keys per day">
+		<g class="grid">${grid}</g>
+		<g class="axis">${ticks}${xLabels}</g>
+		${cols}
+	</svg>`;
+}
+
+function shortDay(day: string): string {
+	const d = new Date(`${day}T00:00:00Z`);
+	return d.toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+function dayTable(days: DayRow[]): Raw {
+	return html`<details class="table-view">
+		<summary>Show as table</summary>
+		<div class="table-scroll">
+			<table>
+				<thead>
+					<tr>
+						<th>Day (UTC)</th>
+						<th class="r">Keys</th>
+						<th class="r">Clicks</th>
+						<th class="r">Scroll</th>
+						<th class="r">Mouse px</th>
+					</tr>
+				</thead>
+				<tbody>
+					${[...days].reverse().map(
+						(d) =>
+							html`<tr>
+								<td class="num">${d.day}</td>
+								<td class="r num">${full(d.keys)}</td>
+								<td class="r num">${full(d.clicks)}</td>
+								<td class="r num">${full(d.scroll)}</td>
+								<td class="r num">${full(d.distance_px)}</td>
+							</tr>`,
+					)}
+				</tbody>
+			</table>
+		</div>
+	</details>`;
+}
+
+function devicesTable(devices: Device[]): Raw {
+	if (!devices.length) return html`<p class="muted">No devices yet.</p>`;
+	return html`<table>
+		<thead>
+			<tr>
+				<th>Device</th>
+				<th>App</th>
+				<th class="r">Keys</th>
+				<th class="r">Batches</th>
+				<th>First seen</th>
+				<th>Last sync</th>
+			</tr>
+		</thead>
+		<tbody>
+			${devices.map(
+				(d) =>
+					html`<tr>
+						<td>${d.name}</td>
+						<td class="mono muted">${d.app_version}</td>
+						<td class="r num">${full(d.keys_total)}</td>
+						<td class="r num">${full(d.batches)}</td>
+						<td class="muted num">${isoDate(d.first_seen_at)}</td>
+						<td class="muted" title="${new Date(d.last_seen_at).toISOString()}">
+							${ago(d.last_seen_at)}
+						</td>
+					</tr>`,
+			)}
+		</tbody>
+	</table>`;
+}
+
+// ---------------------------------------------------------------------------
+
+export function devicesPage(
+	devices: Device[],
+	tokens: UploadToken[],
+	origin: string,
+	created?: { token: string; label: string },
+): Raw {
+	return html`<h1>Devices</h1>
+		<p class="sub">
+			Each keypulse install uploads with a token tied to your account. Revoking a token stops new
+			uploads from it but keeps the data it already sent.
+		</p>
+
+		${
+			created
+				? html`<section class="panel" aria-labelledby="h-new">
+						<div class="panel-head"><h2 id="h-new">New token · ${created.label}</h2></div>
+						<p>Copy this now. It won't be shown again.</p>
+						<div class="secret">
+							<code id="new-token">${created.token}</code
+							><button class="btn sm" type="button" data-copy="new-token">Copy</button>
+						</div>
+						<p class="muted mt14">
+							In the keypulse app, open settings and paste it as the upload token. The endpoint is
+							<span class="mono ink">${origin}/v1/ingest</span>.
+						</p>
+					</section>`
+				: ""
+		}
+
+		<section class="panel" aria-labelledby="h-tokens">
+			<div class="panel-head"><h2 id="h-tokens">Upload tokens</h2></div>
+			<form method="post" action="/devices/tokens" class="row mb16">
+				<label for="label" class="muted">Name</label>
+				<input
+					type="text"
+					id="label"
+					name="label"
+					maxlength="60"
+					placeholder="e.g. Desk PC"
+					required
+				/>
+				<button class="btn primary" type="submit">Create token</button>
+			</form>
+			${
+				tokens.length
+					? html`<table>
+							<thead>
+								<tr>
+									<th>Name</th>
+									<th>Token</th>
+									<th>Created</th>
+									<th>Last used</th>
+									<th></th>
+								</tr>
+							</thead>
+							<tbody>
+								${tokens.map(
+									(t) =>
+										html`<tr>
+											<td>${t.label}</td>
+											<td class="mono muted">kp_…${t.hint}</td>
+											<td class="muted num">${isoDate(t.created_at)}</td>
+											<td class="muted">${ago(t.last_used_at)}</td>
+											<td class="r">
+												<form
+													class="inline"
+													method="post"
+													action="/devices/tokens/${t.id}/revoke"
+													data-confirm="Revoke “${t.label}”? Uploads using it will stop."
+												>
+													<button class="btn quiet sm" type="submit">Revoke</button>
+												</form>
+											</td>
+										</tr>`,
+								)}
+							</tbody>
+						</table>`
+					: html`<p class="muted">No active tokens.</p>`
+			}
+		</section>
+
+		<section class="panel" aria-labelledby="h-devs">
+			<div class="panel-head"><h2 id="h-devs">Devices that have uploaded</h2></div>
+			${devicesTable(devices)}
+		</section>`;
+}
+
+export function accountPage(
+	session: Session,
+	profile: ProfileSettings,
+	origin: string,
+	flash: { message: string; ok: boolean } | null,
+): Raw {
+	const u = session.user;
+	const shown = { ...u.claims };
+	return html`<div class="row profile">
+			${avatar(session, "lg")}
+			<div>
+				<h1>${u.name ?? u.email ?? u.sub}</h1>
+				<div class="muted">${u.email ?? ""}</div>
+			</div>
+		</div>
+		<section class="panel">
+			<div class="panel-head"><h2>Identity</h2></div>
+			<table>
+				<tbody>
+					<tr>
+						<td class="muted k-col">User id (sub)</td>
+						<td class="mono">${u.sub}</td>
+					</tr>
+					<tr>
+						<td class="muted">Email</td>
+						<td>
+							${u.email ?? "—"}
+							${u.claims.email_verified === true ? html`<span class="badge">verified</span>` : ""}
+						</td>
+					</tr>
+					<tr>
+						<td class="muted">Roles</td>
+						<td>
+							${u.roles.length ? u.roles.map((r) => html`<span class="badge">${r}</span> `) : "—"}
+						</td>
+					</tr>
+					<tr>
+						<td class="muted">Groups</td>
+						<td>
+							${u.groups.length ? u.groups.map((g) => html`<span class="badge">${g}</span> `) : "—"}
+						</td>
+					</tr>
+					<tr>
+						<td class="muted">Signed in</td>
+						<td>
+							${typeof u.claims.auth_time === "number" ? new Date(u.claims.auth_time * 1000).toISOString() : "—"}
+						</td>
+					</tr>
+				</tbody>
+			</table>
+			<p class="muted note">Roles and groups are refreshed each time you sign in.</p>
+		</section>
+		${profilePanel(profile, origin, flash)}
+		<section class="panel">
+			<details>
+				<summary class="muted">Verified ID token claims from your last sign-in</summary>
+				<pre class="claims mt12">${JSON.stringify(shown, null, 2)}</pre>
+			</details>
+		</section>`;
+}
+
+export function notFound(): Raw {
+	return html`<div class="empty">
+		<h1>Not found</h1>
+		<p><a href="/">Back to overview</a></p>
+	</div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Desktop app sign-in
+
+export function connectConsent(p: ConnectParams, session: Session): Raw {
+	const who = session.user.email ?? session.user.name ?? session.user.sub;
+	const hidden = (name: string, value: string | null) =>
+		value === null ? "" : html`<input type="hidden" name="${name}" value="${value}" />`;
+	return html`<section class="hero">
+		<div class="connect">
+			<div class="connect-mark" aria-hidden="true"><span class="brand-dot"></span></div>
+			<h1 class="h-sm">Connect keypulse on <b>${p.device_name}</b> to your account?</h1>
+			<p>
+				Signed in as ${who}. The app will upload its key and mouse counts to your dashboard. Only
+				allow this if you just started sign-in from the keypulse app.
+			</p>
+			<form method="post" action="/app/connect" class="row connect-actions">
+				${hidden("redirect_uri", p.redirect_uri)} ${hidden("state", p.state)}
+				${hidden("code_challenge", p.code_challenge)} ${hidden("code_challenge_method", "S256")}
+				${hidden("device_name", p.device_name)} ${hidden("device_id", p.device_id)}
+				<button class="btn quiet" type="submit" name="decision" value="cancel">Cancel</button>
+				<button class="btn primary" type="submit" name="decision" value="allow">Allow</button>
+			</form>
+		</div>
+	</section>`;
+}
+
+export function connectError(message: string): Raw {
+	return html`<section class="hero">
+		<div>
+			<h1 class="h-sm">Can't connect the app</h1>
+			<p>${message} Start sign-in again from the keypulse app.</p>
+			<a class="btn" href="/">Go to keypulse</a>
+		</div>
+	</section>`;
+}
+
+// ---------------------------------------------------------------------------
+// Public profiles
+
+const LEVELS: Array<[value: ProfileSettings["visibility"], label: string, detail: string]> = [
+	[
+		"private",
+		"Private",
+		"No public page. Your handle shows the same \u201cnot found\u201d page as one that doesn\u2019t exist.",
+	],
+	[
+		"counts",
+		"Counts",
+		"Shows @handle and your all-time keys, clicks, scroll and mouse distance, rounded and up to yesterday.",
+	],
+	[
+		"heatmap",
+		"Counts and heatmap",
+		"Also shows a shaded keyboard of which keys you use most. No exact numbers, but it reveals typing habits.",
+	],
+];
+
+function profilePanel(
+	profile: ProfileSettings,
+	origin: string,
+	flash: { message: string; ok: boolean } | null,
+): Raw {
+	const publicUrl = profile.handle ? `${origin}/@${profile.handle}` : null;
+	return html`<section class="panel" id="profile" aria-labelledby="h-profile">
+		<div class="panel-head">
+			<h2 id="h-profile">Public profile</h2>
+			${
+				publicUrl && profile.visibility !== "private"
+					? html`<a class="muted" href="${publicUrl}">View public page</a>`
+					: ""
+			}
+		</div>
+		${flash ? html`<p class="notice ${flash.ok ? "ok" : "bad"}" role="status">${flash.message}</p>` : ""}
+		<form method="post" action="/account/profile" class="profile-form">
+			<label class="field">
+				<span class="muted">Handle</span>
+				<span class="handle-input"
+					><span class="at">@</span
+					><input
+						type="text"
+						name="handle"
+						value="${profile.handle ?? ""}"
+						maxlength="30"
+						autocomplete="off"
+						spellcheck="false"
+						placeholder="your_handle"
+				/></span>
+				<span class="hint"
+					>3–30 lowercase letters, digits or underscores. You can change it once a day. The old
+					handle stops working straight away (no redirect) and anyone can claim it.</span
+				>
+			</label>
+			<fieldset class="levels">
+				<legend class="muted">Who can see what</legend>
+				${LEVELS.map(
+					([value, label, detail]) =>
+						html`<label class="level">
+							<input
+								type="radio"
+								name="visibility"
+								value="${value}"
+								${profile.visibility === value ? raw("checked") : ""}
+							/>
+							<span><b>${label}</b><span class="hint">${detail}</span></span>
+						</label>`,
+				)}
+			</fieldset>
+			<p class="hint">
+				Never shown publicly: your name, email, picture, devices, today’s activity or your timeline.
+				Anything you share can be copied while it’s public; switching back to private can’t recall
+				those copies.
+			</p>
+			<div class="row"><button class="btn primary" type="submit">Save</button></div>
+		</form>
+	</section>`;
+}
+
+const HEATMAP_FLOOR = 10_000;
+
+/** The public /@handle page. Rendered without a session so every viewer gets the same page. */
+export function publicProfile(handle: string, level: "counts" | "heatmap", p: PublicProfile): Raw {
+	const t = p.totals;
+	const pub = (label: string, value: number, unit = "") =>
+		html`<div class="tile">
+			<div class="label">${label}</div>
+			<div class="value num">${compact(value)}${unit}</div>
+		</div>`;
+	return html`<div class="public-head">
+			<h1>@${handle}</h1>
+			<p class="sub">All-time totals on keypulse, up to the end of yesterday (UTC).</p>
+		</div>
+		<div class="tiles">
+			${pub("Keys", t.keys)} ${pub("Clicks", t.clicks)} ${pub("Scroll notches", t.scroll)}
+			${pub("Mouse travel", t.distance_px, " px")}
+		</div>
+		${
+			level === "heatmap"
+				? html`<section class="panel" aria-labelledby="h-heat">
+						<div class="panel-head">
+							<h2 id="h-heat">Keyboard heatmap</h2>
+							${heatControls(true)}
+						</div>
+						${
+							p.keys && p.keysTotal >= HEATMAP_FLOOR
+								? keyboardSvg(p.keys, { public: true })
+								: html`<p class="empty">Not enough data yet.</p>`
+						}
+					</section>`
+				: ""
+		}
+		<p class="muted note">Counts only. keypulse never records what anyone types.</p>`;
+}
