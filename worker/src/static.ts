@@ -316,6 +316,28 @@ export const JS = String.raw`
 		paintHeatmaps();
 	}
 
+	// Account keyboard preview: follow the shape and key-label pickers before saving
+	const kbPreview = document.querySelector("[data-kb-preview]");
+	const kbForm = kbPreview && kbPreview.closest("form");
+	if (kbForm) {
+		const legends = JSON.parse(kbPreview.dataset.legends);
+		const shapeSel = kbForm.elements.keyboard_shape;
+		const legendSel = kbForm.elements.keyboard_legend;
+		const update = () => {
+			const labels = legends[legendSel.value] || {};
+			for (const box of kbPreview.querySelectorAll("[data-shape]")) {
+				box.hidden = box.dataset.shape !== shapeSel.value;
+				for (const g of box.querySelectorAll("g[data-code]")) {
+					const text = g.querySelector("text");
+					if (text && g.dataset.code in labels) text.textContent = labels[g.dataset.code];
+				}
+			}
+		};
+		shapeSel.addEventListener("change", update);
+		legendSel.addEventListener("change", update);
+		update(); // the browser may restore unsaved picks on back/forward or reload
+	}
+
 	// Copy buttons
 	for (const btn of document.querySelectorAll("[data-copy]")) {
 		btn.addEventListener("click", async () => {
