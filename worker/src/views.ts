@@ -1,7 +1,7 @@
 import { ASSET_VERSION, ICON_INLINE } from "./static.ts";
 import type { Session } from "./auth.ts";
 import { KEYBOARD, KEYBOARD_HEIGHT, KEYBOARD_WIDTH } from "./keyboard.ts";
-import { type Raw, ago, compact, full, html, isoDate, raw } from "./html.ts";
+import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
 import type { ConnectParams } from "./appconnect.ts";
 import type { ProfileSettings } from "./profile.ts";
 import type { Dashboard, DayRow, Device, PublicProfile, UploadToken } from "./stats.ts";
@@ -197,7 +197,12 @@ export function dashboard(d: Dashboard, days: number, session: Session): Raw {
 			${tile("Keys, all time", d.allTime.keys, `${full(d.today.keys)} today`)}
 			${tile("Clicks, all time", d.allTime.clicks, `${full(d.today.clicks)} today`)}
 			${tile("Scroll notches, all time", d.allTime.scroll, `${full(d.today.scroll)} today`)}
-			${tile("Mouse travel, all time", d.allTime.distance_px, `px · ≈ ${km(d.allTime.distance_px)} at 96 dpi`)}
+			${tile(
+				"Mouse travel, all time",
+				d.allTime.distance_px,
+				`${distance(d.today.distance_px)} today · at ${AVG_PPI} PPI`,
+				distance(d.allTime.distance_px),
+			)}
 		</div>
 
 		<section class="panel" aria-labelledby="h-heat">
@@ -225,17 +230,12 @@ export function dashboard(d: Dashboard, days: number, session: Session): Raw {
 		</section>`;
 }
 
-function tile(label: string, value: number, delta: string) {
+function tile(label: string, value: number, delta: string, shown = compact(value)) {
 	return html`<div class="tile" title="${full(value)}">
 		<div class="label">${label}</div>
-		<div class="value num">${compact(value)}</div>
+		<div class="value num">${shown}</div>
 		<div class="delta">${delta}</div>
 	</div>`;
-}
-
-function km(px: number): string {
-	const meters = (px / 96) * 0.0254;
-	return meters >= 1000 ? `${(meters / 1000).toFixed(1)} km` : `${Math.round(meters)} m`;
 }
 
 // ---------------------------------------------------------------------------
@@ -808,18 +808,20 @@ const HEATMAP_FLOOR = 2_000;
 /** The public /@handle page. Rendered without a session so every viewer gets the same page. */
 export function publicProfile(handle: string, level: "counts" | "heatmap", p: PublicProfile): Raw {
 	const t = p.totals;
-	const pub = (label: string, value: number, unit = "") =>
+	const pub = (label: string, value: string, note = "") =>
 		html`<div class="tile">
 			<div class="label">${label}</div>
-			<div class="value num">${compact(value)}${unit}</div>
+			<div class="value num">${value}</div>
+			${note ? html`<div class="delta">${note}</div>` : ""}
 		</div>`;
 	return html`<div class="public-head">
 			<h1>@${handle}</h1>
 			<p class="sub">All-time totals on keypulse, as of the latest upload.</p>
 		</div>
 		<div class="tiles">
-			${pub("Keys", t.keys)} ${pub("Clicks", t.clicks)} ${pub("Scroll notches", t.scroll)}
-			${pub("Mouse travel", t.distance_px, " px")}
+			${pub("Keys", compact(t.keys))} ${pub("Clicks", compact(t.clicks))}
+			${pub("Scroll notches", compact(t.scroll))}
+			${pub("Mouse travel", distance(t.distance_px), `at an average ${AVG_PPI} PPI`)}
 		</div>
 		${
 			level === "heatmap"

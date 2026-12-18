@@ -38,6 +38,21 @@ const fullFmt = new Intl.NumberFormat("en");
 export const compact = (n: number) => (n < 10_000 ? fullFmt.format(n) : compactFmt.format(n));
 export const full = (n: number) => fullFmt.format(n);
 
+/**
+ * Pixel density assumed when turning pointer travel into a real distance. We only know pixels, so
+ * this is a typical display today: 24" 1080p is ~92 PPI, 27" 1440p ~109, laptops 140+.
+ */
+export const AVG_PPI = 110;
+
+/** Pointer travel in pixels as a physical distance on an {@link AVG_PPI} display. */
+export function distance(px: number): string {
+	const metres = (px / AVG_PPI) * 0.0254;
+	if (metres < 1) return `${Math.round(metres * 100)} cm`;
+	if (metres < 1000) return `${Math.round(metres)} m`;
+	const km = metres / 1000;
+	return km < 100 ? `${km.toFixed(1)} km` : `${fullFmt.format(Math.round(km))} km`;
+}
+
 export function ago(ms: number | null, now = Date.now()): string {
 	if (!ms) return "never";
 	const s = Math.max(0, Math.round((now - ms) / 1000));

@@ -2,6 +2,7 @@ import { applyD1Migrations } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
+import { distance } from "../src/html.ts";
 import { loadDashboard } from "../src/stats.ts";
 import { dashboard } from "../src/views.ts";
 
@@ -67,6 +68,17 @@ beforeAll(async () => {
 	await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 	tokenA = await seedUser(SUB);
 	tokenB = await seedUser(OTHER);
+});
+
+describe("distance", () => {
+	it("turns pointer pixels into a physical distance at the average PPI", () => {
+		expect(distance(0)).toBe("0 cm");
+		expect(distance(2_000)).toBe("46 cm");
+		expect(distance(773_800)).toBe("179 m");
+		expect(distance(10_000_000)).toBe("2.3 km");
+		expect(distance(1_000_000_000)).toBe("231 km");
+		expect(distance(10_000_000_000)).toBe("2,309 km");
+	});
 });
 
 describe("ingest", () => {
@@ -262,6 +274,28 @@ describe("site", () => {
 		expect(withToken).toContain("Nothing uploaded yet.");
 		expect(withToken).toContain("You have an upload token.");
 		expect(withToken).not.toContain("Create an upload token");
+	});
+
+	it("shows mouse travel on the dashboard as a distance", async () => {
+		await seedUser("user-6");
+		const day = (offset: number) =>
+			new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-6', 'dev-1', ?, 1, 1, 1, 700000)",
+			).bind(day(1)),
+			env.DB.prepare(
+				"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-6', 'dev-1', ?, 1, 1, 1, 73800)",
+			).bind(day(0)),
+		]);
+		const page = String(
+			dashboard(await loadDashboard("user-6", null, 30), 30, {
+				user: { sub: "user-6", name: "Test User" },
+			} as unknown as Session),
+		);
+		expect(page).toContain('title="773,800"');
+		expect(page).toContain('<div class="value num">179 m</div>');
+		expect(page).toContain("17 m today · at 110 PPI");
 	});
 
 	it("rejects cross-site sign-out", async () => {
@@ -547,6 +581,8 @@ describe("public profiles", () => {
 			'<link rel="canonical" href="https://keypulse.cubityfir.st/@counter" />',
 		);
 		expect(body).toContain("124.2K"); // includes today, compact
+		expect(body).toContain("231 m"); // 1,000,006 px of mouse travel at 110 PPI
+		expect(body).not.toContain(" px");
 		for (const secret of [
 			"SECRET-PC",
 			"Secret Name",
@@ -557,6 +593,8 @@ describe("public profiles", () => {
 			"124,233",
 			"4,321",
 			"4321",
+			"1000006",
+			"1,000,006",
 		]) {
 			expect(body).not.toContain(secret);
 		}
