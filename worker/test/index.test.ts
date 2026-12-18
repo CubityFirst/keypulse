@@ -278,11 +278,16 @@ describe("site", () => {
 
 	it("shows mouse travel on the dashboard as a distance", async () => {
 		await seedUser("user-6");
-		await env.DB.prepare(
-			"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-6', 'dev-1', ?, 1, 1, 1, 773800)",
-		)
-			.bind(new Date().toISOString().slice(0, 10))
-			.run();
+		const day = (offset: number) =>
+			new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
+		await env.DB.batch([
+			env.DB.prepare(
+				"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-6', 'dev-1', ?, 1, 1, 1, 700000)",
+			).bind(day(1)),
+			env.DB.prepare(
+				"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-6', 'dev-1', ?, 1, 1, 1, 73800)",
+			).bind(day(0)),
+		]);
 		const page = String(
 			dashboard(await loadDashboard("user-6", null, 30), 30, {
 				user: { sub: "user-6", name: "Test User" },
@@ -290,7 +295,7 @@ describe("site", () => {
 		);
 		expect(page).toContain('title="773,800"');
 		expect(page).toContain('<div class="value num">179 m</div>');
-		expect(page).toContain("179 m today · at 110 PPI");
+		expect(page).toContain("17 m today · at 110 PPI");
 	});
 
 	it("rejects cross-site sign-out", async () => {
@@ -588,6 +593,8 @@ describe("public profiles", () => {
 			"124,233",
 			"4,321",
 			"4321",
+			"1000006",
+			"1,000,006",
 		]) {
 			expect(body).not.toContain(secret);
 		}
