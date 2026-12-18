@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{
-    Color, Cx, El, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, icon, oklch,
+    Color, Curve, Cx, El, Easing, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, icon, oklch,
     oklcha, row, text, text_input,
 };
 
@@ -728,8 +728,8 @@ fn signed_in_as(s: &State, m: &Mono, solid: bool) -> El {
             .child(text("·").font(BODY).color(m.dim))
             .child(text(email.to_owned()).key("settings/signed-in/email").font(BODY).color(m.dim).shrink().truncate());
     }
-    if s.config.privacy_mode && !s.signed_in_hovered {
-        who = who.child(privacy_veil("settings/signed-in/veil", m, solid));
+    if s.config.privacy_mode {
+        who = who.child(privacy_veil("settings/signed-in/veil", s.signed_in_hovered, m, solid));
     }
     line.child(text("Signed in as").font(BODY).color(m.dim)).child(who.shrink())
 }
@@ -1531,8 +1531,8 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
         .max_w(200.0)
         .child(text(name).key("account/name").font(LABEL).color(m.text).truncate())
         .child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
-    if s.config.privacy_mode && !s.identity_hovered {
-        words = words.child(privacy_veil("account/veil", m, solid));
+    if s.config.privacy_mode {
+        words = words.child(privacy_veil("account/veil", s.identity_hovered, m, solid));
     }
     // Tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
     let badge = row()
@@ -1555,12 +1555,15 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
 
 /// Laid over a name and email in Privacy Mode: frosted glass, or a plain cover when the system
 /// asks for no transparency (the blur would be skipped and leave the text showing). It appears
-/// at once, so the name never shows while it fades in, and fades out when the pointer reveals it.
-fn privacy_veil(key: &'static str, m: &Mono, solid: bool) -> El {
+/// at once, so the name never shows while it mounts, and stays mounted while Privacy Mode is on:
+/// pointing at the name (`revealed`) fades it out, and pointing away fades it back in.
+fn privacy_veil(key: &'static str, revealed: bool, m: &Mono, solid: bool) -> El {
     let veil = el()
         .key(key)
         .pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0))
         .radius(8.0)
+        .opacity(if revealed { 0.0 } else { 1.0 })
+        .opacity_motion(Curve::tween(0.2, Easing::EASE_OUT))
         .transition(Transition::asymmetric(Transition::none(), Transition::opacity()));
     if solid { veil.fill(m.key).border(1.0, m.edge) } else { veil.backdrop_blur(6.0) }
 }
@@ -2004,18 +2007,26 @@ mod tests {
         assert!(rt.find("account/veil").is_none(), "off by default");
         press(&mut rt, "settings/privacy/switch");
         assert!(rt.state.config.privacy_mode);
-        assert!(rt.find("account/veil").is_some());
+        assert_eq!(veil_opacity(&rt, "account/veil"), 1.0, "covered from the first frame");
 
         let (x, y) = rt.find("account/detail").unwrap();
         rt.pointer_move(x, y);
         rt.frame(2.0 / 60.0);
         assert!(rt.state.identity_hovered);
+        rt.frame(3.0 / 60.0);
+        let mid = veil_opacity(&rt, "account/veil");
+        assert!(mid > 0.0 && mid < 1.0, "fades out rather than snapping: {mid}");
         rt.frame(1.0); // past the fade
-        assert!(rt.find("account/veil").is_none(), "pointing at it shows who it is");
+        assert_eq!(veil_opacity(&rt, "account/veil"), 0.0, "pointing at it shows who it is");
         let (x, y) = rt.find("settings/privacy/switch").unwrap();
         rt.pointer_move(x, y);
-        rt.frame(1.0 + 1.0 / 60.0);
-        assert!(rt.find("account/veil").is_some(), "and moving away hides it again");
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.identity_hovered);
+        rt.frame(3.0 / 60.0);
+        let mid = veil_opacity(&rt, "account/veil");
+        assert!(mid > 0.0 && mid < 1.0, "fades back in rather than snapping: {mid}");
+        rt.frame(1.0);
+        assert_eq!(veil_opacity(&rt, "account/veil"), 1.0, "and moving away hides it again");
 
         press(&mut rt, "settings/privacy/switch");
         assert!(!rt.state.config.privacy_mode);
@@ -2038,12 +2049,19 @@ mod tests {
         assert!(rt.state.signed_in_hovered);
         assert!(!rt.state.identity_hovered, "the footer stays covered");
         rt.frame(1.0); // past the fade
-        assert!(rt.find("settings/signed-in/veil").is_none(), "pointing at it shows who it is");
-        assert!(rt.find("account/veil").is_some());
+        assert_eq!(veil_opacity(&rt, "settings/signed-in/veil"), 0.0, "pointing at it shows who it is");
+        assert_eq!(veil_opacity(&rt, "account/veil"), 1.0);
         let (x, y) = rt.find("settings/device").unwrap();
         rt.pointer_move(x, y);
-        rt.frame(1.0 + 1.0 / 60.0);
-        assert!(rt.find("settings/signed-in/veil").is_some(), "and moving away hides it again");
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0);
+        assert_eq!(veil_opacity(&rt, "settings/signed-in/veil"), 1.0, "and moving away hides it again");
+    }
+
+    /// How opaque a Privacy Mode veil is drawn; it panics if the veil isn't there at all.
+    fn veil_opacity(rt: &Runtime<State>, key: &str) -> f32 {
+        let veil = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+        veil.unwrap_or_else(|| panic!("{key} missing")).opacity
     }
 
     #[test]
