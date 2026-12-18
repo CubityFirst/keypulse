@@ -1,0 +1,129 @@
+# keypulse Worker
+
+One Worker at **https://keypulse.cubityfir.st** that serves both:
+
+- the website: sign in with cubityfir.st (OIDC), per-user dashboard, heatmap, timeline, devices/tokens
+- the ingest API the desktop app uploads to: `POST /v1/ingest`
+
+## Ingest API
+
+`POST /v1/ingest` with `Authorization: Bearer kp_…`. Each user creates upload tokens on the site's
+Devices page. The token is shown once; only its SHA-256 is stored.
+
+The body is one batch:
+
+```json
+{
+  "id": "uuid", "device_id": "uuid", "device_name": "PC-NAME", "app_version": "0.1.0",
+  "started_at": 1700000000000, "ended_at": 1700021600000,
+  "reason": "threshold" | "interval" | "manual",
+  "keys_total": 50000,
+  "keys": { "KeyA": 1234, "Space": 4000 },
+  "mouse": { "left": 0, "right": 0, "middle": 0, "back": 0, "forward": 0, "wheel": 0, "hwheel": 0, "distance_px": 0 }
+}
+```
+
+| Status                              | Meaning                                 | Client should              |
+| ----------------------------------- | --------------------------------------- | -------------------------- |
+| 200 `{"ok":true,"duplicate":false}` | stored                                  | drop from queue            |
+| 200 `{"ok":true,"duplicate":true}`  | batch `id` already stored for this user | drop from queue            |
+| 400 `{"error":…}`                   | invalid body                            | don't retry                |
+| 401                                 | missing/unknown/revoked token           | keep queued, tell the user |
+| 413                                 | body > 256 KB                           | don't retry                |
+| 5xx / network                       | transient                               | retry with backoff         |
+
+Key codes outside the full-size ANSI `KeyboardEvent.code` set are folded into `"Other"`.
+Daily totals are bucketed by the UTC day the batch ended.
+
+## `GET /v1/me`
+
+Uses the same `Authorization: Bearer kp_…` check as ingest, so an unknown or revoked token gets `401`.
+
+It returns `200 {"name","email","picture","token_label"}` with `Cache-Control: no-store`.
+
+- `name`, `email` and `picture` come from the provider's IdentityService when that works, and are written back to `users`. If the lookup fails, the values stored at the last sign-in are returned instead.
+- `picture` is always an absolute `https://` URL or `null`. The provider serves avatar URLs publicly, with no cookies needed.
+
+`/app/token` returns `picture` under the same rule.
+
+## Desktop app sign-in (loopback redirect + PKCE)
+
+The app gets its `kp_` token from a browser sign-in instead of a pasted token, in the style of RFC 8252.
+
+1. The app listens on `http://127.0.0.1:<port>/callback` and creates a `state` and a PKCE `code_verifier`.
+2. It opens the browser at
+   `GET /app/connect?redirect_uri=http%3A%2F%2F127.0.0.1%3A<port>%2Fcallback&state=…&code_challenge=…&code_challenge_method=S256&device_name=…&device_id=<uuid>`.
+   - A signed-out user goes through `/auth/login` first, and the query string is kept.
+   - The request is checked before anything is shown:
+     - `redirect_uri` must be exactly `http://127.0.0.1:<1024–65535>/callback`.
+     - `code_challenge_method` must be `S256`.
+     - `code_challenge` must be 43 base64url characters.
+     - `state` must be 16–128 URL-safe characters.
+     - `device_id` is optional; if present it must be a UUID.
+     - `device_name` is trimmed and cut to 64 characters.
+   - If anything is invalid, an error page is shown. It **never redirects**.
+   - Otherwise the user sees a consent page with **Allow** and **Cancel**.
+3. `POST /app/connect` is a same-origin form post with a session.
+   - **Allow** stores `sha256(code)` for 60 s and returns `303 <redirect_uri>?code=…&state=…`.
+   - **Cancel** returns `303 <redirect_uri>?error=access_denied&state=…`.
+4. The app calls `POST /app/token` with the JSON body `{"code", "code_verifier", "redirect_uri"}`. It needs no cookie.
+   - The code is consumed atomically, then checked: it must not have expired, `redirect_uri` must match exactly, and `S256(code_verifier)` must equal the challenge.
+   - `200 {"token":"kp_…","label":"<device_name>","email":…,"name":…}`: the token is a normal upload token. It shows on the Devices page and can be revoked there.
+   - Connecting the same `device_id` again revokes that install's earlier token.
+   - `400 {"error":"invalid_grant"}`: the code is unknown, used or expired, the verifier is wrong, or `redirect_uri` doesn't match. The code is burned either way.
+   - `400 {"error":"invalid_request"}`: the body is malformed.
+
+The consent page's CSP allows `form-action` to that page's own loopback origin, so the redirect after Allow isn't blocked.
+Expired codes are removed by the hourly cron. Codes are also deleted along with a deleted account's other data.
+
+## Public profiles (`/@handle`)
+
+Off by default. On `/account`, a user picks a handle and one of three levels:
+
+- `private`: the page is a 404.
+- `counts`: the page shows all-time totals for completed UTC days, rounded (`compact()`).
+- `heatmap`: counts, plus a keyboard heatmap with shading only.
+
+Rules:
+
+- **Handles:** must match `^[a-z0-9_]{3,30}$` and are stored lowercase. They are unique and looked up case-insensitively, and the page has `rel=canonical`. Some names are reserved. A handle can be renamed once per 24 h, and the old handle frees up straight away with no redirect.
+- **Going private** always succeeds, even if the handle field holds something invalid.
+- **Identical 404s:** private, unknown, invalid and not-in-good-standing handles all get the same 404, with `X-Robots-Tag: noindex, nofollow`. Good standing comes from `IDENTITY.getUser`, cached on the `users` row for 10 minutes. If that lookup fails, the page is a 404.
+- **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 10,000 keys. There are no counts, tooltips or tables in the markup.
+- **Never public:** name, email, picture, device names, today's figures, the timeline, and anything else on the dashboard.
+
+## Heatmap display
+
+Both heatmaps have a colour picker: Grayscale, Viridis, Magma, Inferno, Plasma and Cividis. The private dashboard also has a scale picker: square root (the default), linear or log. Choices are kept in `localStorage`. Each key's label switches between light and dark ink, whichever contrasts more with its fill.
+
+## Auth
+
+- OIDC client `oidc_e9ab0f9eccfe8a8a73cd9a9a` (confidential, `client_secret_basic`), Authorization Code + PKCE S256,
+  `state` and `nonce` checked, id_token signature verified against JWKS (openid-client with `enableNonRepudiationChecks`).
+- Redirect URIs: `https://keypulse.cubityfir.st/auth/callback`, `http://localhost:5173/auth/callback`.
+  Post-logout: `https://keypulse.cubityfir.st/`, `http://localhost:5173/`.
+- Server-side OIDC calls go through the `OIDC` service binding to `cubityfirst-auth`. On localhost they
+  go to the public issuer instead.
+- Sessions belong to the site (30 days, stored in D1), keyed on `sub`. Every 5 minutes a session is re-checked through
+  the `IDENTITY` RPC binding. It ends if the account is gone, disabled or suspended, must change its password, or was
+  signed out everywhere after the session started.
+- An hourly cron polls `IdentityService.listDeletedUsers` and deletes all data for deleted accounts.
+- No roles or groups gate anything yet. Every signed-in user sees only their own data.
+
+## Secrets
+
+`OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` live in `.dev.vars` (gitignored) for local dev. Deploy with
+`--secrets-file .dev.vars` to upload them, or use `npx cf workers secrets update`.
+The registration URI and access token for changing the OIDC client are in `.dev.vars.oidc-registration`
+(gitignored). Send a `PUT` to that URI with the full metadata to change redirect URIs.
+
+## Commands
+
+```sh
+npm run dev                                               # http://localhost:5173 (port is fixed)
+npm test
+npm run check
+npx cf d1 migrations apply 7a0b62ea-1baf-4507-ab49-e16bfcbc476a --local   # local schema
+npx cf d1 migrations apply 7a0b62ea-1baf-4507-ab49-e16bfcbc476a           # production schema
+npx cf deploy --secrets-file .dev.vars
+```
