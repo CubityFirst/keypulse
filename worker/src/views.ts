@@ -1,4 +1,4 @@
-import { ASSET_VERSION } from "./static.ts";
+import { ASSET_VERSION, ICON_INLINE } from "./static.ts";
 import type { Session } from "./auth.ts";
 import { KEYBOARD, KEYBOARD_HEIGHT, KEYBOARD_WIDTH } from "./keyboard.ts";
 import { type Raw, ago, compact, full, html, isoDate, raw } from "./html.ts";
@@ -40,12 +40,13 @@ export function page(
 				<meta name="viewport" content="width=device-width, initial-scale=1" />
 				<title>${opts.title ? `${opts.title} · keypulse` : "keypulse"}</title>
 				${opts.canonical ? html`<link rel="canonical" href="${opts.canonical}" />` : ""}
+				<link rel="icon" href="/static/icon.svg?v=${ASSET_VERSION}" type="image/svg+xml" />
 				<link rel="stylesheet" href="/static/app.css?v=${ASSET_VERSION}" />
 				<script src="/static/app.js?v=${ASSET_VERSION}" defer></script>
 			</head>
 			<body>
 				<header class="top">
-					<a class="brand" href="/"><span class="brand-dot"></span>keypulse</a>
+					<a class="brand" href="/">${raw(ICON_INLINE("brand-mark"))}keypulse</a>
 					${
 						session
 							? html`<nav class="nav">
@@ -694,7 +695,7 @@ export function connectConsent(p: ConnectParams, session: Session): Raw {
 		value === null ? "" : html`<input type="hidden" name="${name}" value="${value}" />`;
 	return html`<section class="hero">
 		<div class="connect">
-			<div class="connect-mark" aria-hidden="true"><span class="brand-dot"></span></div>
+			<div class="connect-mark" aria-hidden="true">${raw(ICON_INLINE("brand-mark"))}</div>
 			<h1 class="h-sm">Connect keypulse on <b>${p.device_name}</b> to your account?</h1>
 			<p>
 				Signed in as ${who}. The app will upload its key and mouse counts to your dashboard. Only

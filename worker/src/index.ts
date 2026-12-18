@@ -24,7 +24,7 @@ import {
 	handlePublicProfile,
 	loadProfileSettings,
 } from "./profile.ts";
-import { ASSET_VERSION, CSS, JS } from "./static.ts";
+import { ASSET_VERSION, CSS, FAVICON_SVG, JS } from "./static.ts";
 import { listDevices, listTokens, loadDashboard } from "./stats.ts";
 import { mintUploadToken } from "./tokens.ts";
 import { isSameOrigin, json, redirect } from "./util.ts";
@@ -33,6 +33,9 @@ import * as views from "./views.ts";
 const STATIC: Record<string, [string, string]> = {
 	"/static/app.css": [CSS, "text/css; charset=utf-8"],
 	"/static/app.js": [JS, "text/javascript; charset=utf-8"],
+	"/static/icon.svg": [FAVICON_SVG, "image/svg+xml"],
+	// Browsers still probe this when a response names no icon; modern ones accept SVG here.
+	"/favicon.ico": [FAVICON_SVG, "image/svg+xml"],
 };
 
 async function route(request: Request, url: URL): Promise<Response> {
