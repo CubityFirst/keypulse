@@ -4,10 +4,11 @@ name: Release
 # Run it by hand (Actions → Release → Run workflow) to build without publishing; the exe is then
 # kept as a workflow artifact instead.
 #
-# A full release also gets what the in-app updater (src/update.rs) reads: a zip of keypulse.exe and
-# `latest.json`, signed with the KEYPULSE_UPDATE_SIGNING_KEY repository secret. The installed copy
-# reads `latest.json` from the latest release, so it's uploaded last, once the zip it points at is
-# there. Pre-releases skip both: the latest release never points at one.
+# A release also gets a zip of keypulse.exe, and, unless it's a pre-release, `latest.json`, which the
+# in-app updater (src/update.rs) reads from the latest release. It's signed with the
+# KEYPULSE_UPDATE_SIGNING_KEY repository secret and uploaded last, once the zip it points at is
+# there. A signed release is never re-signed: a rebuilt zip has a different hash under the same
+# sequence, which installed copies refuse, so fix a release by publishing a new version.
 on:
   release:
     types: [published]
@@ -36,11 +37,24 @@ jobs:
       - name: Check the tag matches Cargo.toml
         if: github.event_name == 'release'
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
           if ($env:TAG -ne "v$version") {
             Write-Error "Tag $env:TAG doesn't match Cargo.toml's version $version; tag v$version, or bump the version first."
             exit 1
+          }
+          if ($env:SIGN -eq 'true') {
+            if ($version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$') {
+              Write-Error "Version $version isn't major.minor.patch with parts under 1000, which the update sequence needs."
+              exit 1
+            }
+            $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
+            if ($assets -contains 'latest.json') {
+              Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
+              exit 1
+            }
           }
 
       - uses: Swatinem/rust-cache@v2
@@ -64,7 +78,17 @@ jobs:
           "exe=$exe" >> $env:GITHUB_OUTPUT
           "zip=$zip" >> $env:GITHUB_OUTPUT
 
-      # Rune's signing tool, from the same revision as the app's rune-update.
+      # Rune's signing tool, from the same revision as the app's rune-update. Built in a step of its
+      # own, so no build script sees the signing key.
+      - name: Build the signing tool
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          $rev = [regex]::Match((Get-Content Cargo.toml -Raw), 'rune-update = \{[^}]*rev = "([0-9a-f]{40})"').Groups[1].Value
+          if (-not $rev) { Write-Error "Couldn't find rune-update's revision in Cargo.toml."; exit 1 }
+          cargo install --locked --git https://github.com/anomalyco/rune --rev $rev rune-update --no-default-features --features manifest-sign --bin rune-update-sign --root signer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Sign latest.json
         if: env.SIGN == 'true'
         shell: pwsh
@@ -76,10 +100,6 @@ jobs:
             Write-Error "The KEYPULSE_UPDATE_SIGNING_KEY secret isn't set, so installed copies can't update to this release."
             exit 1
           }
-          $rev = [regex]::Match((Get-Content Cargo.toml -Raw), 'rune-update = \{[^}]*rev = "([0-9a-f]{40})"').Groups[1].Value
-          if (-not $rev) { Write-Error "Couldn't find rune-update's revision in Cargo.toml."; exit 1 }
-          cargo install --git https://github.com/anomalyco/rune --rev $rev rune-update --features manifest-sign --bin rune-update-sign --root signer
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = $env:TAG.Substring(1)
           # Installed copies refuse a manifest whose sequence is lower than one they've seen, so it
           # rises with the version: 1.2.3 is 1002003.
@@ -101,7 +121,7 @@ jobs:
         if: env.SIGN == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" latest.json --clobber
+        run: gh release upload "$env:TAG" latest.json
 
       - name: Keep as artifact
         if: github.event_name == 'workflow_dispatch'

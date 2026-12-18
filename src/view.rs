@@ -574,9 +574,12 @@ fn update_row(s: &State, m: &Mono) -> El {
     let status = s.updater.status();
     let mut line = row().key("settings/update").gap(12.0).items_center().h(32.0);
     if let Some(action) = status.as_ref().and_then(|st| st.action) {
-        line = line.child(button("settings/update/button", action.label(), m, move |s: &mut State, tx: &mut Tx| match action {
-            update::Action::Check => s.updater.check(),
-            update::Action::Restart => s.updater.restart(tx),
+        line = line.child(button("settings/update/button", action.label(), m, move |s: &mut State, tx: &mut Tx| {
+            s.settings_message = None; // So the update's progress shows.
+            match action {
+                update::Action::Check => s.updater.check(),
+                update::Action::Restart => s.updater.restart(tx),
+            }
         }));
     }
     let text_now = match (&s.settings_message, status) {

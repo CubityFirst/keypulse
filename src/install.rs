@@ -94,10 +94,7 @@ pub fn run_if_asked() {}
 /// Quits this copy when an uninstall asks it to (`run_if_asked`), so it saves first.
 #[cfg(windows)]
 pub fn quit_when_uninstalled(app: rune::AppHandle<crate::State>) {
-    quit_event::wait_then(move || {
-        crate::update::uninstalling(); // Quitting for an uninstall mustn't install an update.
-        app.quit();
-    });
+    quit_event::wait_then(move || app.quit());
 }
 
 #[cfg(not(windows))]

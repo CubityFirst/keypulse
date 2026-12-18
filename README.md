@@ -14,7 +14,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Click and hover heatmaps** for every display, laid out the way your monitors are arranged. They're saved in `heatmap.json` and never uploaded; **Clear heatmaps** on the heatmap page resets them.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
 - **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
-- **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when keypulse quits. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
+- **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when you **Quit** from the tray. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
 - **App tracking** (opt-in): keypresses per program (`code.exe`, …), shown only to you on the site.
@@ -39,7 +39,7 @@ Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older 
 
 ## Releasing
 
-Bump `version` in `Cargo.toml`, then publish a release tagged `v` plus that version (`v0.2.0`). The Release workflow refuses a tag that doesn't match, builds, and attaches the exe, a zip of it and `latest.json`, which installed copies read to update. It signs `latest.json` with the `KEYPULSE_UPDATE_SIGNING_KEY` repository secret, made with Rune's `rune-update-sign keygen`; the public half is `PUBLIC_KEY` in `src/update.rs`. Pre-releases get no `latest.json`.
+Bump `version` in `Cargo.toml`, then publish a release tagged `v` plus that version (`v0.2.0`). The Release workflow refuses a tag that doesn't match, builds, and attaches the exe, a zip of it and `latest.json`, which installed copies read to update. It signs `latest.json` with the `KEYPULSE_UPDATE_SIGNING_KEY` repository secret, made with Rune's `rune-update-sign keygen`; the public half is `PUBLIC_KEY` in `src/update.rs`. Pre-releases get no `latest.json`, and a release that has one is never re-signed: to fix a release, publish a new version. Until the workflow finishes, installed copies that check find no `latest.json` and show an error until their next check, 6 hours later.
 
 ## Data
 

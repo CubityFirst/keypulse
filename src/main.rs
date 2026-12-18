@@ -253,8 +253,7 @@ fn main() {
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
     })
-    .titlebar(Titlebar::new(view::TITLEBAR_H))
-    .on_quit(|s, _| s.updater.quitting()); // Installs a downloaded update on the way out.
+    .titlebar(Titlebar::new(view::TITLEBAR_H));
     let handle = app.handle();
 
     let (command_tx, command_rx) = mpsc::channel();
@@ -329,7 +328,11 @@ fn make_tray(handle: AppHandle<State>, commands: Sender<Command>) -> Option<Tray
             "push" => {
                 let _ = commands.send(Command::PushNow);
             }
-            "quit" => handle.quit(),
+            // Hands a downloaded update over to be installed once keypulse has exited.
+            "quit" => handle.update(|s: &mut State, tx: &mut rune::Tx| {
+                s.updater.quitting();
+                tx.quit();
+            }),
             _ => {}
         },
         _ => {}

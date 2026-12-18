@@ -3,21 +3,19 @@
 //! Each release carries a zip of `keypulse.exe` and a `latest.json` signed with the release key
 //! (`release.yml`). The installed copy checks `releases/latest/download/latest.json` half a minute
 //! after it starts and every 6 hours, checks the signature, and downloads and verifies a newer
-//! version in the background. Settings › General then offers to restart into it; otherwise it goes
-//! in when keypulse quits. Rune's `--apply-update` helper swaps the install folder once this copy
-//! has exited and saved, starts the new one, and puts the old one back if it doesn't start.
+//! version in the background. Rune's `--apply-update` helper then swaps the install folder once
+//! keypulse has exited and saved:
+//!
+//! - **Restart to update** in Settings › General starts the new version straight away, and puts the
+//!   old one back if it doesn't start.
+//! - **Quit** in the tray installs it too, so it runs next time; nothing starts then to check.
 //!
 //! Only the installed copy updates itself: Rune swaps the whole folder the exe sits in, which for a
 //! portable copy could be Downloads. Debug builds don't check either.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use rune::{AppHandle, Tx};
 
 use crate::State;
-
-/// Set when an uninstall asks keypulse to quit, so quitting doesn't install a downloaded update.
-static UNINSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// What Settings › General shows about updates, and the button beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,9 +44,10 @@ impl Action {
 pub struct Updater {
     #[cfg(windows)]
     service: Option<rune_update::service::UpdaterService>,
-    /// The latest check or install that failed, until the next one starts.
+    /// Why the last Restart to update failed; shown while the update stays ready.
     #[cfg(windows)]
-    error: Option<String>,
+    restart_error: Option<String>,
+    /// Checks and installs asked for from the button, until the updater answers them.
     #[cfg(windows)]
     pending: Vec<rune_update::service::Ticket>,
 }
@@ -87,13 +86,19 @@ pub fn start(handle: AppHandle<State>) -> Updater {
     let Some(data) = crate::store::Store::open(false).dir().map(std::path::Path::to_path_buf) else {
         return Updater::default();
     };
+    // The swap deletes the old install folder, so data kept in it (`KEYPULSE_DATA_DIR`) would go.
+    let exe = std::env::current_exe().ok();
+    if exe.as_deref().and_then(std::path::Path::parent).is_some_and(|root| data.starts_with(root)) {
+        eprintln!("keypulse: not updating, as the data folder is inside the install folder");
+        return Updater::default();
+    }
     let mut config = UpdaterConfig::new("keypulse", env!("CARGO_PKG_VERSION"));
     config.bundle_id = crate::APP_ID.to_owned();
     // Warming runs the staged `keypulse.exe --version`, which would start a second keypulse.
     config.prewarm = false;
     config.initial_delay = Duration::from_secs(30);
     config.check_interval = Duration::from_secs(6 * 60 * 60);
-    config.install_on_quit = true;
+    config.install_on_quit = true; // Only when the tray's Quit asks for it (`quitting`).
     config.trust = TrustPolicy {
         ed25519_public_keys: vec![PUBLIC_KEY],
         signature_mode: SignatureMode::Required,
@@ -104,10 +109,15 @@ pub fn start(handle: AppHandle<State>) -> Updater {
     let platform_config = config.clone();
     let platform_store = store.clone();
     let make = Box::new(move || {
-        let exe = std::env::current_exe().ok()?;
         let feed = Arc::new(GitHubReleasesFeed::latest_download("CubityFirst", "keypulse"));
-        let options = WindowsOptions { product: Some(crate::install::product()), ..WindowsOptions::default() };
-        let platform = WindowsPlatform::build(&exe, platform_config, feed, Arc::new(UreqTransport::new()), Some(platform_store), None, options)?;
+        let options = WindowsOptions {
+            product: Some(crate::install::product()),
+            // Restart to update was pressed in the window, so bring the window back, and don't
+            // repeat a one-off `--start-with-windows` or a `--background` from startup.
+            relaunch_args: Some(Vec::new()),
+            ..WindowsOptions::default()
+        };
+        let platform = WindowsPlatform::build(&exe?, platform_config, feed, Arc::new(UreqTransport::new()), Some(platform_store), None, options)?;
         Some(platform as Arc<dyn Platform>)
     });
     let waker: rune::Waker = Arc::new(move || handle.update(|s: &mut State, tx: &mut Tx| s.updater.poll(tx)));
@@ -128,11 +138,6 @@ const PUBLIC_KEY: [u8; 32] = [
     0xf4, 0x57, 0x8b, 0x27, 0x3d, 0x0e, 0xe7, 0x39, 0x53, 0x5f, 0x10, 0x9d,
 ];
 
-/// Lets quitting from an uninstall skip installing a downloaded update.
-pub fn uninstalling() {
-    UNINSTALLING.store(true, Ordering::SeqCst);
-}
-
 #[cfg(windows)]
 impl Updater {
     /// Picks up what the updater thread did. keypulse has nothing unsaved to ask about, so a
@@ -148,8 +153,8 @@ impl Updater {
         let mut waiting = Vec::new();
         for ticket in self.pending.drain(..) {
             match service.take_answer(ticket) {
-                Some(Answer::Checked(rune_update::machine::View::Error(err)) | Answer::Installed(Err(err))) => self.error = Some(err),
-                Some(_) => {}
+                Some(Answer::Installed(Err(err))) => self.restart_error = Some(err),
+                Some(_) => {} // A failed check shows as the updater's own error state.
                 None => waiting.push(ticket),
             }
         }
@@ -162,7 +167,7 @@ impl Updater {
     /// Checks now, from the button.
     pub fn check(&mut self) {
         let Some(service) = &mut self.service else { return };
-        self.error = None;
+        self.restart_error = None;
         let ticket = service.check();
         self.pending.push(ticket);
     }
@@ -170,19 +175,17 @@ impl Updater {
     /// Quits into the downloaded update, from the button.
     pub fn restart(&mut self, tx: &mut Tx) {
         let Some(service) = &mut self.service else { return };
-        self.error = None;
+        self.restart_error = None;
         let ticket = service.install();
         self.pending.push(ticket);
         self.poll(tx);
     }
 
-    /// Installs a downloaded update on the way out, unless an uninstall or Windows shutting down
-    /// is why keypulse quits. Waits for Rune's helper to start, or quitting would end it too.
+    /// From the tray's Quit: hands a downloaded update to Rune's helper, which installs it once
+    /// keypulse has exited. Waits for the helper to start, or quitting would end it too. Other
+    /// quits (an uninstall, Windows shutting down) don't come here, so they install nothing.
     pub fn quitting(&mut self) {
         let Some(service) = &mut self.service else { return };
-        if UNINSTALLING.load(Ordering::SeqCst) || rune::session_ending() {
-            service.set_install_on_quit(false);
-        }
         service.quitting();
         service.finish_quit();
     }
@@ -194,7 +197,6 @@ impl Updater {
         let snapshot = service.snapshot();
         let current = env!("CARGO_PKG_VERSION");
         let (text, action) = match &snapshot.state {
-            _ if self.error.is_some() => (format!("Couldn't update: {}", self.error.as_deref().unwrap_or_default()), Some(Action::Check)),
             View::Starting | View::Idle => (format!("keypulse {current}"), Some(Action::Check)),
             View::Disabled => (format!("keypulse {current} · updates are off"), None),
             View::Checking => ("Checking for updates…".to_owned(), None),
@@ -203,7 +205,10 @@ impl Updater {
                 (format!("Downloading keypulse {version}…{percent}"), None)
             }
             View::UpToDate => (format!("keypulse {current} is up to date"), Some(Action::Check)),
-            View::Ready(version) => (format!("keypulse {version} is ready · installs when keypulse quits"), Some(Action::Restart)),
+            View::Ready(version) => match &self.restart_error {
+                Some(err) => (format!("Couldn't restart into keypulse {version}: {err}"), Some(Action::Restart)),
+                None => (format!("keypulse {version} is ready · installs when you quit from the tray"), Some(Action::Restart)),
+            },
             View::Installing(version) => (format!("Installing keypulse {version}…"), None),
             View::Installed(version) => (format!("keypulse {version} is installed · quit keypulse to start it"), None),
             View::DownloadRequired(version) => (format!("keypulse {version} is out · get it from GitHub releases"), Some(Action::Check)),
