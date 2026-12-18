@@ -4,6 +4,8 @@
 //! low-level hook whose callback is slow, so the callbacks only bump atomics and return.
 //! Injected events (from automation tools, remote-control software, `SendInput`) are ignored.
 //! With Advanced Tracking on, key presses are also captured for [`super::text_windows`].
+//! With app tracking on, a counted press also reads the foreground window handle (a cheap
+//! user32 call); resolving it to an app name happens later on the sync thread.
 
 #![allow(unsafe_code)]
 
@@ -11,11 +13,12 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 
-use windows_sys::Win32::Foundation::{GetLastError, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    CallNextHookEx, DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -23,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::Input;
+use super::text_windows::app_name as process_name;
 use crate::keyboard::MouseButton;
 
 static INPUT: OnceLock<Input> = OnceLock::new();
@@ -78,13 +82,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let (scan, vk) = (info.scanCode as u16, info.vkCode as u16);
             match wparam as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    input.key(true, scan, extended, vk);
+                    let counted = input.key(true, scan, extended, vk);
+                    if counted && input.tracks_apps() {
+                        // SAFETY: no arguments; returns null when no window has focus.
+                        input.typed_in(unsafe { GetForegroundWindow() } as usize);
+                    }
                     // Repeats too: holding Backspace deletes many characters.
                     if let Some(generation) = input.text_generation() {
                         input.text(super::text_windows::capture(info), generation);
                     }
                 }
-                WM_KEYUP | WM_SYSKEYUP => input.key(false, scan, extended, vk),
+                WM_KEYUP | WM_SYSKEYUP => {
+                    input.key(false, scan, extended, vk);
+                }
                 _ => {}
             }
         }
@@ -120,4 +130,62 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
     // SAFETY: forwarding the unmodified hook arguments, as every hook procedure must.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// Store (UWP) apps run inside a frame owned by this process; the app is a child window.
+const FRAME_HOST: &str = "applicationframehost.exe";
+
+pub fn window_app(window: usize) -> Option<String> {
+    let hwnd = window as HWND;
+    let pid = window_pid(hwnd)?;
+    let name = process_name(pid)?;
+    if name == FRAME_HOST
+        && let Some(inner) = hosted_app(hwnd, pid).and_then(process_name)
+    {
+        return Some(inner);
+    }
+    Some(name)
+}
+
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out pointer; a stale or null handle just yields 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+/// The first child window of a frame-host window that belongs to another process.
+fn hosted_app(frame: HWND, frame_pid: u32) -> Option<u32> {
+    struct Search {
+        frame_pid: u32,
+        found: u32,
+    }
+    unsafe extern "system" fn visit(child: HWND, lparam: LPARAM) -> windows_sys::core::BOOL {
+        // SAFETY: `lparam` is the `&mut Search` passed to EnumChildWindows below, which
+        // outlives the enumeration.
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        match window_pid(child) {
+            Some(pid) if pid != search.frame_pid => {
+                search.found = pid;
+                0 // stop
+            }
+            _ => 1,
+        }
+    }
+    let mut search = Search { frame_pid, found: 0 };
+    // SAFETY: `visit` matches WNDENUMPROC and only runs during this call.
+    unsafe { EnumChildWindows(frame, Some(visit), &mut search as *mut Search as LPARAM) };
+    (search.found != 0).then_some(search.found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_this_process_and_ignores_dead_windows() {
+        let name = process_name(std::process::id()).unwrap();
+        assert!(name.starts_with("keypulse") && name.ends_with(".exe"), "{name}");
+        assert_eq!(window_app(0), None);
+    }
 }

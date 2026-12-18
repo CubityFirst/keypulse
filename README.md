@@ -30,6 +30,8 @@ What it skips:
 - Any token containing digits or symbols (most passwords, email addresses, URLs, code). These are never counted as words and break up phrases. A password made only of letters would still be counted as a word, so turn tracking off or clear the data if that matters to you.
 - Text entered through an IME composition window (Chinese, Japanese, Korean input). Accents typed with dead keys are dropped, but the letter is still counted.
 
+**Track which apps you type in** is an optional setting, off by default. When it's on, each counted keypress is also credited to the program in the foreground, by its executable name, such as `code.exe`. Store apps are credited to the app itself rather than `ApplicationFrameHost`. Uploads then carry `"apps": { "code.exe": 31000, … }`. Only you see this, on your overview on the site; public profiles never show it. Turning the setting off takes effect straight away and also strips app names from batches that haven't uploaded yet. To erase what's already uploaded, use **Delete app history** on the site's Account page.
+
 ## Run
 
 ```sh
@@ -86,6 +88,7 @@ Each upload is one batch: `POST /v1/ingest` with `Authorization: Bearer <token>`
 ```
 
 - **`reason`** is `threshold`, `interval` or `manual`.
+- **`apps`** is present only while app tracking is on. It holds keypresses per program, and its total can be lower than `keys_total`.
 - **`keys`** uses `KeyboardEvent.code` names for positions on a full-size ANSI keyboard, so the counts can drive a heatmap whatever the keyboard layout.
 - **Retries:** a batch gets its `id` when it is sealed, so retrying it is idempotent.
 - **How responses are handled:**
@@ -98,8 +101,8 @@ Each upload is one batch: `POST /v1/ingest` with `Authorization: Bearer <token>`
 
 Data lives in `%APPDATA%\keypulse`; set `KEYPULSE_DATA_DIR` to put it somewhere else.
 
-- `config.json`: the ingest URL, device id and name, and push thresholds.
-- `state.json`: lifetime totals, the counts not yet sealed into a batch, and the upload queue. It is saved every 30 s, after each upload, and on quit.
+- `config.json`: the ingest URL, device id and name, push thresholds, and the Advanced tracking and `track_apps` switches.
+- `state.json`: lifetime totals, the counts (and per-app counts) not yet sealed into a batch, and the upload queue. It is saved every 30 s, after each upload, and on quit.
 - `words.json`: Advanced tracking's word, pair, phrase and sentence counts. It is saved every 30 s while you type and on quit, and is never uploaded.
 
 For development, these environment variables override the saved settings: `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS`.

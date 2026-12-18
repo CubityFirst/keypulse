@@ -11,7 +11,7 @@ import {
 import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
 import type { ConnectParams } from "./appconnect.ts";
 import type { ProfileSettings } from "./profile.ts";
-import type { Dashboard, DayRow, Device, PublicProfile, UploadToken } from "./stats.ts";
+import type { AppRow, Dashboard, DayRow, Device, PublicProfile, UploadToken } from "./stats.ts";
 
 function csp(formActionExtra: string[] = []): string {
 	return [
@@ -232,6 +232,8 @@ export function dashboard(
 			</div>
 			${timeline(d.days)} ${dayTable(d.days)}
 		</section>
+
+		${appsPanel(d, days)}
 
 		<section class="panel" aria-labelledby="h-dev">
 			<div class="panel-head">
@@ -562,6 +564,134 @@ function dayTable(days: DayRow[]): Raw {
 	</details>`;
 }
 
+// ---------------------------------------------------------------------------
+// Apps you type in (opt-in in the desktop app; private to the owner).
+
+const APP_NAMES: Record<string, string> = {
+	"applicationframehost.exe": "Store app",
+	"brave.exe": "Brave",
+	"chrome.exe": "Chrome",
+	"code.exe": "VS Code",
+	"cursor.exe": "Cursor",
+	"devenv.exe": "Visual Studio",
+	"discord.exe": "Discord",
+	"excel.exe": "Excel",
+	"explorer.exe": "File Explorer",
+	"firefox.exe": "Firefox",
+	"idea64.exe": "IntelliJ IDEA",
+	"ms-teams.exe": "Teams",
+	"msedge.exe": "Edge",
+	"notepad.exe": "Notepad",
+	"obsidian.exe": "Obsidian",
+	"olk.exe": "Outlook",
+	"outlook.exe": "Outlook",
+	"powerpnt.exe": "PowerPoint",
+	"slack.exe": "Slack",
+	"windowsterminal.exe": "Windows Terminal",
+	"winword.exe": "Word",
+	unknown: "Unknown",
+	"(other)": "Other apps",
+};
+
+export function appLabel(app: string): string {
+	return Object.hasOwn(APP_NAMES, app) ? APP_NAMES[app] : app.replace(/\.exe$/, "");
+}
+
+const APP_ROWS = 10;
+
+function appsPanel(d: Dashboard, days: number): Raw {
+	const head = html`<div class="panel-head">
+		<h2 id="h-apps">Apps you type in · last ${days} days</h2>
+		<span class="muted">Only you can see this</span>
+	</div>`;
+	if (!d.apps.length) {
+		return html`<section class="panel" aria-labelledby="h-apps">
+			${head}
+			<p class="muted note-top">
+				${
+					d.hasApps
+						? "No app data in this range."
+						: html`To see which programs you type in most, turn on
+								<b class="ink">Track which apps you type in</b> in the keypulse app's settings. It's
+								off by default. The app then sends how many keys you press in each program, never
+								which keys.`
+				}
+			</p>
+		</section>`;
+	}
+	const total = d.apps.reduce((s, r) => s + r.keys, 0);
+	const shown: Array<AppRow & { label: string; more?: number }> = d.apps
+		.slice(0, APP_ROWS)
+		.map((r) => ({ ...r, label: appLabel(r.app) }));
+	const rest = d.apps.slice(APP_ROWS);
+	if (rest.length) {
+		shown.push({
+			app: "",
+			label: `${rest.length} more app${rest.length === 1 ? "" : "s"}`,
+			keys: rest.reduce((s, r) => s + r.keys, 0),
+			more: rest.length,
+		});
+	}
+	const max = Math.max(...shown.map((r) => r.keys));
+	const pct = (n: number) => ((n / total) * 100).toFixed(n / total < 0.001 ? 2 : 1);
+	return html`<section class="panel" aria-labelledby="h-apps">
+		${head}
+		<ol class="apps" aria-label="Keys per app">
+			${shown.map(
+				(r) =>
+					html`<li
+						tabindex="0"
+						aria-label="${r.label}: ${full(r.keys)} keys, ${pct(r.keys)}%"
+						data-tip="${r.label}|${full(r.keys)} keys|${pct(r.keys)}% of tracked keys${r.app && r.app !== r.label ? ` · ${r.app}` : ""}"
+					>
+						<span class="app-name ${r.more ? "muted" : ""}">${r.label}</span>
+						<svg aria-hidden="true">
+							<rect
+								class="bar"
+								x="0"
+								y="0"
+								height="10"
+								rx="4"
+								width="${((r.keys / max) * 100).toFixed(2)}%"
+							/>
+						</svg>
+						<span class="r num">${compact(r.keys)}</span>
+					</li>`,
+			)}
+		</ol>
+		<details class="table-view">
+			<summary>Show as table</summary>
+			<div class="table-scroll">
+				<table>
+					<thead>
+						<tr>
+							<th>App</th>
+							<th>Program</th>
+							<th class="r">Keys</th>
+							<th class="r">Share</th>
+						</tr>
+					</thead>
+					<tbody>
+						${d.apps.map(
+							(r) =>
+								html`<tr>
+									<td>${appLabel(r.app)}</td>
+									<td class="mono muted">${r.app}</td>
+									<td class="r num">${full(r.keys)}</td>
+									<td class="r num">${pct(r.keys)}%</td>
+								</tr>`,
+						)}
+					</tbody>
+				</table>
+			</div>
+		</details>
+		<p class="muted note">
+			Counts keys pressed while app tracking is on in the keypulse app, so it can add up to less
+			than your total. <a href="/account#apps">Delete app history</a>
+		</p>
+	</section>`;
+}
+
 function devicesTable(devices: Device[]): Raw {
 	if (!devices.length) return html`<p class="muted">No devices yet.</p>`;
 	return html`<table>
@@ -687,6 +817,7 @@ export function accountPage(
 	profile: ProfileSettings,
 	origin: string,
 	flash: { message: string; ok: boolean } | null,
+	apps: { hasData: boolean; deleted: boolean },
 ): Raw {
 	const u = session.user;
 	const shown = { ...u.claims };
@@ -734,13 +865,39 @@ export function accountPage(
 			</table>
 			<p class="muted note">Roles and groups are refreshed each time you sign in.</p>
 		</section>
-		${profilePanel(profile, origin, flash)}
+		${profilePanel(profile, origin, flash)} ${appsAccountPanel(apps)}
 		<section class="panel">
 			<details>
 				<summary class="muted">Verified ID token claims from your last sign-in</summary>
 				<pre class="claims mt12">${JSON.stringify(shown, null, 2)}</pre>
 			</details>
 		</section>`;
+}
+
+function appsAccountPanel(apps: { hasData: boolean; deleted: boolean }): Raw {
+	return html`<section class="panel" id="apps" aria-labelledby="h-apps-account">
+		<div class="panel-head"><h2 id="h-apps-account">Apps you type in</h2></div>
+		${apps.deleted ? html`<p class="notice ok" role="status">App history deleted.</p>` : ""}
+		<p class="hint">
+			The keypulse app can send how many keys you press in each program, by program name (e.g.
+			<span class="mono">code.exe</span>). It's off until you turn on
+			<b class="ink">Track which apps you type in</b> in the app's settings. Turning it off there
+			stops it straight away, including for batches still waiting to upload. Only you see this data,
+			on your overview. It's never on your public profile.
+		</p>
+		${
+			apps.hasData
+				? html`<form
+						method="post"
+						action="/account/apps/delete"
+						class="row mt14"
+						data-confirm="Delete all your per-app counts? Your key, click and scroll totals stay. If tracking is still on in the app, new uploads will start a fresh history."
+					>
+						<button class="btn" type="submit">Delete app history</button>
+					</form>`
+				: html`<p class="muted note">No app data stored.</p>`
+		}
+	</section>`;
 }
 
 export function notFound(): Raw {
@@ -899,9 +1056,9 @@ function profilePanel(
 				>
 			</fieldset>
 			<p class="hint">
-				Never shown publicly: your name, email, picture, devices, a per-day breakdown or your
-				timeline. Anything you share can be copied while it’s public; switching back to private
-				can’t recall those copies.
+				Never shown publicly: your name, email, picture, devices, the apps you type in, a per-day
+				breakdown or your timeline. Anything you share can be copied while it’s public; switching
+				back to private can’t recall those copies.
 			</p>
 			<div class="row"><button class="btn primary" type="submit">Save</button></div>
 		</form>

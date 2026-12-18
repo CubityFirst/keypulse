@@ -347,7 +347,16 @@ export async function syncDeletedUsers(): Promise<number> {
 		const gone = await identity().listDeletedUsers(cursor, PAGE);
 		if (!gone.length) break;
 		const stmts = gone.flatMap(({ userId }) =>
-			["sessions", "app_codes", "upload_tokens", "batches", "devices", "key_totals", "daily"]
+			[
+				"sessions",
+				"app_codes",
+				"upload_tokens",
+				"batches",
+				"devices",
+				"key_totals",
+				"daily",
+				"app_daily",
+			]
 				.map((t) => db.prepare(`DELETE FROM ${t} WHERE user_sub = ?`).bind(userId))
 				.concat(db.prepare("DELETE FROM users WHERE sub = ?").bind(userId)),
 		);

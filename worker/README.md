@@ -19,9 +19,12 @@ The body is one batch:
   "reason": "threshold" | "interval" | "manual",
   "keys_total": 50000,
   "keys": { "KeyA": 1234, "Space": 4000 },
-  "mouse": { "left": 0, "right": 0, "middle": 0, "back": 0, "forward": 0, "wheel": 0, "hwheel": 0, "distance_px": 0 }
+  "mouse": { "left": 0, "right": 0, "middle": 0, "back": 0, "forward": 0, "wheel": 0, "hwheel": 0, "distance_px": 0 },
+  "apps": { "code.exe": 31000, "chrome.exe": 12000 }
 }
 ```
+
+`apps` is optional. The desktop app only sends it after the user turns on **Track which apps you type in**, which is off by default.
 
 | Status                              | Meaning                                 | Client should              |
 | ----------------------------------- | --------------------------------------- | -------------------------- |
@@ -34,6 +37,13 @@ The body is one batch:
 
 `KeyboardEvent.code` values that aren't on a full-size ANSI or ISO keyboard are folded into `"Other"`.
 Daily totals are bucketed by the UTC day the batch ended.
+
+## Per-app counts
+
+- **Ingest:** app names are reduced to a lowercase file name of at most 64 characters, with no path and no control characters. A blank name becomes `unknown`. Each batch keeps its 100 largest apps; the rest are added together under `(other)`.
+- **Storage:** counts go into `app_daily` (user, device, UTC day, app). The normalised JSON is also kept on `batches.apps`.
+- **Who sees it:** only the owner, in the overview's "Apps you type in" panel. It follows the device and range filters, and a known program shows a friendly name (`code.exe` is "VS Code"). Per-app counts never appear on public profiles.
+- **Deleting:** `POST /account/apps/delete`, from the Account page, clears `app_daily` and `batches.apps` and leaves every other count. Account deletion removes `app_daily` too.
 
 ## `GET /v1/me`
 
@@ -99,7 +109,7 @@ Rules:
 - **Keyboard layout:** the same form sets how the user's heatmaps are drawn, on the dashboard and the public page. Shape is `ansi`, `iso`, `ansi_split` or `iso_split`; key labels are `qwerty`, `dvorak`, `colemak`, `azerty` or `qwertz` (`users.keyboard_shape` / `keyboard_legend`, migration 0005). It's display only: counts stay keyed by physical `KeyboardEvent.code`. A form post without these fields keeps the saved layout.
 - **Identical 404s:** private, unknown, invalid and not-in-good-standing handles all get the same 404, with `X-Robots-Tag: noindex, nofollow`. Good standing comes from `IDENTITY.getUser`, cached on the `users` row for 10 minutes. If that lookup fails, the page is a 404.
 - **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 2,000 keys. There are no counts, tooltips or tables in the markup.
-- **Never public:** name, email, picture, device names, today's figures on their own (they're only in the all-time total), the timeline, and anything else on the dashboard.
+- **Never public:** name, email, picture, device names, per-app counts, today's figures on their own (they're only in the all-time total), the timeline, and anything else on the dashboard.
 
 ## Heatmap display
 

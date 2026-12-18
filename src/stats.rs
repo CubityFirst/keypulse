@@ -1,7 +1,7 @@
 //! Counting: lock-free counters the input hook bumps, and the serialisable tallies and batches
 //! they drain into.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -193,6 +193,24 @@ impl Tally {
     }
 }
 
+/// Keypresses per foreground window handle while app tracking is on, until the sync thread
+/// drains them and resolves each window to an app name. The hook thread holds the lock only
+/// to bump one entry, and the sync thread only to swap the map out.
+#[derive(Default)]
+pub struct WindowCounts(Mutex<HashMap<usize, u64>>);
+
+impl WindowCounts {
+    pub fn add(&self, window: usize) {
+        if let Ok(mut map) = self.0.lock() {
+            *map.entry(window).or_default() += 1;
+        }
+    }
+
+    pub fn drain(&self) -> HashMap<usize, u64> {
+        self.0.lock().map(|mut map| std::mem::take(&mut *map)).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SealReason {
@@ -217,6 +235,9 @@ pub struct Batch {
     pub reason: SealReason,
     #[serde(flatten)]
     pub tally: Tally,
+    /// Keypresses per app (executable name), only while app tracking is on. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, u64>,
 }
 
 /// State shared by the hook thread, the sync thread and the UI.
@@ -234,6 +255,9 @@ pub struct Shared {
     /// Held while switching Advanced Tracking and while the words thread decides whether to
     /// count what's been typed, so text is never counted after the switch is turned off.
     pub advanced_switch: Mutex<()>,
+    /// Whether counted presses are attributed to the foreground app (Settings, off by default).
+    pub track_apps: AtomicBool,
+    pub windows: WindowCounts,
 }
 
 impl Default for Shared {
@@ -245,6 +269,8 @@ impl Default for Shared {
             advanced: AtomicBool::new(false),
             advanced_toggles: AtomicU64::new(0),
             advanced_switch: Mutex::new(()),
+            track_apps: AtomicBool::new(false),
+            windows: WindowCounts::default(),
         }
     }
 }
@@ -334,13 +360,21 @@ mod tests {
             ended_at: 2,
             reason: SealReason::Threshold,
             tally,
+            apps: BTreeMap::new(),
         };
         let json = serde_json::to_value(&batch).unwrap();
         assert_eq!(json["keys_total"], 1);
         assert_eq!(json["keys"]["Space"], 1);
         assert_eq!(json["mouse"]["left"], 0);
         assert_eq!(json["reason"], "threshold");
+        assert!(json.get("apps").is_none(), "no apps field unless app tracking added some");
         let back: Batch = serde_json::from_value(json).unwrap();
         assert_eq!(back, batch);
+
+        let mut with_apps = batch;
+        with_apps.apps.insert("code.exe".into(), 1);
+        let json = serde_json::to_value(&with_apps).unwrap();
+        assert_eq!(json["apps"]["code.exe"], 1);
+        assert_eq!(serde_json::from_value::<Batch>(json).unwrap(), with_apps);
     }
 }

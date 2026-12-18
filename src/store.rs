@@ -6,6 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::stats::{Batch, Tally};
@@ -30,6 +32,8 @@ pub struct Config {
     pub push_every_hours: f64,
     /// Advanced Tracking: count the words, phrases and sentences typed, on this computer only.
     pub advanced_tracking: bool,
+    /// Upload how many keys were pressed in each app (by executable name). Off by default.
+    pub track_apps: bool,
 }
 
 impl Default for Config {
@@ -43,6 +47,7 @@ impl Default for Config {
             push_every_keys: DEFAULT_PUSH_EVERY_KEYS,
             push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
             advanced_tracking: false,
+            track_apps: false,
         }
     }
 }
@@ -91,6 +96,8 @@ pub struct Saved {
     pub lifetime: Tally,
     /// Counts not yet sealed into a batch.
     pub pending: Tally,
+    /// Keypresses per app not yet sealed into a batch (only while app tracking is on).
+    pub pending_apps: BTreeMap<String, u64>,
     /// When the current pending batch started (Unix ms).
     pub batch_started_at: i64,
     pub last_push_at: Option<i64>,
