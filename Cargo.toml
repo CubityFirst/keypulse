@@ -1,6 +1,6 @@
 [package]
 name = "keypulse"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Counts keypresses and mouse clicks, glows the keys you press, and pushes totals to a Cloudflare Worker."
 license = "MIT"
@@ -19,8 +19,9 @@ ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-# Rune's per-user install: Start menu shortcut, Settings › Apps entry, uninstall. Same revision as `rune`.
-rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["win-install"] }
+# Rune's per-user install (Start menu shortcut, Settings › Apps entry, uninstall) and its updater,
+# which checks GitHub releases for a signed `latest.json` (`update.rs`). Same revision as `rune`.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["win-install", "in-app", "net", "ed25519"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

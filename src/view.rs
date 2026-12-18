@@ -24,6 +24,7 @@ use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for
 use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
+use crate::update;
 use crate::words::{self, WordView};
 
 /// One key unit in points, and the gap between keys.
@@ -778,7 +779,30 @@ fn general_tab(s: &State, m: &Mono) -> El {
         .child(apps_row(s, m))
         .child(privacy_row(s, m))
         .child(el().grow(1.0))
-        .child(message_row(s, m))
+        .child(update_row(s, m))
+}
+
+/// Where updates stand, with Check for updates or Restart to update, in place of a Save button.
+/// A settings message, when there is one, shows instead of the status.
+fn update_row(s: &State, m: &Mono) -> El {
+    let status = s.updater.status();
+    let mut line = row().key("settings/update").gap(12.0).items_center().h(32.0);
+    if let Some(action) = status.as_ref().and_then(|st| st.action) {
+        line = line.child(button("settings/update/button", action.label(), m, move |s: &mut State, tx: &mut Tx| {
+            s.settings_message = None; // So the update's progress shows.
+            match action {
+                update::Action::Check => s.updater.check(),
+                update::Action::Restart => s.updater.restart(tx),
+            }
+        }));
+    }
+    let text_now = match (&s.settings_message, status) {
+        (Some(message), _) => message.clone(),
+        (None, Some(status)) => status.text,
+        (None, None) if !s.installed => "Install keypulse to get updates automatically.".to_owned(),
+        (None, None) => String::new(),
+    };
+    line.child(text(text_now).key("settings/message").font(BODY).color(m.dim).shrink().truncate())
 }
 
 /// Data counted on this computer that can be cleared from here.
@@ -1934,6 +1958,17 @@ mod tests {
         rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
         assert!(rt.find("settings/install-now").is_none());
+    }
+
+    #[test]
+    fn general_tab_has_room_for_updates() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::General);
+        rt.frame(0.0);
+        let (_, privacy) = rt.find("settings/privacy").unwrap();
+        let (_, update) = rt.find("settings/update").expect("the update line shows");
+        assert!(update > privacy && update < crate::WINDOW_SIZE.1, "below the switches, inside the window");
+        assert!(rt.find("settings/update/button").is_none(), "no updater runs in tests, so no button");
     }
 
     #[test]

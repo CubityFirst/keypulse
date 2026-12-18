@@ -58,7 +58,7 @@ static HANDOVER: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
 /// What Rune registers: the Start menu shortcut, the Settings › Apps entry and the AppUserModelID.
 #[cfg(windows)]
-fn product() -> rune_update::win_install::ProductSpec {
+pub fn product() -> rune_update::win_install::ProductSpec {
     rune_update::win_install::ProductSpec::new("keypulse", APP_ID, "keypulse.exe", env!("CARGO_PKG_VERSION"))
         .with_scheme("") // No URL scheme: sign-in uses a loopback redirect.
         .with_homepage("https://keypulse.cubityfir.st")
