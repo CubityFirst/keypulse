@@ -1,6 +1,7 @@
-//! The window: lifetime stats, a keyboard and mouse whose keys glow as they're pressed, click
-//! and hover heatmaps of every display, the words page (Advanced Tracking), the push status, and
-//! settings. Under `rune dev`, function-body edits here hot-patch live.
+//! The window: lifetime stats, a keyboard and mouse shaded by how much each key was used over a
+//! picked range of days and glowing as they're pressed, click and hover heatmaps of every
+//! display, the words page (Advanced Tracking), the push status, and settings. Under `rune dev`,
+//! function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
 //! without rebuilding this view. Heatmap images are `Pixels` the sync thread redraws in place.
@@ -17,8 +18,10 @@ use crate::State;
 use crate::account;
 use crate::connect;
 use crate::heatmap::{self, HeatView};
+use crate::history::{self, Day, DaysView, Range};
 use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
+use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
 use crate::words::{self, WordView};
@@ -26,6 +29,9 @@ use crate::words::{self, WordView};
 /// One key unit in points, and the gap between keys.
 const U: f32 = 40.0;
 const GAP: f32 = 4.0;
+/// Between the keyboard and the mouse, and the mouse's width.
+const DEVICES_GAP: f32 = 32.0;
+const MOUSE_W: f32 = 96.0;
 
 const KEY_FONT: TextStyle = TextStyle::new(10.5, 500.0);
 const SMALL: TextStyle = TextStyle::new(11.0, 500.0);
@@ -42,7 +48,7 @@ const DISPLAY_GAP: f32 = 6.0;
 /// What the window's body shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
-    /// The keyboard and mouse, lighting up as you press them.
+    /// The keyboard and mouse, shaded by use over a range of days and lighting up as you press them.
     #[default]
     Keys,
     /// Where buttons were pressed, on every display.
@@ -60,6 +66,7 @@ pub const TITLEBAR_H: f32 = 36.0;
 /// The monochrome palette.
 #[derive(Clone, Copy)]
 struct Mono {
+    dark: bool,
     bg: Color,
     key: Color,
     key_hover: Color,
@@ -77,6 +84,7 @@ impl Mono {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
+                dark,
                 bg: oklch(0.145, 0.0, 0.0),
                 key: oklch(0.19, 0.0, 0.0),
                 key_hover: oklch(0.22, 0.0, 0.0),
@@ -91,6 +99,7 @@ impl Mono {
             }
         } else {
             Self {
+                dark,
                 bg: oklch(0.975, 0.0, 0.0),
                 key: oklch(1.0, 0.0, 0.0),
                 key_hover: oklch(0.96, 0.0, 0.0),
@@ -105,6 +114,27 @@ impl Mono {
             }
         }
     }
+
+    /// Strongest heat, as the opacity of the shade laid over a key.
+    const HEAT_MAX: f32 = 0.6;
+
+    /// The shade laid over a key used `level` (0–1) as much as the busiest one: lighter in dark
+    /// mode, darker in light mode.
+    fn heat(&self, level: f32) -> Color {
+        let a = Self::HEAT_MAX * level.clamp(0.0, 1.0);
+        if self.dark { oklcha(1.0, 0.0, 0.0, a) } else { oklcha(0.0, 0.0, 0.0, a) }
+    }
+
+    /// Label ink that stays legible on a key shaded to `level`.
+    fn heat_ink(&self, level: f32) -> Color {
+        if level < 0.12 {
+            return self.label;
+        }
+        let a = Self::HEAT_MAX * level.min(1.0);
+        // Roughly how light the shaded key looks.
+        let lightness = if self.dark { 0.19 + 0.81 * a } else { 1.0 - a };
+        if lightness > 0.6 { oklch(0.18, 0.0, 0.0) } else { oklch(0.92, 0.0, 0.0) }
+    }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -113,12 +143,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = match s.page {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
         _ if s.settings_open => settings(s, &m),
-        Page::Keys => row()
-            .key("devices")
-            .gap(32.0)
-            .items_center()
-            .child(keyboard(s, &m))
-            .child(mouse(s, &m)),
+        Page::Keys => keys_page(s, &m),
         Page::Clicks | Page::Hover => heatmap(s, &m),
         Page::Words => words_page(s, &m),
     };
@@ -248,13 +273,59 @@ fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
         .child(text(value).font(STAT.mono()).color(m.text))
 }
 
-fn keyboard(s: &State, m: &Mono) -> El {
+/// The Keys page: the keyboard and mouse shaded by use over the picked range of days, and the
+/// range picker centred under them. A custom date that isn't a real date shades nothing.
+fn keys_page(s: &State, m: &Mono) -> El {
+    let used = picked_span(s).map(|span| s.days.tally(span)).unwrap_or_default();
+    col()
+        .key("keys-page")
+        .gap(18.0)
+        .items_center()
+        .child(
+            row()
+                .key("devices")
+                .gap(DEVICES_GAP)
+                .items_center()
+                .child(keyboard(s, &used, m))
+                .child(mouse(s, &used, m)),
+        )
+        .child(range_bar(s, m))
+}
+
+/// The picked range's first and last day (`None`: all time), or `Err` while a custom date
+/// isn't a real date.
+fn picked_span(s: &State) -> Result<Option<(Day, Day)>, ()> {
+    let custom = match s.range {
+        Range::Custom => match (history::parse(&s.range_from.text), history::parse(&s.range_to.text)) {
+            (Some(from), Some(to)) => (from, to),
+            _ => return Err(()),
+        },
+        _ => (0, 0),
+    };
+    Ok(s.range.span(s.days.today, custom))
+}
+
+/// How busy each of `counts` is next to the busiest, from 0 to 1, on a square-root curve so
+/// quieter keys still show (the site's default scale).
+fn heat_levels(counts: &[u64]) -> Vec<f32> {
+    let most = counts.iter().copied().max().unwrap_or(0);
+    counts.iter().map(|&n| if most == 0 { 0.0 } else { (n as f32 / most as f32).sqrt() }).collect()
+}
+
+fn presses(n: u64, one: &str, many: &str) -> String {
+    format!("{} {}", group(n), if n == 1 { one } else { many })
+}
+
+fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
     let mut board = el()
         .key("keyboard")
         .role("group")
         .label("Keyboard")
         .size(WIDTH_U * U - GAP, HEIGHT_U * U - GAP);
+    let counts: Vec<u64> = KEYS.iter().map(|key| used.keys.get(key.code).copied().unwrap_or(0)).collect();
+    let levels = heat_levels(&counts);
     for (i, key) in KEYS.iter().enumerate() {
+        let name = if key.label.is_empty() { key.code } else { key.label };
         board = board.child(glowing(
             format!("key/{}", key.code),
             (key.x * U, key.y * U),
@@ -262,14 +333,20 @@ fn keyboard(s: &State, m: &Mono) -> El {
             6.0,
             key.label,
             &s.shared.glows[i],
+            (levels[i], format!("{name}: {}", presses(counts[i], "press", "presses"))),
             m,
         ));
     }
     board
 }
 
-fn mouse(s: &State, m: &Mono) -> El {
+fn mouse(s: &State, used: &Tally, m: &Mono) -> El {
     let glow = |b: MouseButton| &s.shared.glows[glow_for_button(b)];
+    let u = &used.mouse;
+    // The buttons share a scale of their own: clicks are far fewer than keypresses.
+    let counts = [u.left, u.right, u.middle, u.back, u.forward];
+    let levels = heat_levels(&counts);
+    let heat = |b: MouseButton, name: &str| (levels[b as usize], format!("{name}: {}", presses(counts[b as usize], "click", "clicks")));
     col()
         .key("mouse-panel")
         .gap(12.0)
@@ -279,9 +356,9 @@ fn mouse(s: &State, m: &Mono) -> El {
                 .key("mouse")
                 .role("group")
                 .label("Mouse")
-                .size(96.0, 160.0)
-                .child(glowing("mouse/left".into(), (0.0, 0.0), (45.0, 66.0), 12.0, "L", glow(MouseButton::Left), m))
-                .child(glowing("mouse/right".into(), (51.0, 0.0), (45.0, 66.0), 12.0, "R", glow(MouseButton::Right), m))
+                .size(MOUSE_W, 160.0)
+                .child(glowing("mouse/left".into(), (0.0, 0.0), (45.0, 66.0), 12.0, "L", glow(MouseButton::Left), heat(MouseButton::Left, "Left button"), m))
+                .child(glowing("mouse/right".into(), (51.0, 0.0), (45.0, 66.0), 12.0, "R", glow(MouseButton::Right), heat(MouseButton::Right, "Right button"), m))
                 .child(
                     el()
                         .key("mouse/body")
@@ -291,15 +368,69 @@ fn mouse(s: &State, m: &Mono) -> El {
                         .fill(m.key)
                         .border(1.0, m.edge),
                 )
-                .child(glowing("mouse/forward".into(), (8.0, 84.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Forward), m))
-                .child(glowing("mouse/back".into(), (8.0, 114.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Back), m))
+                .child(glowing("mouse/forward".into(), (8.0, 84.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Forward), heat(MouseButton::Forward, "Forward button"), m))
+                .child(glowing("mouse/back".into(), (8.0, 114.0), (10.0, 24.0), 5.0, "", glow(MouseButton::Back), heat(MouseButton::Back, "Back button"), m))
                 // The wheel lights for a middle click and flashes as it scrolls.
                 .child(
-                    glowing("mouse/middle".into(), (40.0, 14.0), (16.0, 38.0), 8.0, "", glow(MouseButton::Middle), m)
-                        .child(glow_layer((16.0, 38.0), 8.0, "", &s.shared.glows[GLOW_WHEEL], m)),
+                    glowing("mouse/middle".into(), (40.0, 14.0), (16.0, 38.0), 8.0, "", glow(MouseButton::Middle), heat(MouseButton::Middle, "Middle button"), m)
+                        .child(glow_layer((16.0, 38.0), 8.0, "", &s.shared.glows[GLOW_WHEEL], m.glow_text, m)),
                 ),
         )
         .child(text("MOUSE").font(SMALL).color(m.dim))
+}
+
+/// Picks the days the keyboard heatmap covers.
+fn range_bar(s: &State, m: &Mono) -> El {
+    let mut chips = row().key("range").role("tablist").label("Date range").gap(2.0);
+    for range in Range::EVERY {
+        chips = chips.child(tab(range_key(range), range.label(), s.range == range, m, move |s: &mut State| pick_range(s, range)));
+    }
+    let mut bar = row().key("range-bar").gap(12.0).items_center().child(chips);
+    if s.range == Range::Custom {
+        bar = bar
+            .child(date_input("range/from", "From", &s.range_from, m, |s: &mut State| &mut s.range_from))
+            .child(text("to").font(SMALL).color(m.dim))
+            .child(date_input("range/to", "To", &s.range_to, m, |s: &mut State| &mut s.range_to));
+    }
+    bar
+}
+
+fn range_key(range: Range) -> &'static str {
+    match range {
+        Range::Today => "range/today",
+        Range::Yesterday => "range/yesterday",
+        Range::Week => "range/week",
+        Range::Month => "range/month",
+        Range::AllTime => "range/all",
+        Range::Custom => "range/custom",
+    }
+}
+
+/// Picks a range. Custom starts on the last 7 days until other dates are typed.
+fn pick_range(s: &mut State, range: Range) {
+    s.range = range;
+    if range == Range::Custom && s.range_from.text.is_empty() && s.range_to.text.is_empty() {
+        s.range_from = TextEdit::new(history::format(s.days.today - 6));
+        s.range_to = TextEdit::new(history::format(s.days.today));
+    }
+}
+
+/// A small `YYYY-MM-DD` box for the Custom range.
+fn date_input(key: &'static str, label: &'static str, edit: &TextEdit, m: &Mono, bind: fn(&mut State) -> &mut TextEdit) -> El {
+    text_input(edit, SMALL.mono())
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key(key)
+        .label(label)
+        .placeholder("YYYY-MM-DD", m.label)
+        .color(m.text)
+        .w(92.0)
+        .h(26.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .on_edit(bind)
 }
 
 /// Every display, laid out as they're arranged, with the click or hover heatmap drawn over it.
@@ -380,22 +511,28 @@ fn desktop_bounds(heat: &HeatView) -> Option<[i32; 4]> {
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
-/// A key-like element with a glow layer that fades in on press and gently out on release.
-fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, m: &Mono) -> El {
+/// A key-like element shaded by `heat` (how busy it was, 0–1, and its tooltip), with a glow
+/// layer that fades in on press and gently out on release.
+#[allow(clippy::too_many_arguments)]
+fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
+    let (level, help) = heat;
     el()
         .key(key)
         .label(if label.is_empty() { "key" } else { label })
+        .help(help)
         .absolute(at.0, at.1)
         .size(size.0, size.1)
         .radius(radius)
         .fill(m.key)
         .border(1.0, m.edge)
         .center()
-        .child(text(label).font(KEY_FONT).color(m.label))
-        .child(glow_layer(size, radius, label, glow, m))
+        .child(el().absolute(0.0, 0.0).size(size.0, size.1).radius(radius).fill(m.heat(level)))
+        .child(text(label).font(KEY_FONT).color(m.heat_ink(level)))
+        .child(glow_layer(size, radius, label, glow, if level < 0.12 { m.glow_text } else { m.heat_ink(level) }, m))
 }
 
-fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, m: &Mono) -> El {
+/// `ink` is the label's colour while lit: brighter than at rest, unless the key is shaded.
+fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, ink: Color, m: &Mono) -> El {
     el()
         .absolute(0.0, 0.0)
         .size(size.0, size.1)
@@ -405,7 +542,7 @@ fn glow_layer(size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f3
         .center()
         .opacity(glow.get())
         .live_opacity(glow.smooth(Spring::new(0.06, 0.0)).rest(Spring::new(0.85, 0.0)))
-        .child(text(label).font(KEY_FONT).color(m.glow_text))
+        .child(text(label).font(KEY_FONT).color(ink))
 }
 
 /// `solid`: the system asks for no transparency, so Privacy Mode covers instead of blurring.
@@ -617,7 +754,7 @@ impl Danger {
 
     fn detail(self) -> &'static str {
         match self {
-            Danger::Totals => "Zeroes the keys, clicks, scroll and travel above. Counts not yet pushed still upload.",
+            Danger::Totals => "Zeroes the totals above and the keyboard heatmap. Counts not yet pushed still upload.",
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
@@ -1404,6 +1541,14 @@ pub fn scene_lit(s: &mut State) {
     };
     s.has_token = true;
     s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+    s.days = DaysView::demo(history::from_civil(2026, 12, 18));
+    s.range = Range::Week;
+}
+
+pub fn scene_custom_range(s: &mut State) {
+    scene_lit(s);
+    pick_range(s, Range::Custom);
+    s.range_from = TextEdit::new("2026-11-01");
 }
 
 pub fn scene_privacy(s: &mut State) {
@@ -1745,6 +1890,41 @@ mod tests {
         assert_eq!(rt.state.config.device_name, "Desk");
         assert_eq!(rt.state.config.push_every_keys, 1000);
         assert_eq!(rt.state.every_hours.text, "2", "an unsaved Pulse edit survives an Account save");
+    }
+
+    #[test]
+    fn keyboard_heatmap_follows_the_picked_range() {
+        let mut rt = runtime();
+        let today = history::from_civil(2026, 12, 18);
+        rt.state.days = DaysView::demo(today);
+        rt.frame(0.0);
+        assert_eq!(rt.state.range, Range::Today, "today by default");
+        let today_keys = rt.state.days.current.keys_total;
+        assert_eq!(rt.state.days.tally(picked_span(&rt.state).unwrap()).keys_total, today_keys);
+
+        press(&mut rt, "range/week");
+        assert_eq!(rt.state.range, Range::Week);
+        assert!(rt.state.days.tally(picked_span(&rt.state).unwrap()).keys_total > today_keys);
+        press(&mut rt, "range/all");
+        assert_eq!(rt.state.days.tally(picked_span(&rt.state).unwrap()), rt.state.days.lifetime);
+
+        // Custom starts on the last 7 days; dates that don't parse shade nothing.
+        assert!(rt.find("range/from").is_none());
+        press(&mut rt, "range/custom");
+        assert_eq!(rt.state.range_from.text, "2026-12-12");
+        assert_eq!(rt.state.range_to.text, "2026-12-18");
+        assert!(rt.find("range/from").is_some());
+        assert_eq!(picked_span(&rt.state), Ok(Range::Week.span(today, (0, 0))));
+        rt.update(|s, _| s.range_from = TextEdit::new("2026-02-30"));
+        rt.frame(1.0);
+        assert_eq!(picked_span(&rt.state), Err(()));
+        assert!(rt.find("key/KeyE").is_some());
+    }
+
+    #[test]
+    fn heat_levels_scale_to_the_busiest_key() {
+        assert_eq!(heat_levels(&[0, 0]), [0.0, 0.0]);
+        assert_eq!(heat_levels(&[100, 25, 0]), [1.0, 0.5, 0.0]);
     }
 
     #[test]
