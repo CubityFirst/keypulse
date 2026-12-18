@@ -44,9 +44,12 @@ impl Action {
 pub struct Updater {
     #[cfg(windows)]
     service: Option<rune_update::service::UpdaterService>,
-    /// Why the last Restart to update failed; shown while the update stays ready.
+    /// The version Restart to update last failed to start, and why; shown while it stays ready.
     #[cfg(windows)]
-    restart_error: Option<String>,
+    restart_error: Option<(String, String)>,
+    /// The version Restart to update was pressed for, until the updater answers.
+    #[cfg(windows)]
+    restarting: Option<String>,
     /// Checks and installs asked for from the button, until the updater answers them.
     #[cfg(windows)]
     pending: Vec<rune_update::service::Ticket>,
@@ -87,9 +90,16 @@ pub fn start(handle: AppHandle<State>) -> Updater {
         return Updater::default();
     };
     // The swap deletes the old install folder, so data kept in it (`KEYPULSE_DATA_DIR`) would go.
+    // Compares where both really are on disk; when that can't be told, doesn't update.
     let exe = std::env::current_exe().ok();
-    if exe.as_deref().and_then(std::path::Path::parent).is_some_and(|root| data.starts_with(root)) {
-        eprintln!("keypulse: not updating, as the data folder is inside the install folder");
+    let _ = std::fs::create_dir_all(&data);
+    let root = exe.as_deref().and_then(std::path::Path::parent).map(std::fs::canonicalize);
+    let data_inside = match (std::fs::canonicalize(&data), root) {
+        (Ok(data), Some(Ok(root))) => data.ancestors().any(|dir| rune_update::win_install::same_path(dir, &root)),
+        _ => true,
+    };
+    if data_inside {
+        eprintln!("keypulse: not updating, as the data folder may be inside the install folder");
         return Updater::default();
     }
     let mut config = UpdaterConfig::new("keypulse", env!("CARGO_PKG_VERSION"));
@@ -153,7 +163,7 @@ impl Updater {
         let mut waiting = Vec::new();
         for ticket in self.pending.drain(..) {
             match service.take_answer(ticket) {
-                Some(Answer::Installed(Err(err))) => self.restart_error = Some(err),
+                Some(Answer::Installed(Err(err))) => self.restart_error = self.restarting.take().map(|version| (version, err)),
                 Some(_) => {} // A failed check shows as the updater's own error state.
                 None => waiting.push(ticket),
             }
@@ -176,6 +186,9 @@ impl Updater {
     pub fn restart(&mut self, tx: &mut Tx) {
         let Some(service) = &mut self.service else { return };
         self.restart_error = None;
+        if let rune_update::machine::View::Ready(version) = &service.snapshot().state {
+            self.restarting = Some(version.clone());
+        }
         let ticket = service.install();
         self.pending.push(ticket);
         self.poll(tx);
@@ -206,8 +219,8 @@ impl Updater {
             }
             View::UpToDate => (format!("keypulse {current} is up to date"), Some(Action::Check)),
             View::Ready(version) => match &self.restart_error {
-                Some(err) => (format!("Couldn't restart into keypulse {version}: {err}"), Some(Action::Restart)),
-                None => (format!("keypulse {version} is ready · installs when you quit from the tray"), Some(Action::Restart)),
+                Some((failed, err)) if failed == version => (format!("Couldn't restart into keypulse {version}: {err}"), Some(Action::Restart)),
+                _ => (format!("keypulse {version} is ready · installs when you quit from the tray"), Some(Action::Restart)),
             },
             View::Installing(version) => (format!("Installing keypulse {version}…"), None),
             View::Installed(version) => (format!("keypulse {version} is installed · quit keypulse to start it"), None),

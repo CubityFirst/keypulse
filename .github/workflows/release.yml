@@ -20,6 +20,10 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    # One run per release at a time, so two can't both find it unsigned and both upload.
+    concurrency:
+      group: release-${{ github.event.release.tag_name || github.run_id }}
+      cancel-in-progress: false
     env:
       CARGO_TERM_COLOR: always
       TAG: ${{ github.event.release.tag_name }}
@@ -40,21 +44,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          $metadata = cargo metadata --no-deps --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata | ConvertFrom-Json).packages[0].version
           if ($env:TAG -ne "v$version") {
             Write-Error "Tag $env:TAG doesn't match Cargo.toml's version $version; tag v$version, or bump the version first."
             exit 1
           }
-          if ($env:SIGN -eq 'true') {
-            if ($version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$') {
-              Write-Error "Version $version isn't major.minor.patch with parts under 1000, which the update sequence needs."
-              exit 1
-            }
-            $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
-            if ($assets -contains 'latest.json') {
-              Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
-              exit 1
-            }
+          if ($env:SIGN -eq 'true' -and $version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$') {
+            Write-Error "Version $version isn't major.minor.patch with parts under 1000, which the update sequence needs."
+            exit 1
+          }
+          # Its zip is what latest.json signs, so a signed release's assets are never replaced.
+          $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
+          if ($assets -contains 'latest.json') {
+            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
+            exit 1
           }
 
       - uses: Swatinem/rust-cache@v2
