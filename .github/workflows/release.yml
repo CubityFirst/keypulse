@@ -1,7 +1,7 @@
 name: Release
 
 # Builds the Windows app and attaches it to the GitHub release whenever a release is published.
-# Run it by hand (Actions → Release → Run workflow) to build without publishing; the zip is then
+# Run it by hand (Actions → Release → Run workflow) to build without publishing; the exe is then
 # kept as a workflow artifact instead.
 on:
   release:
@@ -36,21 +36,19 @@ jobs:
         shell: pwsh
         run: |
           $version = if ("${{ github.event_name }}" -eq "release") { "${{ github.event.release.tag_name }}" } else { "dev-$("${{ github.sha }}".Substring(0, 7))" }
-          $name = "keypulse-$version-windows-x64"
-          New-Item -ItemType Directory -Force $name | Out-Null
-          Copy-Item target/release/keypulse.exe, README.md $name/
-          Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
-          "zip=$name.zip" >> $env:GITHUB_OUTPUT
+          $exe = "keypulse-$version-windows-x64.exe"
+          Copy-Item target/release/keypulse.exe $exe
+          "exe=$exe" >> $env:GITHUB_OUTPUT
 
       - name: Attach to release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.package.outputs.zip }}" --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.package.outputs.exe }}" --clobber
 
       - name: Keep as artifact
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.package.outputs.zip }}
-          path: ${{ steps.package.outputs.zip }}
+          name: ${{ steps.package.outputs.exe }}
+          path: ${{ steps.package.outputs.exe }}
