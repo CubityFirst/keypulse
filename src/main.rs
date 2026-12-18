@@ -10,6 +10,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
+mod account;
+mod connect;
 mod input;
 mod install;
 mod keyboard;
@@ -20,6 +22,7 @@ mod view;
 mod words;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
@@ -50,6 +53,9 @@ pub struct State {
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
     pub word_pick: Option<String>,
+    /// Who the token belongs to, and their picture once decoded.
+    pub account: Option<store::Account>,
+    pub avatar: Option<rune::Pixels>,
     pub settings_open: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
@@ -59,6 +65,8 @@ pub struct State {
     /// "Clear word data" was pressed once; the next press clears it.
     pub confirm_clear_words: bool,
     pub settings_message: Option<String>,
+    /// The browser sign-in in progress, as its cancel flag.
+    pub sign_in: Option<Arc<AtomicBool>>,
     pub endpoint: TextEdit,
     pub token: TextEdit,
     pub device_name: TextEdit,
@@ -78,12 +86,15 @@ impl State {
             page: Page::default(),
             words: WordView::default(),
             word_pick: None,
+            account: None,
+            avatar: None,
             settings_open: false,
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
             confirm_clear_words: false,
             settings_message: None,
+            sign_in: None,
             endpoint: TextEdit::new(""),
             token: TextEdit::new(""),
             device_name: TextEdit::new(""),

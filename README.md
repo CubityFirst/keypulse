@@ -63,8 +63,14 @@ Uninstalling (from Settings › Apps, or `keypulse.exe --uninstall`) asks a runn
 
 ## Connect it
 
-1. Sign in at keypulse.cubityfir.st. Under **Devices**, create an upload token (`kp_…`).
-2. In keypulse, open **Settings**, paste the token and click **Save**. The token goes into Windows Credential Manager and is never written to a file.
+1. In keypulse, open **Settings** and click **Sign in with cubityfir.st**.
+2. Your browser opens keypulse.cubityfir.st. Sign in, then click **Allow** to connect this computer. The app receives a new upload token (`kp_…`) and saves it in Windows Credential Manager; it is never written to a file. Signing in again from the same computer replaces its earlier token.
+
+   Under the hood this is a loopback redirect with PKCE (RFC 8252): the app listens on `127.0.0.1` on a random port, and the site sends back a one-time code, which the app trades for the token at `POST /app/token`. The token never appears in a URL. The Worker side is described in `worker/README.md`.
+
+The top left of the window shows who keypulse uploads as: your profile picture, name and email, from `GET /v1/me`. It's checked at startup, after the token changes, and hourly. The answer and the picture are cached in `account.json` and `avatar.bin` so they show straight away, even offline. Click it to open Settings, where **Sign out** revokes the token on the server (`POST /v1/token/revoke`, best effort), removes it from Credential Manager and forgets the cached account. Batches still queued upload after the next sign-in.
+
+To set the token by hand instead, create one under **Devices** on keypulse.cubityfir.st, paste it into **Upload token** in Settings, and click **Save**.
 3. The ingest URL defaults to `https://keypulse.cubityfir.st/v1/ingest`.
 
 Each upload is one batch: `POST /v1/ingest` with `Authorization: Bearer <token>` and a JSON body:
@@ -85,7 +91,7 @@ Each upload is one batch: `POST /v1/ingest` with `Authorization: Bearer <token>`
 - **How responses are handled:**
   - **2xx:** the upload succeeded. A duplicate counts as success.
   - **400 / 413:** the batch is set aside under `rejected` in `state.json` and not retried.
-  - **401 / 403:** the batch stays queued, the window shows *upload token invalid*, and uploads pause until the settings change.
+  - **401 / 403:** the batch stays queued, the window shows *upload token invalid*, and uploads pause until you sign in again or the settings change.
   - **Anything else:** the upload is retried with backoff, starting at 30 s and doubling up to 30 min.
 
 ## Files
@@ -108,6 +114,8 @@ For development, these environment variables override the saved settings: `KEYPU
 | `src/sync.rs` | Sealing batches, uploads and retries, saving state, and the UI snapshot. |
 | `src/words.rs` | Advanced tracking: rebuilding sentences from keystrokes, counting words, pairs, phrases and sentences, and the Words page's data. Runs on its own thread. |
 | `src/input/text_windows.rs` | What the hook captures for Advanced tracking, reading it back as text with `ToUnicodeEx`, and spotting password boxes and password managers. |
+| `src/account.rs` | Who the token belongs to (`GET /v1/me`), and downloading and decoding the profile picture. |
+| `src/connect.rs` | "Sign in with cubityfir.st": the loopback listener, PKCE, and the code-for-token exchange. |
 | `src/store.rs` | Config and state files, and the token in the credential store. |
 | `src/install.rs` | Installing for the current user, Start with Windows, and uninstalling. |
 | `src/view.rs` | The UI. Glows are `Live` values set straight from the input thread, so a keypress repaints one key without rebuilding the view. |

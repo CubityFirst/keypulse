@@ -3,24 +3,36 @@
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use rune::AppHandle;
 
 use crate::State;
+use crate::account::{self, MeError, Rgba};
+use crate::connect::{self, Outcome};
 use crate::stats::{Batch, SealReason, Shared, now_ms};
-use crate::store::{Config, Saved, Store};
+use crate::store::{Account, Config, Saved, Store};
 
 const TICK: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often to re-check who the token belongs to, and how soon to retry after a failure.
+const ACCOUNT_EVERY: Duration = Duration::from_secs(60 * 60);
+const ACCOUNT_RETRY: Duration = Duration::from_secs(5 * 60);
 
 pub enum Command {
     PushNow,
     SaveSettings { config: Config, token: Option<String> },
+    /// The browser sign-in finished ([`crate::connect`]). `flow` is that sign-in's cancel flag,
+    /// which also identifies it.
+    /// `origin` is the server the sign-in talked to; its token is only good there.
+    SignIn { flow: Arc<AtomicBool>, origin: String, outcome: Outcome },
+    /// Revoke the token on the server (best effort), forget it and the cached account.
+    SignOut,
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -66,7 +78,10 @@ pub struct Engine {
     commands: Receiver<Command>,
     input_error: Option<String>,
     agent: ureq::Agent,
-    inflight: Option<Receiver<Result<(), PushError>>>,
+    /// The upload in flight: the credential generation and batch it was sent with.
+    inflight: Option<(u64, String, Receiver<PushResult>)>,
+    /// Bumped whenever the token or server changes, so a result for the old one is ignored.
+    credential_gen: u64,
     next_attempt: Instant,
     retry: Duration,
     /// Set on 401/403; uploads pause until the settings change.
@@ -76,7 +91,23 @@ pub struct Engine {
     last_activity: u64,
     last_save: Instant,
     last_snapshot: Option<Snapshot>,
+    /// Who the token belongs to, as last cached ([`account`]).
+    account: Option<Account>,
+    account_job: Option<Receiver<AccountCheck>>,
+    next_account_check: Instant,
 }
+
+/// The result of one `/v1/me` check, with the picture when it changed: its bytes and the
+/// decoded bitmap.
+struct AccountCheck {
+    me: Result<Account, MeError>,
+    picture: Option<PictureResult>,
+}
+
+/// A downloaded picture's encoded bytes and, if they decoded, the bitmap.
+type PictureResult = Result<(Vec<u8>, Option<Rgba>), String>;
+
+type PushResult = Result<(), PushError>;
 
 enum PushError {
     /// 401/403: the upload token is missing, unknown or revoked. Keep the batch, pause uploads.
@@ -115,6 +146,7 @@ impl Engine {
             input_error,
             agent,
             inflight: None,
+            credential_gen: 0,
             next_attempt: Instant::now(),
             retry: FIRST_RETRY,
             auth_failed: false,
@@ -123,6 +155,9 @@ impl Engine {
             last_activity: 0,
             last_save: Instant::now(),
             last_snapshot: None,
+            account: None,
+            account_job: None,
+            next_account_check: Instant::now(),
         };
         std::thread::Builder::new()
             .name("keypulse-sync".into())
@@ -135,6 +170,16 @@ impl Engine {
         self.token = self.store.read_token();
         let has_token = self.token.is_some();
         self.handle.update(move |s, _| s.has_token = has_token);
+        let fingerprint = self.token.as_deref().map(account::fingerprint);
+        self.account = self.store.load_account().filter(|a| fingerprint.is_some() && a.token_fingerprint == fingerprint);
+        let avatar = self.account.as_ref().and_then(|a| a.avatar_source.as_ref()).and_then(|_| self.store.load_avatar()).and_then(|b| account::decode(&b));
+        if avatar.is_none() {
+            // Missing or unreadable: forget where it came from so the next check downloads it.
+            if let Some(account) = &mut self.account {
+                account.avatar_source = None;
+            }
+        }
+        self.publish_account(Some(avatar));
         if self.saved.batch_started_at == 0 {
             self.saved.batch_started_at = now_ms();
         }
@@ -147,6 +192,8 @@ impl Engine {
                 }
                 Ok(Command::PushNow) => self.push_now(),
                 Ok(Command::SaveSettings { config, token }) => self.save_settings(config, token),
+                Ok(Command::SignIn { flow, origin, outcome }) => self.signed_in(flow, origin, outcome),
+                Ok(Command::SignOut) => self.sign_out(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.save();
@@ -175,6 +222,8 @@ impl Engine {
         }
         self.poll_upload();
         self.start_upload();
+        self.poll_account();
+        self.start_account_check();
 
         let activity = self.shared.counters.activity();
         if activity != self.last_activity {
@@ -227,7 +276,7 @@ impl Engine {
         let url = url.to_owned();
         let agent = self.agent.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        self.inflight = Some(rx);
+        self.inflight = Some((self.credential_gen, batch.id.clone(), rx));
         std::thread::spawn(move || {
             let result = match agent.post(&url).header("authorization", format!("Bearer {token}")).send_json(&batch) {
                 Ok(mut response) => {
@@ -254,38 +303,56 @@ impl Engine {
     }
 
     fn poll_upload(&mut self) {
-        let Some(rx) = &self.inflight else { return };
+        let Some((generation, batch_id, rx)) = &self.inflight else { return };
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err(PushError::Other("The upload thread stopped.".into())),
         };
+        let (stale, batch_id) = (*generation != self.credential_gen, batch_id.clone());
         self.inflight = None;
+        if stale {
+            // Sent with a token or server that's since changed. A delivered batch is settled; an
+            // auth failure, refusal or retry delay belonged to the old token or server.
+            let first = self.saved.outbox.first().is_some_and(|b| b.id == batch_id);
+            match result {
+                Ok(()) if first => {
+                    self.saved.outbox.remove(0);
+                    self.saved.last_push_at = Some(now_ms());
+                    self.save();
+                }
+                // Anything else (a refusal included) may not hold for the new server or token:
+                // the batch stays queued and is sent again.
+                _ => {}
+            }
+            return;
+        }
         match result {
             Ok(()) => {
                 self.saved.outbox.remove(0);
                 self.saved.last_push_at = Some(now_ms());
-                self.error = None;
+                if !self.auth_failed {
+                    self.error = None; // else keep saying why uploads are paused
+                }
                 self.retry = FIRST_RETRY;
                 self.next_attempt = Instant::now();
                 self.save();
             }
-            Err(PushError::Auth(code)) => {
-                self.auth_failed = true;
-                self.error = Some(format!(
-                    "Upload token invalid (HTTP {code}). Create one under Devices on keypulse.cubityfir.st and paste it in Settings."
-                ));
-            }
+            Err(PushError::Auth(code)) => self.token_rejected(code),
             Err(PushError::Rejected(reason)) => {
                 let batch = self.saved.outbox.remove(0);
                 eprintln!("keypulse: batch {} rejected ({reason}); kept in state.json under `rejected`", batch.id);
                 self.saved.rejected.push(batch);
-                self.error = Some(format!("A batch was rejected ({reason}) and set aside."));
+                if !self.auth_failed {
+                    self.error = Some(format!("A batch was rejected ({reason}) and set aside."));
+                }
                 self.next_attempt = Instant::now();
                 self.save();
             }
             Err(PushError::Other(message)) => {
-                self.error = Some(format!("{message} Retrying in {}.", minutes_label(self.retry)));
+                if !self.auth_failed {
+                    self.error = Some(format!("{message} Retrying in {}.", minutes_label(self.retry)));
+                }
                 self.next_attempt = Instant::now() + self.retry;
                 self.retry = (self.retry * 2).min(MAX_RETRY);
             }
@@ -294,11 +361,52 @@ impl Engine {
 
     fn save_settings(&mut self, config: Config, token: Option<String>) {
         let mut message = "Saved.".to_owned();
-        if let Some(token) = token.filter(|t| !t.trim().is_empty()) {
+        let mut identity_changed = config.endpoint != self.config.endpoint;
+        let from_env = std::env::var("KEYPULSE_TOKEN").is_ok_and(|t| !t.is_empty());
+        let token = token.filter(|t| !t.trim().is_empty());
+        let origin_of = |c: &Config| c.endpoint_url().and_then(connect::origin_of).map(str::to_owned);
+        // Another server, or none (uploads off): a token is only kept for the server it came from.
+        let server_changed = origin_of(&config) != origin_of(&self.config);
+        // If the old server's token can't be replaced or forgotten, keep the old server rather
+        // than send that token to the new one (now, or after a restart).
+        let keep_server = |engine: &mut Self, err: String| {
+            let old = engine.config.clone();
+            let message = format!("{err} Settings weren't saved.");
+            engine.handle.update(move |s, _| {
+                s.reset_form(old);
+                s.settings_message = Some(message);
+            });
+        };
+        if token.is_some() && from_env {
+            message = "KEYPULSE_TOKEN is set, so the pasted token wasn't saved.".into();
+        } else if let Some(token) = &token {
             match self.store.write_token(token.trim()) {
-                Ok(()) => self.token = Some(token.trim().to_owned()),
+                Ok(()) => {
+                    identity_changed |= self.token.as_deref() != Some(token.trim());
+                    self.token = Some(token.trim().to_owned());
+                }
+                Err(err) if server_changed => return keep_server(self, err),
                 Err(err) => message = err,
             }
+        } else if server_changed {
+            // A token belongs to the server that issued it: don't send it to another one. Clear
+            // the store even with none loaded (a failed read or sign-out can leave one behind),
+            // and with KEYPULSE_TOKEN set, which would otherwise expose it after a restart.
+            // Forgotten here, not revoked, so switching back only needs a sign-in.
+            if let Err(err) = self.store.delete_token() {
+                return keep_server(self, err);
+            }
+            if !from_env && self.token.take().is_some() {
+                message = if origin_of(&config).is_some() {
+                    "Saved. The server changed, so sign in again for it.".into()
+                } else {
+                    "Saved. Uploads are off, and the token was forgotten.".into()
+                };
+            }
+        }
+        if identity_changed {
+            self.credentials_changed();
+            self.reset_account(None);
         }
         self.store.save_config(&config);
         self.config = config;
@@ -310,6 +418,242 @@ impl Engine {
         self.handle.update(move |s, _| {
             s.settings_message = Some(message);
             s.has_token = has_token;
+        });
+    }
+
+    /// Stores a token from the browser sign-in and resumes uploads, or reports why it failed.
+    /// A sign-in cancelled in the app, or one for a server that's no longer the ingest URL,
+    /// changes nothing; a token it got anyway is revoked.
+    fn signed_in(&mut self, flow: Arc<AtomicBool>, origin: String, outcome: Outcome) {
+        let cancelled = flow.load(Ordering::Relaxed);
+        let current = self.config.endpoint_url().and_then(connect::origin_of) == Some(origin.as_str());
+        if let Outcome::Connected(connected) = &outcome
+            && (cancelled || !current)
+        {
+            self.revoke(origin.clone(), connected.token.clone());
+        }
+        if cancelled {
+            return; // The window already says so.
+        }
+        let (message, failed) = match outcome {
+            Outcome::Connected(_) if !current => ("The ingest URL changed during sign-in. Sign in again.".to_owned(), true),
+            Outcome::Connected(connected) => {
+                let saved = self.store.write_token(&connected.token);
+                // Cancelled while the token was being saved: undo it.
+                if flow.load(Ordering::Relaxed) {
+                    if saved.is_ok() {
+                        let _ = self.store.delete_token();
+                    }
+                    self.revoke(origin, connected.token);
+                    return;
+                }
+                // Use it even if it couldn't be saved: minting it revoked this device's previous
+                // token, so the new one is the only one that works.
+                self.token = Some(connected.token);
+                self.credentials_changed();
+                let who = Account { name: connected.name.clone(), email: connected.email.clone(), ..Account::default() };
+                self.reset_account(Some(who));
+                let account = connected.email.or(connected.name);
+                match saved {
+                    Ok(()) => (account.map_or_else(|| "Connected.".to_owned(), |a| format!("Connected as {a}.")), false),
+                    Err(err) => (format!("{err} Signed in until keypulse closes."), true),
+                }
+            }
+            Outcome::Failed(message) => (message, true),
+            Outcome::Cancelled => return,
+        };
+        let has_token = self.token.is_some();
+        self.handle.update(move |s, _| {
+            if s.sign_in.as_ref().is_some_and(|current| Arc::ptr_eq(current, &flow)) {
+                s.sign_in = None;
+            }
+            // A sign-in started from the header has no Settings open to show why it failed.
+            if failed {
+                s.settings_open = true;
+            }
+            s.settings_message = Some(message);
+            s.has_token = has_token;
+        });
+    }
+
+    /// Starts a `/v1/me` check when one is due, downloading the picture only when it changed.
+    fn start_account_check(&mut self) {
+        if self.account_job.is_some() || Instant::now() < self.next_account_check {
+            return;
+        }
+        let (Some(url), Some(token)) = (self.config.endpoint_url(), self.token.clone()) else { return };
+        let Some(origin) = connect::origin_of(url).map(str::to_owned) else { return };
+        let cached = self.account.as_ref().and_then(|a| a.avatar_source.clone());
+        let agent = self.agent.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.account_job = Some(rx);
+        std::thread::spawn(move || {
+            let me = account::fetch_me(&agent, &origin, &token);
+            let picture = match &me {
+                Ok(Account { picture: Some(url), .. }) if cached.as_ref() != Some(url) => Some(account::fetch_picture(&agent, url).map(|bytes| {
+                    let rgba = account::decode(&bytes);
+                    (bytes, rgba)
+                })),
+                _ => None,
+            };
+            let _ = tx.send(AccountCheck { me, picture });
+        });
+    }
+
+    fn poll_account(&mut self) {
+        let Some(rx) = &self.account_job else { return };
+        let check = match rx.try_recv() {
+            Ok(check) => check,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.account_job = None;
+                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                return;
+            }
+        };
+        self.account_job = None;
+        let mut fresh = match check.me {
+            Ok(fresh) => fresh,
+            Err(MeError::Auth) => {
+                self.token_rejected(401);
+                self.next_account_check = Instant::now() + ACCOUNT_EVERY;
+                return;
+            }
+            // A Worker without `/v1/me` keeps the cache.
+            Err(MeError::Missing) => {
+                self.next_account_check = Instant::now() + ACCOUNT_EVERY;
+                return;
+            }
+            Err(MeError::Other(err)) => {
+                eprintln!("keypulse: account check failed: {err}");
+                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                return;
+            }
+        };
+        self.next_account_check = Instant::now() + ACCOUNT_EVERY;
+        fresh.token_fingerprint = self.token.as_deref().map(account::fingerprint);
+        let old_source = self.account.as_ref().and_then(|a| a.avatar_source.clone());
+        // `Some(new)` replaces the shown picture; `None` leaves it.
+        let mut avatar: Option<Option<Rgba>> = None;
+        match (fresh.picture.clone(), check.picture) {
+            (None, _) => {
+                if old_source.is_some() {
+                    self.store.save_avatar(None);
+                    avatar = Some(None);
+                }
+            }
+            (Some(_), None) => fresh.avatar_source = old_source,
+            (Some(url), Some(Ok((bytes, Some(rgba))))) => {
+                // Only remember the source once its bytes are on disk, so a failed save retries.
+                if self.store.save_avatar(Some(&bytes)) {
+                    fresh.avatar_source = Some(url);
+                }
+                avatar = Some(Some(rgba));
+            }
+            (Some(_), Some(Ok((_, None)))) => {
+                // Undecodable: show initials rather than a stale face.
+                self.store.save_avatar(None);
+                avatar = Some(None);
+            }
+            (Some(_), Some(Err(err))) => {
+                eprintln!("keypulse: {err}");
+                fresh.avatar_source = old_source;
+                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+            }
+        }
+        if self.account.as_ref() == Some(&fresh) && avatar.is_none() {
+            return;
+        }
+        self.store.save_account(Some(&fresh));
+        self.account = Some(fresh);
+        self.publish_account(avatar);
+    }
+
+    /// Signs out: asks the Worker to revoke the token (best effort, on its own thread), removes
+    /// it from the credential store and forgets the account. Queued batches stay queued for the
+    /// next sign-in.
+    fn sign_out(&mut self) {
+        if std::env::var("KEYPULSE_TOKEN").is_ok_and(|t| !t.is_empty()) {
+            let message = "KEYPULSE_TOKEN is set, so keypulse keeps using it. Unset it to sign out.".to_owned();
+            self.handle.update(move |s, _| s.settings_message = Some(message));
+            return;
+        }
+        let origin = self.config.endpoint_url().and_then(connect::origin_of).map(str::to_owned);
+        if let (Some(token), Some(origin)) = (self.token.take(), origin) {
+            self.revoke(origin, token);
+        }
+        let message = match self.store.delete_token() {
+            Ok(()) => "Signed out.".to_owned(),
+            Err(err) => err,
+        };
+        self.credentials_changed();
+        self.reset_account(None);
+        self.handle.update(move |s, _| {
+            s.has_token = false;
+            s.settings_message = Some(message);
+        });
+    }
+
+    /// Revokes `token` at `origin` on its own thread, best effort: 2xx or 401 both mean it no
+    /// longer works, and a 404 is a Worker without the route.
+    fn revoke(&self, origin: String, token: String) {
+        let agent = self.agent.clone();
+        std::thread::spawn(move || {
+            let _ = agent.post(format!("{origin}/v1/token/revoke")).header("authorization", format!("Bearer {token}")).send_empty();
+        });
+    }
+
+    /// The token or server changed: results still coming for the old one are ignored, and
+    /// uploads start afresh.
+    fn credentials_changed(&mut self) {
+        self.credential_gen += 1;
+        self.auth_failed = false;
+        self.error = None;
+        self.next_attempt = Instant::now();
+        self.retry = FIRST_RETRY;
+    }
+
+    /// The server refused the token (401/403): keep batches queued and pause uploads.
+    fn token_rejected(&mut self, code: u16) {
+        self.auth_failed = true;
+        self.error = Some(format!("Upload token invalid (HTTP {code}). Sign out and sign in again under Settings."));
+    }
+
+    /// The token or server changed: forget the cached account (keeping it if `who` is the same
+    /// person) and check again now. A check still running was for the old token.
+    fn reset_account(&mut self, who: Option<Account>) {
+        self.account_job = None;
+        self.next_account_check = Instant::now();
+        let fingerprint = self.token.as_deref().map(account::fingerprint);
+        let who = who.map(|who| Account { token_fingerprint: fingerprint.clone(), ..who });
+        let same_person = match (&who, &self.account) {
+            (Some(new), Some(old)) => new.email.is_some() && new.email == old.email,
+            _ => false,
+        };
+        if same_person {
+            // Same account, new token: keep the cache, tied to the new token.
+            if let Some(account) = &mut self.account {
+                account.token_fingerprint = fingerprint;
+                self.store.save_account(Some(account));
+            }
+            return;
+        }
+        self.store.save_account(None);
+        if let Some(who) = &who {
+            self.store.save_account(Some(who));
+        }
+        self.account = who;
+        self.publish_account(Some(None));
+    }
+
+    /// Sends the account to the window; `avatar` is `Some` when the picture changed.
+    fn publish_account(&self, avatar: Option<Option<Rgba>>) {
+        let account = self.account.clone();
+        self.handle.update(move |s, _| {
+            s.account = account;
+            if let Some(avatar) = avatar {
+                s.avatar = avatar.map(|a| rune::Pixels::from_rgba(a.width, a.height, a.pixels));
+            }
         });
     }
 
