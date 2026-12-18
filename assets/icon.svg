@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">K</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="#000">
+  <style>@media (prefers-color-scheme: dark) { svg { fill: #fff } }</style>
+  <path d="M32 256 H112 A16 16 0 0 0 128 240 V208 A80 80 0 0 1 208 128 H304 A80 80 0 0 1 384 208 V240 A16 16 0 0 0 400 256 H480 V128 A96 96 0 0 0 384 32 H128 A96 96 0 0 0 32 128 Z"/>
+  <path d="M32 320 H112 A80 80 0 0 0 192 240 V208 A16 16 0 0 1 208 192 H304 A16 16 0 0 1 320 208 V240 A80 80 0 0 0 400 320 H480 V384 A96 96 0 0 1 384 480 H128 A96 96 0 0 1 32 384 Z"/>
 </svg>

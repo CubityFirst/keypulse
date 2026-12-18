@@ -92,6 +92,10 @@ fn main() {
         if !rune::single_instance(APP_ID) {
             return; // Already running: the first instance brought its window forward.
         }
+        // Title bar, taskbar and Alt+Tab; must be set before the window opens.
+        if let Err(err) = rune::set_app_icon(&include_bytes!("../assets/icon.png")[..]) {
+            eprintln!("keypulse: {err}");
+        }
     }
 
     let store = Store::open(headless);
@@ -171,26 +175,26 @@ fn make_tray(handle: AppHandle<State>, commands: Sender<Command>) -> Option<Tray
     result.map_err(|err| eprintln!("keypulse: tray unavailable ({err}); closing the window will quit")).ok()
 }
 
-/// A 32×32 monochrome keycap: a rounded outline with a solid centre.
+/// The switch-pulse mark from `assets/icon.svg`, pre-rendered at each common tray size so every
+/// DPI gets a pixel-exact bitmap. As a template icon, Windows tints it to suit the taskbar.
 fn tray_icon() -> TrayIcon {
-    const SIZE: u32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let c = (SIZE as f32 - 1.0) * 0.5;
-    let rounded_box = |x: f32, y: f32, half: f32, r: f32| {
-        let qx = (x - c).abs() - (half - r);
-        let qy = (y - c).abs() - (half - r);
-        let outside = f32::hypot(qx.max(0.0), qy.max(0.0));
-        outside + qx.max(qy).min(0.0) - r
-    };
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let (fx, fy) = (x as f32, y as f32);
-            let ring = (1.6 - rounded_box(fx, fy, 13.5, 6.0).abs()).clamp(0.0, 1.0);
-            let dot = (0.5 - rounded_box(fx, fy, 5.0, 2.0)).clamp(0.0, 1.0);
-            let alpha = (ring.max(dot) * 255.0).round() as u8;
-            let i = ((y * SIZE + x) * 4) as usize;
-            pixels[i..i + 4].copy_from_slice(&[240, 240, 240, alpha]);
-        }
+    const PNGS: [&[u8]; 5] = [
+        include_bytes!("../assets/tray/icon-16.png"),
+        include_bytes!("../assets/tray/icon-20.png"),
+        include_bytes!("../assets/tray/icon-24.png"),
+        include_bytes!("../assets/tray/icon-32.png"),
+        include_bytes!("../assets/tray/icon-48.png"),
+    ];
+    let mut icons = PNGS.iter().map(|png| TrayIcon::from_png(png).expect("embedded tray PNG is valid"));
+    let first = icons.next().expect("at least one tray PNG");
+    icons.fold(first, TrayIcon::with_representation).template(true)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tray_icon_pngs_decode() {
+        let icon = super::tray_icon();
+        assert!(icon.template);
     }
-    TrayIcon::rgba(SIZE, SIZE, pixels).template(true)
 }
