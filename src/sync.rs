@@ -499,7 +499,7 @@ impl Engine {
             }
             // A sign-in started from the header has no Settings open to show why it failed.
             if failed {
-                s.settings_open = true;
+                s.open_settings(crate::view::SettingsTab::Account);
             }
             s.settings_message = Some(message);
             s.has_token = has_token;

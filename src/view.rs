@@ -148,7 +148,7 @@ fn header(s: &State, m: &Mono) -> El {
         .window_drag()
         .items_center()
         .gap(36.0)
-        .child(row().gap(20.0).items_center().child(account_badge(s, m)).child(tabs(s, m)))
+        .child(tabs(s, m))
         .child(el().grow(1.0))
         .child(stat("stat/keys", "KEYS", group(snap.lifetime_keys), m))
         .child(stat("stat/clicks", "CLICKS", group(snap.lifetime_clicks), m))
@@ -156,38 +156,46 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard and the Words page.
+/// Switches the body between the keyboard and the Words page or, while settings is open,
+/// between the settings tabs.
 fn tabs(s: &State, m: &Mono) -> El {
-    let tab = |page: Page, key: &'static str, label: &'static str| {
-        let on = s.page == page && !s.settings_open;
-        let mut tab = row()
-            .key(key)
-            .role("tab")
-            .label(label)
-            .checked(on)
-            .focusable(true)
-            .h(26.0)
-            .px(10.0)
-            .center()
-            .radius(6.0)
-            .border(1.0, if on { m.edge } else { Color::TRANSPARENT })
-            .hover_fill(m.key_hover)
-            .on_press(move |s: &mut State| {
-                s.page = page;
-                close_settings(s);
+    let strip = row().key("tabs").role("tablist").gap(2.0);
+    if s.settings_open {
+        let settings_tab = |t: SettingsTab, key: &'static str, label: &'static str| {
+            tab(key, label, s.settings_tab == t, m, move |s: &mut State| {
+                if s.settings_tab != t {
+                    s.settings_tab = t;
+                    s.settings_message = None;
+                    s.confirm_clear_words = false;
+                }
             })
-            .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }));
-        if on {
-            tab = tab.fill(m.key);
-        }
-        tab
-    };
-    row()
-        .key("tabs")
-        .role("tablist")
-        .gap(2.0)
-        .child(tab(Page::Keys, "tab/keys", "Keys"))
-        .child(tab(Page::Words, "tab/words", "Words"))
+        };
+        return strip
+            .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
+            .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
+            .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"));
+    }
+    let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
+    strip.child(page_tab(Page::Keys, "tab/keys", "Keys")).child(page_tab(Page::Words, "tab/words", "Words"))
+}
+
+/// One tab in a tab strip; `on` is the selected one.
+fn tab<M>(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
+    let tab = row()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(6.0)
+        .border(1.0, if on { m.edge } else { Color::TRANSPARENT })
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }));
+    if on { tab.fill(m.key) } else { tab }
 }
 
 fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
@@ -315,7 +323,7 @@ fn footer(s: &State, m: &Mono) -> El {
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(progress)
+        .child(row().gap(28.0).items_center().child(account_badge(s, m)).child(progress))
         .child(el().grow(1.0))
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
         .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
@@ -365,7 +373,29 @@ fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
     (format!("{last}{queue}"), m.dim)
 }
 
+/// The settings tabs, picked in the header while settings is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    /// Signing in, the upload token, the device name and the ingest URL.
+    #[default]
+    Account,
+    /// How often counts are pushed.
+    Pulse,
+    /// Installing, starting with Windows, and what gets tracked.
+    General,
+}
+
 fn settings(s: &State, m: &Mono) -> El {
+    let panel = match s.settings_tab {
+        SettingsTab::Account => account_tab(s, m),
+        SettingsTab::Pulse => pulse_tab(s, m),
+        SettingsTab::General => general_tab(s, m),
+    };
+    col().key("settings").w(800.0).child(panel)
+}
+
+/// Where counts go and who they belong to. Saves only these fields.
+fn account_tab(s: &State, m: &Mono) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
     } else {
@@ -382,37 +412,77 @@ fn settings(s: &State, m: &Mono) -> El {
     } else {
         button("settings/sign-in", "Sign in with cubityfir.st", m, sign_in)
     };
-    col()
-        .key("settings")
-        .w(800.0)
-        .gap(14.0)
+    panel("settings/account", "Account")
         .child(
             row()
                 .w_full()
                 .gap(16.0)
                 .items_end()
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(2.0))
-                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(1.0))
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0))
                 .child(account_button),
         )
         .child(
             row()
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint).grow(3.0))
-                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.2))
-                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0)),
+                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(1.0).flex_basis(0.0))
+                .child(
+                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint)
+                        .grow(2.0)
+                        .flex_basis(0.0),
+                ),
         )
+        .child(el().grow(1.0))
+        .child(save_row(Some(("settings/account/save", save_account)), s, m))
+}
+
+/// How often keypulse pushes: after so many keys, or so many hours, whichever comes first.
+fn pulse_tab(s: &State, m: &Mono) -> El {
+    let snap = &s.snapshot;
+    let next = format!(
+        "Whichever comes first. The next push is after {} more keys, or {}.",
+        group(snap.threshold.max(1).saturating_sub(snap.pending_keys)),
+        in_minutes(snap.next_push_min),
+    );
+    panel("settings/pulse", "Pulse")
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.0).flex_basis(0.0))
+                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0).flex_basis(0.0)),
+        )
+        .child(text(next).key("settings/pulse/next").font(SMALL).color(m.dim))
+        .child(el().grow(1.0))
+        .child(save_row(Some(("settings/pulse/save", save_pulse)), s, m))
+}
+
+/// Switches that apply as soon as they're flipped, so this tab has no Save.
+fn general_tab(s: &State, m: &Mono) -> El {
+    panel("settings/general", "General")
         .child(install_row(s, m))
         .child(advanced_row(s, m))
         .child(apps_row(s, m))
-        .child(
-            row()
-                .gap(12.0)
-                .items_center()
-                .child(button("settings/save", "Save", m, save_settings))
-                .child(text(s.settings_message.clone().unwrap_or_default()).key("settings/message").font(BODY).color(m.dim)),
-        )
+        .child(el().grow(1.0))
+        .child(save_row(None, s, m))
+}
+
+/// The body of a settings tab. Every tab is as tall as the tallest, so switching doesn't move
+/// anything.
+fn panel(key: &'static str, title: &'static str) -> El {
+    col().key(key).role("tabpanel").label(title).w_full().h(200.0).gap(16.0)
+}
+
+/// A Save button's key and what it does.
+type Save = (&'static str, fn(&mut State));
+
+/// A tab's Save button, if it has one, and the latest settings message.
+fn save_row(save: Option<Save>, s: &State, m: &Mono) -> El {
+    let mut line = row().gap(12.0).items_center().h(32.0);
+    if let Some((key, on_save)) = save {
+        line = line.child(button(key, "Save", m, on_save));
+    }
+    line.child(text(s.settings_message.clone().unwrap_or_default()).key("settings/message").font(BODY).color(m.dim).shrink().truncate())
 }
 
 /// Start with Windows, and installing (or where to uninstall).
@@ -813,7 +883,7 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
     }
     // Started from the header, Settings is closed: open it so a problem below can be read.
     let fail = |s: &mut State, message: String| {
-        s.settings_open = true;
+        s.open_settings(SettingsTab::Account);
         s.settings_message = Some(message);
     };
     let Some(commands) = s.commands.clone() else { return };
@@ -838,7 +908,7 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
         {
             this.store(true, Ordering::Relaxed);
             s.sign_in = None;
-            s.settings_open = true;
+            s.open_settings(SettingsTab::Account);
             s.settings_message = Some(format!("Couldn't open the browser: {err}"));
         }
     });
@@ -854,25 +924,9 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
     });
 }
 
-fn save_settings(s: &mut State) {
-    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
-    let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
-        s.settings_message = Some("Keys must be a whole number above zero.".into());
-        return;
-    };
-    let Some(push_every_hours) = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h)) else {
-        s.settings_message = Some("Hours must be between 0.05 and 720.".into());
-        return;
-    };
-    let config = Config {
-        endpoint: s.endpoint.text.trim().to_owned(),
-        device_id: s.config.device_id.clone(),
-        device_name: s.device_name.text.trim().to_owned(),
-        push_every_keys,
-        push_every_hours,
-        advanced_tracking: s.config.advanced_tracking,
-        track_apps: s.config.track_apps,
-    };
+/// Saves the Account tab, leaving unsaved Pulse edits as typed.
+fn save_account(s: &mut State) {
+    let config = Config { endpoint: s.endpoint.text.trim().to_owned(), device_name: s.device_name.text.trim().to_owned(), ..s.config.clone() };
     if !config.endpoint.is_empty() && config.endpoint_url().is_none() {
         s.settings_message = Some("The URL must start with https:// (http:// only for localhost).".into());
         return;
@@ -886,7 +940,26 @@ fn save_settings(s: &mut State) {
     }
     s.settings_message = Some("Saving…".into());
     s.send(Command::SaveSettings { config: config.clone(), token });
-    s.reset_form(config);
+    s.reset_account_form(&config);
+    s.config = config;
+}
+
+/// Saves the Pulse tab, leaving unsaved Account edits as typed.
+fn save_pulse(s: &mut State) {
+    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
+    let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
+        s.settings_message = Some("Keys must be a whole number above zero.".into());
+        return;
+    };
+    let Some(push_every_hours) = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h)) else {
+        s.settings_message = Some("Hours must be between 0.05 and 720.".into());
+        return;
+    };
+    let config = Config { push_every_keys, push_every_hours, ..s.config.clone() };
+    s.settings_message = Some("Saving…".into());
+    s.send(Command::SaveSettings { config: config.clone(), token: None });
+    s.reset_pulse_form(&config);
+    s.config = config;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -936,7 +1009,7 @@ fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl In
         .child(text(label).font(LABEL).color(m.text))
 }
 
-/// Top left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
+/// Bottom left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
 /// Settings), else a prompt that starts the browser sign-in.
 fn account_badge(s: &State, m: &Mono) -> El {
     let name = s.account.as_ref().and_then(Account::display_name);
@@ -963,7 +1036,7 @@ fn account_badge(s: &State, m: &Mono) -> El {
             None => "Connected to keypulse.cubityfir.st".to_owned(),
         };
         badge.role("button").label("Account settings").help(help).focusable(true).on_press(|s: &mut State| {
-            s.settings_open = true;
+            s.open_settings(SettingsTab::Account);
             s.settings_message = None;
         })
     } else {
@@ -1057,7 +1130,7 @@ fn in_minutes(min: i64) -> String {
     if min <= 1 { "within a minute".into() } else { format!("in {}", duration(min)) }
 }
 
-// Scenes for headless renders (`--scene lit`, `--scene settings`, `--scene error`).
+// Scenes for headless renders (`--scene lit`, `--scene settings`, `--scene settings-pulse`, …).
 
 pub fn scene_lit(s: &mut State) {
     for code in ["KeyH", "KeyI", "ShiftLeft", "Space", "Digit1"] {
@@ -1085,6 +1158,16 @@ pub fn scene_lit(s: &mut State) {
 pub fn scene_settings(s: &mut State) {
     s.settings_open = true;
     s.has_token = true;
+}
+
+pub fn scene_settings_pulse(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::Pulse;
+}
+
+pub fn scene_settings_general(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::General;
 }
 
 pub fn scene_words(s: &mut State) {
@@ -1147,7 +1230,7 @@ mod tests {
     #[test]
     fn app_tracking_switch_applies_at_once() {
         let mut rt = runtime();
-        rt.state.settings_open = true;
+        rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
         assert!(!rt.state.config.track_apps, "off by default");
         press(&mut rt, "settings/apps/switch");
@@ -1196,6 +1279,7 @@ mod tests {
         let mut rt = runtime();
         rt.frame(0.0);
         press(&mut rt, "settings-toggle");
+        press(&mut rt, "settings/tab/general");
         press(&mut rt, "settings/advanced/switch");
         assert!(rt.state.config.advanced_tracking);
         press(&mut rt, "settings/advanced/switch");
@@ -1232,19 +1316,20 @@ mod tests {
         let mut rt = runtime();
         rt.frame(0.0);
         press(&mut rt, "settings-toggle");
+        press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/start-with-windows").is_some());
         press(&mut rt, "settings/install-now");
         assert!(rt.state.setup.is_some());
 
         let mut rt = runtime();
         rt.state.installed = true;
-        rt.state.settings_open = true;
+        rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
         assert!(rt.find("settings/install-now").is_none());
     }
 
     #[test]
-    fn header_shows_who_is_signed_in() {
+    fn footer_shows_who_is_signed_in() {
         let mut rt = runtime();
         rt.frame(0.0);
         assert!(rt.find("account/sign-in").is_some(), "signed out offers sign-in");
@@ -1259,6 +1344,52 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
         assert!(rt.state.settings_open, "pressing the account opens Settings");
+        assert_eq!(rt.state.settings_tab, SettingsTab::Account);
+    }
+
+    #[test]
+    fn header_tabs_switch_pages_or_settings_tabs() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "tab/words");
+        assert_eq!(rt.state.page, Page::Words);
+
+        // In settings the header offers its tabs instead of the pages.
+        press(&mut rt, "settings-toggle");
+        assert!(rt.find("tab/keys").is_none());
+        assert!(rt.find("settings/token").is_some(), "Account is the first tab");
+        press(&mut rt, "settings/tab/pulse");
+        assert!(rt.find("settings/token").is_none());
+        assert!(rt.find("settings/every-keys").is_some());
+        press(&mut rt, "settings/tab/general");
+        assert!(rt.find("settings/apps/switch").is_some());
+
+        // Closing settings brings the pages back, where you left off.
+        press(&mut rt, "settings-toggle");
+        assert!(!rt.state.settings_open);
+        assert_eq!(rt.state.page, Page::Words);
+        press(&mut rt, "tab/keys");
+        assert!(rt.find("key/KeyA").is_some());
+    }
+
+    #[test]
+    fn each_settings_tab_saves_only_its_own_fields() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "settings-toggle");
+        rt.state.device_name = TextEdit::new("Desk");
+        press(&mut rt, "settings/tab/pulse");
+        rt.state.every_keys = TextEdit::new("1,000");
+        press(&mut rt, "settings/pulse/save");
+        assert_eq!(rt.state.config.push_every_keys, 1000);
+        assert_eq!(rt.state.device_name.text, "Desk", "an unsaved Account edit survives a Pulse save");
+
+        rt.state.every_hours = TextEdit::new("2");
+        press(&mut rt, "settings/tab/account");
+        press(&mut rt, "settings/account/save");
+        assert_eq!(rt.state.config.device_name, "Desk");
+        assert_eq!(rt.state.config.push_every_keys, 1000);
+        assert_eq!(rt.state.every_hours.text, "2", "an unsaved Pulse edit survives an Account save");
     }
 
     #[test]

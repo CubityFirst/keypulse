@@ -32,7 +32,7 @@ use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIco
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
-use crate::view::Page;
+use crate::view::{Page, SettingsTab};
 use crate::words::WordView;
 
 pub const APP_ID: &str = "app.keypulse";
@@ -57,6 +57,8 @@ pub struct State {
     pub account: Option<store::Account>,
     pub avatar: Option<rune::Pixels>,
     pub settings_open: bool,
+    /// Which settings tab shows in the header: Account, Pulse or General.
+    pub settings_tab: SettingsTab,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
@@ -89,6 +91,7 @@ impl State {
             account: None,
             avatar: None,
             settings_open: false,
+            settings_tab: SettingsTab::default(),
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
@@ -105,14 +108,30 @@ impl State {
         s
     }
 
-    /// Refills the settings form from `config`.
+    /// Refills the whole settings form from `config`.
     pub fn reset_form(&mut self, config: Config) {
+        self.reset_account_form(&config);
+        self.reset_pulse_form(&config);
+        self.config = config;
+    }
+
+    /// Refills the Account tab: token, device name and ingest URL.
+    pub fn reset_account_form(&mut self, config: &Config) {
         self.endpoint = TextEdit::new(config.endpoint.as_str());
         self.token = TextEdit::new("");
         self.device_name = TextEdit::new(config.device_name.as_str());
+    }
+
+    /// Refills the Pulse tab: how many keys, or how many hours, between pushes.
+    pub fn reset_pulse_form(&mut self, config: &Config) {
         self.every_keys = TextEdit::new(config.push_every_keys.to_string());
         self.every_hours = TextEdit::new(trim_float(config.push_every_hours));
-        self.config = config;
+    }
+
+    /// Opens settings on `tab`.
+    pub fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings_open = true;
+        self.settings_tab = tab;
     }
 
     pub fn send(&self, command: Command) {
@@ -201,6 +220,8 @@ fn main() {
         scenes: &[
             ("lit", view::scene_lit),
             ("settings", view::scene_settings),
+            ("settings-pulse", view::scene_settings_pulse),
+            ("settings-general", view::scene_settings_general),
             ("error", view::scene_error),
             ("words", view::scene_words),
             ("words-off", view::scene_words_off),
