@@ -733,7 +733,7 @@ const LEVELS: Array<[value: ProfileSettings["visibility"], label: string, detail
 	[
 		"counts",
 		"Counts",
-		"Shows @handle and your all-time keys, clicks, scroll and mouse distance, rounded and up to yesterday.",
+		"Shows @handle and your all-time keys, clicks, scroll and mouse distance, rounded and as of your latest upload.",
 	],
 	[
 		"heatmap",
@@ -793,9 +793,9 @@ function profilePanel(
 				)}
 			</fieldset>
 			<p class="hint">
-				Never shown publicly: your name, email, picture, devices, today’s activity or your timeline.
-				Anything you share can be copied while it’s public; switching back to private can’t recall
-				those copies.
+				Never shown publicly: your name, email, picture, devices, a per-day breakdown or your
+				timeline. Anything you share can be copied while it’s public; switching back to private
+				can’t recall those copies.
 			</p>
 			<div class="row"><button class="btn primary" type="submit">Save</button></div>
 		</form>
@@ -814,7 +814,7 @@ export function publicProfile(handle: string, level: "counts" | "heatmap", p: Pu
 		</div>`;
 	return html`<div class="public-head">
 			<h1>@${handle}</h1>
-			<p class="sub">All-time totals on keypulse, up to the end of yesterday (UTC).</p>
+			<p class="sub">All-time totals on keypulse, as of the latest upload.</p>
 		</div>
 		<div class="tiles">
 			${pub("Keys", t.keys)} ${pub("Clicks", t.clicks)} ${pub("Scroll notches", t.scroll)}

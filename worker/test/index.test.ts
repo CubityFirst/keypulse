@@ -524,7 +524,7 @@ describe("public profiles", () => {
 		expect(new Set(bodies).size).toBe(1);
 	});
 
-	it("shows only rounded completed-day totals at the counts level", async () => {
+	it("shows only rounded live all-time totals at the counts level", async () => {
 		await makeUser("pub-counts", { handle: "counter", visibility: "counts" });
 		const res = await view("Counter"); // case-insensitive
 		expect(res.status).toBe(200);
@@ -534,7 +534,7 @@ describe("public profiles", () => {
 		expect(body).toContain(
 			'<link rel="canonical" href="https://keypulse.cubityfir.st/@counter" />',
 		);
-		expect(body).toContain("123.5K"); // yesterday only, compact
+		expect(body).toContain("124.2K"); // includes today, compact
 		for (const secret of [
 			"SECRET-PC",
 			"Secret Name",
