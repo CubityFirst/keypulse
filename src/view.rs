@@ -22,6 +22,10 @@ const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
 const STAT: TextStyle = TextStyle::new(20.0, 600.0);
 const BRAND: TextStyle = TextStyle::new(15.0, 650.0);
 
+/// The app draws its own titlebar (`App::titlebar`): a band in the window's own colour that
+/// drags the window, with Windows' caption buttons drawn over its trailing edge.
+pub const TITLEBAR_H: f32 = 36.0;
+
 /// The monochrome palette.
 #[derive(Clone, Copy)]
 struct Mono {
@@ -74,6 +78,7 @@ impl Mono {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let m = Mono::new(cx.system_dark());
+    cx.caption_color(m.text);
     let body = if s.settings_open {
         settings(s, &m)
     } else {
@@ -84,22 +89,34 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(keyboard(s, &m))
             .child(mouse(s, &m))
     };
+    let titlebar = el().key("titlebar").w_full().h(TITLEBAR_H).window_drag();
     col()
         .key("root")
         .w_full()
         .h_full()
         .fill(m.bg)
-        .padding(28.0)
-        .gap(24.0)
-        .child(header(&s.snapshot, &m))
-        .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
-        .child(footer(s, &m))
+        .child(titlebar)
+        .child(
+            col()
+                .key("content")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(28.0)
+                .pt(4.0)
+                .pb(28.0)
+                .gap(24.0)
+                .child(header(&s.snapshot, &m))
+                .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
+                .child(footer(s, &m)),
+        )
 }
 
 fn header(snap: &Snapshot, m: &Mono) -> El {
     row()
         .key("header")
         .w_full()
+        .window_drag()
         .items_center()
         .gap(36.0)
         .child(

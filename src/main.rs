@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
-use rune::{App, AppHandle, AppSpec, TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::stats::Shared;
 use crate::store::{Config, Store};
@@ -121,7 +121,8 @@ fn main() {
         scenes: &[("lit", view::scene_lit), ("settings", view::scene_settings), ("error", view::scene_error)],
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
-    });
+    })
+    .titlebar(Titlebar::new(view::TITLEBAR_H));
     let handle = app.handle();
 
     let (command_tx, command_rx) = mpsc::channel();
