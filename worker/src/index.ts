@@ -16,7 +16,7 @@ import {
 	purgeExpiredCodes,
 } from "./appconnect.ts";
 import { handleIngest } from "./ingest.ts";
-import { handleMe } from "./me.ts";
+import { handleMe, handleRevokeSelf } from "./me.ts";
 import {
 	PROFILE_MESSAGES,
 	PUBLIC_PATH,
@@ -50,6 +50,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (pathname === "/v1/me") {
 		if (method !== "GET") return json({ error: "method not allowed" }, 405);
 		return handleMe(request);
+	}
+	if (pathname === "/v1/token/revoke") {
+		if (method !== "POST") return json({ error: "method not allowed" }, 405);
+		return handleRevokeSelf(request);
 	}
 	if (pathname === "/app/token") {
 		if (method !== "POST") return json({ error: "method not allowed" }, 405);

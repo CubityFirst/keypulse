@@ -688,7 +688,7 @@ describe("public profiles", () => {
 	});
 });
 
-describe("GET /v1/me", () => {
+describe("GET /v1/me and POST /v1/token/revoke", () => {
 	async function userWithToken(
 		sub: string,
 		fields: { name?: string; email?: string; picture?: string | null },
@@ -758,5 +758,41 @@ describe("GET /v1/me", () => {
 		expect(((await (await me(t1)).json()) as { picture: unknown }).picture).toBeNull();
 		const t2 = await userWithToken("me-data", { name: "D", picture: "data:image/png;base64,AAAA" });
 		expect(((await (await me(t2)).json()) as { picture: unknown }).picture).toBeNull();
+	});
+
+	const revoke = (token?: string) =>
+		exports.default.fetch(`${ORIGIN}/v1/token/revoke`, {
+			method: "POST",
+			headers: token ? { Authorization: `Bearer ${token}` } : {},
+		});
+
+	it("revokes only the token presented, once", async () => {
+		const t = await userWithToken("me-signout", { name: "S" });
+		const other = `kp_me_${crypto.randomUUID()}`;
+		await env.DB.prepare(
+			"INSERT INTO upload_tokens (id, user_sub, label, token_hash, hint, created_at) VALUES (?, 'me-signout', 'Desktop', ?, 'yyyy', 0)",
+		)
+			.bind(crypto.randomUUID(), await sha256(other))
+			.run();
+
+		const res = await revoke(t);
+		expect(res.status).toBe(204);
+		expect(res.headers.get("Cache-Control")).toBe("no-store");
+		expect(await res.text()).toBe("");
+		expect((await me(t)).status).toBe(401);
+		expect((await me(other)).status).toBe(200);
+
+		const again = await revoke(t);
+		expect(again.status).toBe(401);
+		expect(again.headers.get("Cache-Control")).toBe("no-store");
+		expect(again.headers.get("WWW-Authenticate")).toBe('Bearer realm="keypulse"');
+	});
+
+	it("rejects missing and unknown tokens and other methods", async () => {
+		expect((await revoke()).status).toBe(401);
+		expect((await revoke("kp_nope")).status).toBe(401);
+		expect((await revoke("not-a-kp-token")).status).toBe(401);
+		const get = await exports.default.fetch(`${ORIGIN}/v1/token/revoke`);
+		expect(get.status).toBe(405);
 	});
 });

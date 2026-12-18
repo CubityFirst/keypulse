@@ -1,22 +1,38 @@
-// GET /v1/me: "whose upload token is this?" for the desktop app's account badge.
+// Token-authenticated endpoints for the desktop app:
+// GET /v1/me ("whose upload token is this?") and POST /v1/token/revoke (sign out).
 
 import { env } from "cloudflare:workers";
 import { identity } from "./auth.ts";
-import { authenticate } from "./ingest.ts";
-import { httpsOrNull, json } from "./util.ts";
+import { TOKEN_PREFIX, authenticate } from "./ingest.ts";
+import { httpsOrNull, json, sha256 } from "./util.ts";
+
+const unauthorized = () =>
+	new Response(JSON.stringify({ error: "invalid or revoked upload token" }), {
+		status: 401,
+		headers: {
+			"Content-Type": "application/json",
+			"Cache-Control": "no-store",
+			"WWW-Authenticate": 'Bearer realm="keypulse"',
+		},
+	});
+
+/** Revokes the token presented, so signing out of the app kills it server-side too. */
+export async function handleRevokeSelf(request: Request): Promise<Response> {
+	const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("Authorization") ?? "");
+	if (!match || !match[1].startsWith(TOKEN_PREFIX)) return unauthorized();
+	// One conditional UPDATE, so a token already revoked (or revoked concurrently) gets 401.
+	const res = await env.DB.prepare(
+		"UPDATE upload_tokens SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL",
+	)
+		.bind(Date.now(), await sha256(match[1]))
+		.run();
+	if (res.meta.changes !== 1) return unauthorized();
+	return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+}
 
 export async function handleMe(request: Request): Promise<Response> {
 	const auth = await authenticate(request);
-	if (!auth) {
-		return new Response(JSON.stringify({ error: "invalid or revoked upload token" }), {
-			status: 401,
-			headers: {
-				"Content-Type": "application/json",
-				"Cache-Control": "no-store",
-				"WWW-Authenticate": 'Bearer realm="keypulse"',
-			},
-		});
-	}
+	if (!auth) return unauthorized();
 	const row = await env.DB.prepare(
 		`SELECT u.name, u.email, u.picture, t.label FROM upload_tokens t JOIN users u ON u.sub = t.user_sub
 		 WHERE t.id = ?`,
