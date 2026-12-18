@@ -1,6 +1,6 @@
 //! The window: lifetime stats, a keyboard and mouse shaded by how much each key was used over a
 //! picked range of days and glowing as they're pressed, click and hover heatmaps of every
-//! display, the words page (Advanced Tracking), the push status, and settings. Under `rune dev`,
+//! display, the words page (Advanced Tracking), the keys typed in each app, the push status, and settings. Under `rune dev`,
 //! function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
@@ -58,6 +58,8 @@ pub enum Page {
     Hover,
     /// Advanced Tracking: the words, phrases and sentences you type most.
     Words,
+    /// How many keys were pressed in each app, over a range of days (app tracking).
+    Apps,
 }
 
 /// The app draws its own titlebar (`App::titlebar`): a band in the window's own colour that
@@ -147,6 +149,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Keys => keys_page(s, &m),
         Page::Clicks | Page::Hover => heatmap(s, &m),
         Page::Words => words_page(s, &m),
+        Page::Apps => apps_page(s, &m),
     };
     let titlebar = row()
         .key("titlebar")
@@ -217,6 +220,7 @@ fn tabs(s: &State, m: &Mono) -> El {
         .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
         .child(page_tab(Page::Hover, "tab/hover", "Hover"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
+        .child(page_tab(Page::Apps, "tab/apps", "Apps"))
 }
 
 /// A tab-sized button showing only `glyph`, for leaving or entering settings from the tab strip.
@@ -814,6 +818,8 @@ pub enum Danger {
     Hover,
     /// Advanced Tracking's words, phrases and sentences.
     Words,
+    /// The keys per app behind the Apps page.
+    Apps,
 }
 
 impl Danger {
@@ -823,6 +829,7 @@ impl Danger {
             Danger::Clicks => "settings/danger/clicks",
             Danger::Hover => "settings/danger/hover",
             Danger::Words => "settings/danger/words",
+            Danger::Apps => "settings/danger/apps",
         }
     }
 
@@ -832,6 +839,7 @@ impl Danger {
             Danger::Clicks => "Click heatmap",
             Danger::Hover => "Hover heatmap",
             Danger::Words => "Word data",
+            Danger::Apps => "App history",
         }
     }
 
@@ -841,6 +849,7 @@ impl Danger {
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
+            Danger::Apps => "Forgets the keys per app on the Apps page.",
         }
     }
 
@@ -849,6 +858,7 @@ impl Danger {
             Danger::Totals => "Reset totals",
             Danger::Clicks | Danger::Hover => "Clear heatmap",
             Danger::Words => "Clear word data",
+            Danger::Apps => "Clear app history",
         }
     }
 
@@ -858,6 +868,7 @@ impl Danger {
             Danger::Clicks => "Click heatmap cleared.",
             Danger::Hover => "Hover heatmap cleared.",
             Danger::Words => "Word data cleared.",
+            Danger::Apps => "App history cleared.",
         }
     }
 }
@@ -865,7 +876,7 @@ impl Danger {
 /// Clearing local data, one kind at a time. Each button asks once before it clears.
 fn danger_tab(s: &State, m: &Mono) -> El {
     let mut rows = col().w_full().gap(8.0);
-    for danger in [Danger::Totals, Danger::Clicks, Danger::Hover, Danger::Words] {
+    for danger in [Danger::Totals, Danger::Clicks, Danger::Hover, Danger::Words, Danger::Apps] {
         rows = rows.child(danger_row(danger, s, m));
     }
     panel("settings/danger", "Danger zone").child(rows).child(
@@ -918,6 +929,11 @@ fn clear(s: &mut State, danger: Danger) {
             s.send_words(words::Command::Clear);
             s.words = WordView::default();
             s.word_pick = None;
+        }
+        Danger::Apps => {
+            s.send(Command::ClearAppHistory);
+            s.days.apps_past = Arc::default();
+            s.days.apps_current = Default::default();
         }
     }
     s.settings_message = Some(danger.done().into());
@@ -1110,7 +1126,7 @@ fn apps_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Track which apps you type in").font(LABEL).color(m.text))
                 .child(
-                    text("Uploads how many keys you press in each app, by program name (code.exe). Only you see it on the site.")
+                    text("Counts the keys you press in each app (code.exe) for the Apps page, and uploads them. Only you see them on the site.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -1209,6 +1225,131 @@ fn words_page(s: &State, m: &Mono) -> El {
                 .child(phrases(w, m)),
         )
         .child(text(words_caption(w)).key("words/caption").font(SMALL).color(m.dim))
+}
+
+/// The Apps page: the keys pressed in each app over the picked range of days, busiest first,
+/// with the range picker under them. Explains app tracking while it's off and nothing was kept.
+fn apps_page(s: &State, m: &Mono) -> El {
+    if !s.config.track_apps && !s.days.has_apps() {
+        return col()
+            .key("apps/off")
+            .w(560.0)
+            .gap(12.0)
+            .items_center()
+            .child(text("App tracking is off").font(STAT).color(m.text))
+            .child(
+                text(
+                    "Turn it on to see which programs you type in most. keypulse counts the keys you press in each app, by \
+                     program name, never which keys. The counts also upload, and only you can see them on the site.",
+                )
+                .font(BODY)
+                .color(m.dim)
+                .wrap(),
+            )
+            .child(button("apps/turn-on", "Turn on app tracking", m, |s: &mut State| s.set_track_apps(true)));
+    }
+    let apps = picked_span(s).map(|span| s.days.apps(span)).unwrap_or_default();
+    let list = if apps.is_empty() {
+        let (title, detail) = if s.days.has_apps() {
+            ("Nothing typed in an app on these days", "Pick another range, or type something.")
+        } else {
+            ("Listening…", "Apps show up here as you type in them.")
+        };
+        col()
+            .key("apps/empty")
+            .h(APPS_LIST_H)
+            .gap(8.0)
+            .center()
+            .child(text(title).font(STAT).color(m.text))
+            .child(text(detail).font(BODY).color(m.dim))
+    } else {
+        app_list(&apps, s.config.track_apps, m)
+    };
+    col().key("apps-page").gap(14.0).items_center().child(list).child(range_bar(s, m))
+}
+
+/// The most apps listed by name; the rest share one "N more apps" row.
+const APP_ROWS: usize = 10;
+const APP_ROW_H: f32 = 20.0;
+/// Tall enough for every row and the heading, so the range picker stays put.
+const APPS_LIST_H: f32 = (APP_ROWS + 1) as f32 * (APP_ROW_H + 1.0) + 16.0;
+
+fn app_list(apps: &[(String, u64)], tracking: bool, m: &Mono) -> El {
+    let total: u64 = apps.iter().map(|(_, n)| n).sum::<u64>().max(1);
+    let mut shown: Vec<(String, Option<&str>, u64)> = apps.iter().take(APP_ROWS).map(|(app, n)| (app_label(app), Some(app.as_str()), *n)).collect();
+    let rest = &apps[apps.len().min(APP_ROWS)..];
+    if !rest.is_empty() {
+        let n = rest.len();
+        shown.push((format!("{n} more app{}", if n == 1 { "" } else { "s" }), None, rest.iter().map(|(_, n)| n).sum()));
+    }
+    let most = shown.iter().map(|(_, _, n)| *n).max().unwrap_or(1).max(1);
+    let summary = format!("{} keys in {} app{}", group(total), apps.len(), if apps.len() == 1 { "" } else { "s" });
+    let summary = if tracking { summary } else { format!("{summary} · app tracking is off") };
+    let mut list = col()
+        .key("apps/list")
+        .role("list")
+        .label("Keys per app")
+        .w(760.0)
+        .h(APPS_LIST_H)
+        .gap(1.0)
+        .child(row().h(15.0).px(6.0).items_center().child(heading("APPS YOU TYPE IN", m)).child(el().grow(1.0)).child(text(summary).key("apps/summary").font(SMALL).color(m.dim)));
+    for (i, (label, app, n)) in shown.into_iter().enumerate() {
+        let share = n as f64 / total as f64 * 100.0;
+        let share = if share < 0.1 { format!("{share:.2}%") } else { format!("{share:.1}%") };
+        let help = match app {
+            Some(app) if app != label => format!("{label}: {} keys, {share} · {app}", group(n)),
+            _ => format!("{label}: {} keys, {share}", group(n)),
+        };
+        list = list.child(
+            row()
+                .key(format!("apps/row/{i}"))
+                .role("listitem")
+                .label(help.clone())
+                .help(help)
+                .w_full()
+                .h(APP_ROW_H)
+                .px(6.0)
+                .gap(16.0)
+                .items_center()
+                .radius(5.0)
+                .hover_fill(m.key_hover)
+                .child(text(label).font(LABEL).color(if app.is_some() { m.text } else { m.dim }).w(200.0).truncate())
+                .child(bar(440.0, n as f32 / most as f32, m))
+                .child(el().grow(1.0))
+                .child(text(group(n)).font(SMALL.mono()).color(m.label)),
+        );
+    }
+    list
+}
+
+/// A friendlier name for well-known programs, else the program name without `.exe`. The same
+/// names as the site's.
+fn app_label(app: &str) -> String {
+    let known = match app {
+        "applicationframehost.exe" => "Store app",
+        "brave.exe" => "Brave",
+        "chrome.exe" => "Chrome",
+        "code.exe" => "VS Code",
+        "cursor.exe" => "Cursor",
+        "devenv.exe" => "Visual Studio",
+        "discord.exe" => "Discord",
+        "excel.exe" => "Excel",
+        "explorer.exe" => "File Explorer",
+        "firefox.exe" => "Firefox",
+        "idea64.exe" => "IntelliJ IDEA",
+        "ms-teams.exe" => "Teams",
+        "msedge.exe" => "Edge",
+        "notepad.exe" => "Notepad",
+        "obsidian.exe" => "Obsidian",
+        "olk.exe" | "outlook.exe" => "Outlook",
+        "powerpnt.exe" => "PowerPoint",
+        "slack.exe" => "Slack",
+        "windowsterminal.exe" => "Windows Terminal",
+        "winword.exe" => "Word",
+        "unknown" => "Unknown",
+        _ => return app.strip_suffix(".exe").unwrap_or(app).to_owned(),
+    };
+    known.to_owned()
 }
 
 const ROW_H: f32 = 20.0;
@@ -1734,6 +1875,19 @@ pub fn scene_words(s: &mut State) {
     s.words = WordView::demo();
 }
 
+pub fn scene_apps(s: &mut State) {
+    scene_lit(s);
+    s.config.track_apps = true;
+    s.page = Page::Apps;
+    s.range = Range::Month;
+}
+
+pub fn scene_apps_off(s: &mut State) {
+    scene_lit(s);
+    s.days = DaysView { apps_past: Arc::default(), apps_current: Default::default(), ..s.days.clone() };
+    s.page = Page::Apps;
+}
+
 pub fn scene_words_off(s: &mut State) {
     scene_lit(s);
     s.page = Page::Words;
@@ -1820,6 +1974,59 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn apps_tab_offers_to_turn_tracking_on() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "tab/apps");
+        assert_eq!(rt.state.page, Page::Apps);
+        assert!(rt.find("apps/off").is_some());
+        press(&mut rt, "apps/turn-on");
+        assert!(rt.state.config.track_apps);
+        assert!(rt.state.shared.track_apps.load(Ordering::Relaxed));
+        assert!(rt.find("apps/empty").is_some(), "listening until something is typed");
+    }
+
+    #[test]
+    fn apps_page_lists_the_busiest_apps_over_the_picked_range() {
+        let mut rt = runtime();
+        let today = history::from_civil(2026, 12, 18);
+        let apps = |list: &[(&str, u64)]| list.iter().map(|&(a, n)| (a.to_owned(), n)).collect::<history::AppCounts>();
+        let mut past = std::collections::BTreeMap::new();
+        past.insert(today - 1, apps(&[("discord.exe", 50), ("factorio.exe", 20)]));
+        past.insert(today - 20, (0..14).map(|i| (format!("app{i:02}.exe"), 1)).collect());
+        rt.state.days = DaysView { today, apps_past: Arc::new(past), apps_current: apps(&[("code.exe", 5)]), ..DaysView::default() };
+        rt.state.config.track_apps = true;
+        rt.state.page = Page::Apps;
+        rt.state.range = Range::Today;
+        rt.frame(0.0);
+        assert!(rt.find("apps/row/0").is_some());
+        assert!(rt.find("apps/row/1").is_none(), "only today's app");
+
+        press(&mut rt, "range/month");
+        // 16 apps: the 10 busiest by name, the other 6 in one row.
+        assert!(rt.find("apps/row/10").is_some());
+        assert!(rt.find("apps/row/11").is_none());
+
+        press(&mut rt, "range/yesterday");
+        assert!(rt.find("apps/row/1").is_some() && rt.find("apps/row/2").is_none());
+        assert_eq!(app_label("discord.exe"), "Discord");
+        assert_eq!(app_label("factorio.exe"), "factorio");
+
+        // Turning tracking off keeps what was kept; the Danger zone clears it.
+        rt.update(|s, _| s.config.track_apps = false);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("apps/row/0").is_some());
+        assert!(rt.find("apps/off").is_none());
+        rt.update(|s, _| s.open_settings(SettingsTab::Danger));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "settings/danger/apps");
+        press(&mut rt, "settings/danger/apps");
+        assert!(!rt.state.days.has_apps());
+        press(&mut rt, "settings/back");
+        assert!(rt.find("apps/off").is_some());
     }
 
     #[test]

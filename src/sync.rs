@@ -2,7 +2,8 @@
 //! interval is reached, uploads them to the Worker with retries, saves state, and feeds the
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
 //! With app tracking on, it also resolves the hook's per-window counts to app names. It also
-//! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap.
+//! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap and
+//! the Apps page.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +51,8 @@ pub enum Command {
     /// Zero the lifetime totals. Pending counts are sealed into a batch first, so they're still
     /// uploaded.
     ResetTotals,
+    /// Forget the keys per app kept for the Apps page. Uploads are untouched.
+    ClearAppHistory,
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -237,6 +240,11 @@ impl Engine {
                     self.save();
                 }
                 Ok(Command::ResetTotals) => self.reset_totals(),
+                Ok(Command::ClearAppHistory) => {
+                    self.collect_apps(); // so what came before the press is cleared with it
+                    self.days.clear_apps();
+                    self.save();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.collect_heat();
@@ -333,17 +341,23 @@ impl Engine {
         self.handle.update(move |s, _| s.heat = view);
     }
 
-    /// Turns the hook's per-window counts into per-app counts on the pending batch. Runs every
-    /// tick, so the windows are almost always still open when they're resolved.
+    /// Turns the hook's per-window counts into per-app counts on the pending batch, and on
+    /// today for the Apps page. Runs every tick, so the windows are almost always still open
+    /// when they're resolved.
     fn collect_apps(&mut self) {
         let windows = self.shared.windows.drain();
         if windows.is_empty() || !self.config.track_apps {
             return;
         }
+        let mut apps = history::AppCounts::new();
         for (window, n) in windows {
             let app = input::window_app(window).unwrap_or_else(|| "unknown".into());
-            *self.saved.pending_apps.entry(app).or_default() += n;
+            *apps.entry(app).or_default() += n;
         }
+        for (app, &n) in &apps {
+            *self.saved.pending_apps.entry(app.clone()).or_default() += n;
+        }
+        self.days.credit_apps(&apps, history::today());
         self.dirty = true;
     }
 
