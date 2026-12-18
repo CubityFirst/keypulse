@@ -5,6 +5,10 @@
 //! ([`DayLog::credit`]), so counts land on the day they happened even when a batch spans
 //! midnight. Days are saved in `days.json` and never uploaded. Day-by-day counts start the first
 //! time this version runs; "All time" uses the lifetime totals, which go back further.
+//!
+//! With app tracking on, the keys pressed in each app are kept per day too
+//! ([`DayLog::credit_apps`]), for the Apps page. They start the first time a version with that
+//! page runs; older days are only on the site.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,6 +19,9 @@ use crate::stats::Tally;
 
 /// Days since 1970-01-01.
 pub type Day = i64;
+
+/// Keys pressed per app, by executable name (`code.exe`).
+pub type AppCounts = BTreeMap<String, u64>;
 
 /// Which days the keyboard heatmap covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,11 +66,14 @@ impl Range {
     }
 }
 
-/// The contents of `days.json`: one tally per day, keyed `YYYY-MM-DD`.
+/// The contents of `days.json`: one tally per day, and the keys pressed per app each day,
+/// both keyed `YYYY-MM-DD`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaysSaved {
     pub days: BTreeMap<String, Tally>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub apps: BTreeMap<String, AppCounts>,
 }
 
 /// Every day's counts, owned by the sync thread.
@@ -73,6 +83,10 @@ pub struct DayLog {
     past: Arc<BTreeMap<Day, Tally>>,
     today: Day,
     current: Tally,
+    /// Keys per app on every day but `today`, shared like `past`.
+    apps_past: Arc<BTreeMap<Day, AppCounts>>,
+    /// Keys per app today.
+    apps_current: AppCounts,
     /// How much of the pending counters has already been credited. The counters only grow
     /// until a batch is sealed, which resets them and this.
     mark: Tally,
@@ -84,7 +98,9 @@ impl DayLog {
     pub fn new(saved: DaysSaved, pending: Tally, today: Day) -> Self {
         let mut past: BTreeMap<Day, Tally> = saved.days.into_iter().filter_map(|(day, tally)| Some((parse(&day)?, tally))).collect();
         let current = past.remove(&today).unwrap_or_default();
-        Self { past: Arc::new(past), today, current, mark: pending, unsaved: false }
+        let mut apps_past: BTreeMap<Day, AppCounts> = saved.apps.into_iter().filter_map(|(day, apps)| Some((parse(&day)?, apps))).collect();
+        let apps_current = apps_past.remove(&today).unwrap_or_default();
+        Self { past: Arc::new(past), today, current, apps_past: Arc::new(apps_past), apps_current, mark: pending, unsaved: false }
     }
 
     /// Credits what the counters gained since the last call to `today`. `pending` is the
@@ -102,29 +118,60 @@ impl DayLog {
         self.mark = Tally::default();
     }
 
-    fn add(&mut self, gained: &Tally, today: Day) {
-        if today != self.today {
-            let done = std::mem::take(&mut self.current);
-            let past = Arc::make_mut(&mut self.past);
-            if !nothing(&done) {
-                past.entry(self.today).or_default().add(&done);
-            }
-            // A clock set back lands on a day already counted: carry on from it.
-            self.current = past.remove(&today).unwrap_or_default();
-            self.today = today;
+    /// Credits keys pressed in each app to `today`.
+    pub fn credit_apps(&mut self, apps: &AppCounts, today: Day) {
+        self.roll(today);
+        for (app, &n) in apps.iter().filter(|(_, n)| **n > 0) {
+            *self.apps_current.entry(app.clone()).or_default() += n;
             self.unsaved = true;
         }
+    }
+
+    fn add(&mut self, gained: &Tally, today: Day) {
+        self.roll(today);
         if !nothing(gained) {
             self.current.add(gained);
             self.unsaved = true;
         }
     }
 
+    /// Files the current day away when `today` is a different one.
+    fn roll(&mut self, today: Day) {
+        if today == self.today {
+            return;
+        }
+        let done = std::mem::take(&mut self.current);
+        let past = Arc::make_mut(&mut self.past);
+        if !nothing(&done) {
+            past.entry(self.today).or_default().add(&done);
+        }
+        // A clock set back lands on a day already counted: carry on from it.
+        self.current = past.remove(&today).unwrap_or_default();
+        let done = std::mem::take(&mut self.apps_current);
+        let apps_past = Arc::make_mut(&mut self.apps_past);
+        if !done.is_empty() {
+            let day = apps_past.entry(self.today).or_default();
+            for (app, n) in done {
+                *day.entry(app).or_default() += n;
+            }
+        }
+        self.apps_current = apps_past.remove(&today).unwrap_or_default();
+        self.today = today;
+        self.unsaved = true;
+    }
+
     /// Forgets every day's counts (resetting the lifetime totals). Call after sealing, so the
-    /// counters start from zero too.
+    /// counters start from zero too. The keys per app are kept; [`DayLog::clear_apps`] forgets them.
     pub fn clear(&mut self) {
         self.past = Arc::default();
         self.current = Tally::default();
+        self.unsaved = true;
+    }
+
+    /// Forgets every day's keys per app.
+    pub fn clear_apps(&mut self) {
+        self.apps_past = Arc::default();
+        self.apps_current = AppCounts::default();
         self.unsaved = true;
     }
 
@@ -138,12 +185,23 @@ impl DayLog {
         if !nothing(&self.current) {
             days.insert(format(self.today), self.current.clone());
         }
-        DaysSaved { days }
+        let mut apps: BTreeMap<String, AppCounts> = self.apps_past.iter().map(|(&day, apps)| (format(day), apps.clone())).collect();
+        if !self.apps_current.is_empty() {
+            apps.insert(format(self.today), self.apps_current.clone());
+        }
+        DaysSaved { days, apps }
     }
 
     /// What the window needs; `lifetime` is every count ever, pending ones included.
     pub fn view(&self, lifetime: Tally) -> DaysView {
-        DaysView { past: self.past.clone(), today: self.today, current: self.current.clone(), lifetime }
+        DaysView {
+            past: self.past.clone(),
+            today: self.today,
+            current: self.current.clone(),
+            lifetime,
+            apps_past: self.apps_past.clone(),
+            apps_current: self.apps_current.clone(),
+        }
     }
 }
 
@@ -161,11 +219,19 @@ pub struct DaysView {
     /// Today's counts so far.
     pub current: Tally,
     pub lifetime: Tally,
+    /// Keys per app on every day but today, and today so far.
+    pub apps_past: Arc<BTreeMap<Day, AppCounts>>,
+    pub apps_current: AppCounts,
 }
 
 impl PartialEq for DaysView {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.past, &other.past) && self.today == other.today && self.current == other.current && self.lifetime == other.lifetime
+        Arc::ptr_eq(&self.past, &other.past)
+            && self.today == other.today
+            && self.current == other.current
+            && self.lifetime == other.lifetime
+            && Arc::ptr_eq(&self.apps_past, &other.apps_past)
+            && self.apps_current == other.apps_current
     }
 }
 
@@ -181,6 +247,27 @@ impl DaysView {
             sum.add(&self.current);
         }
         sum
+    }
+
+    /// Keys pressed per app in `span` (first and last day), or on every day kept with `None`,
+    /// busiest first; ties go alphabetically.
+    pub fn apps(&self, span: Option<(Day, Day)>) -> Vec<(String, u64)> {
+        let (first, last) = span.unwrap_or((Day::MIN, Day::MAX));
+        let mut sum = AppCounts::new();
+        let today = (first..=last).contains(&self.today).then_some(&self.apps_current);
+        for apps in self.apps_past.range(first..=last).map(|(_, a)| a).chain(today) {
+            for (app, &n) in apps {
+                *sum.entry(app.clone()).or_default() += n;
+            }
+        }
+        let mut apps: Vec<(String, u64)> = sum.into_iter().filter(|(_, n)| *n > 0).collect();
+        apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        apps
+    }
+
+    /// Whether any app's keys were ever kept.
+    pub fn has_apps(&self) -> bool {
+        !self.apps_current.is_empty() || !self.apps_past.is_empty()
     }
 
     /// Made-up days of typing, for headless renders (`--scene lit`).
@@ -214,7 +301,14 @@ impl DaysView {
         let past: BTreeMap<Day, Tally> = (1..40).map(|ago| (today - ago, day_tally(3 + (ago as u64 * 7) % 11))).collect();
         let mut lifetime = day_tally(600);
         past.values().for_each(|t| lifetime.add(t));
-        Self { past: Arc::new(past), today, current: day_tally(4), lifetime }
+        let app_weights: &[(&str, u64)] = &[
+            ("code.exe", 520), ("discord.exe", 260), ("firefox.exe", 140), ("windowsterminal.exe", 90), ("slack.exe", 60),
+            ("obsidian.exe", 34), ("winword.exe", 18), ("notepad.exe", 9), ("explorer.exe", 5), ("keypulse.exe", 3),
+            ("chrome.exe", 2), ("javaw.exe", 1),
+        ];
+        let day_apps = |scale: u64| -> AppCounts { app_weights.iter().map(|&(app, w)| (app.to_owned(), w * scale)).collect() };
+        let apps_past: BTreeMap<Day, AppCounts> = (1..40).map(|ago| (today - ago, day_apps(3 + (ago as u64 * 7) % 11))).collect();
+        Self { past: Arc::new(past), today, current: day_tally(4), lifetime, apps_past: Arc::new(apps_past), apps_current: day_apps(4) }
     }
 }
 
@@ -376,7 +470,55 @@ mod tests {
         log.credit(&torn, 0);
         assert_eq!(log.view(Tally::default()).current.keys["KeyA"], 1);
 
-        let junk = DaysSaved { days: [("not a day".to_owned(), keys("KeyA", 1))].into() };
+        let junk = DaysSaved { days: [("not a day".to_owned(), keys("KeyA", 1))].into(), ..DaysSaved::default() };
         assert!(DayLog::new(junk, Tally::default(), 0).view(Tally::default()).past.is_empty());
+    }
+
+    fn apps(list: &[(&str, u64)]) -> AppCounts {
+        list.iter().map(|&(app, n)| (app.to_owned(), n)).collect()
+    }
+
+    #[test]
+    fn keys_per_app_land_on_their_day_and_add_up_over_a_range() {
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 10);
+        log.credit_apps(&apps(&[("code.exe", 5), ("firefox.exe", 2)]), 10);
+        log.credit_apps(&apps(&[("code.exe", 1), ("idle.exe", 0)]), 10);
+        assert!(log.take_unsaved());
+        // Midnight, by way of the keyboard counts: today's apps are filed under yesterday.
+        log.credit(&keys("KeyA", 1), 11);
+        log.credit_apps(&apps(&[("firefox.exe", 7)]), 11);
+
+        let view = log.view(Tally::default());
+        assert!(view.has_apps());
+        assert_eq!(view.apps(Some((10, 10))), [("code.exe".to_owned(), 6), ("firefox.exe".to_owned(), 2)]);
+        assert_eq!(view.apps(Some((11, 11))), [("firefox.exe".to_owned(), 7)]);
+        assert_eq!(view.apps(Range::Week.span(11, (0, 0))), [("firefox.exe".to_owned(), 9), ("code.exe".to_owned(), 6)]);
+        assert_eq!(view.apps(None), view.apps(Range::Week.span(11, (0, 0))), "all time is every day kept");
+        assert!(view.apps(Some((1, 5))).is_empty());
+
+        // Saved and restored as they were.
+        let json = serde_json::to_string(&log.to_saved()).unwrap();
+        let restored = DayLog::new(serde_json::from_str(&json).unwrap(), Tally::default(), 11).view(Tally::default());
+        assert_eq!(restored.apps(None), view.apps(None));
+        assert_eq!(restored.apps_current, apps(&[("firefox.exe", 7)]));
+
+        // Resetting the totals keeps them; clearing them keeps the keyboard's days.
+        log.clear();
+        assert!(log.view(Tally::default()).has_apps());
+        log.credit(&keys("KeyA", 4), 11);
+        log.clear_apps();
+        let view = log.view(Tally::default());
+        assert!(!view.has_apps() && view.apps(None).is_empty());
+        assert_eq!(view.current.keys["KeyA"], 3);
+        assert!(log.to_saved().apps.is_empty());
+        assert!(!serde_json::to_string(&log.to_saved()).unwrap().contains("apps"), "no apps field when none are kept");
+    }
+
+    #[test]
+    fn days_saved_before_apps_were_kept_still_load() {
+        let saved: DaysSaved = serde_json::from_str(r#"{"days":{"1970-01-11":{"keys_total":1,"keys":{"KeyA":1}}}}"#).unwrap();
+        let view = DayLog::new(saved, Tally::default(), 11).view(Tally::default());
+        assert_eq!(view.past[&10].keys["KeyA"], 1);
+        assert!(!view.has_apps());
     }
 }

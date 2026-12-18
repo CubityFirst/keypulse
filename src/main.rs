@@ -266,6 +266,8 @@ fn main() {
             ("error", view::scene_error),
             ("words", view::scene_words),
             ("words-off", view::scene_words_off),
+            ("apps", view::scene_apps),
+            ("apps-off", view::scene_apps_off),
             ("clicks", view::scene_clicks),
             ("hover", view::scene_hover),
             ("setup", view::scene_setup),
