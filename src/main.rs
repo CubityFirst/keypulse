@@ -2,6 +2,9 @@
 //! the window is open, and pushes the counts to a Cloudflare Worker every 50,000 keypresses or
 //! every 6 hours (both configurable).
 //!
+//! With Advanced Tracking turned on in Settings, it also counts the words, phrases and
+//! sentences you type, which stay on this computer ([`words`]).
+//!
 //! Closing the window keeps counting in the tray; quit from the tray menu.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -14,8 +17,10 @@ mod stats;
 mod store;
 mod sync;
 mod view;
+mod words;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
@@ -24,6 +29,8 @@ use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIco
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
+use crate::view::Page;
+use crate::words::WordView;
 
 pub const APP_ID: &str = "app.keypulse";
 pub const WINDOW_SIZE: (f32, f32) = (1100.0, 460.0);
@@ -33,14 +40,24 @@ pub struct State {
     pub snapshot: Snapshot,
     /// Channel to the sync thread; `None` in headless runs.
     pub commands: Option<Sender<Command>>,
+    /// Channel to the words thread; `None` in headless runs.
+    pub word_commands: Option<Sender<words::Command>>,
     pub config: Config,
     pub has_token: bool,
+    /// The keyboard, or the Words page.
+    pub page: Page,
+    /// What Advanced Tracking has counted.
+    pub words: WordView,
+    /// The top word the word map follows; the most-typed one when unset or no longer listed.
+    pub word_pick: Option<String>,
     pub settings_open: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
     /// Whether this copy runs from the install folder.
     pub installed: bool,
     pub start_with_windows: rune::LoginItemStatus,
+    /// "Clear word data" was pressed once; the next press clears it.
+    pub confirm_clear_words: bool,
     pub settings_message: Option<String>,
     pub endpoint: TextEdit,
     pub token: TextEdit,
@@ -55,12 +72,17 @@ impl State {
             shared,
             snapshot,
             commands,
+            word_commands: None,
             config: Config::default(),
             has_token: false,
+            page: Page::default(),
+            words: WordView::default(),
+            word_pick: None,
             settings_open: false,
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
+            confirm_clear_words: false,
             settings_message: None,
             endpoint: TextEdit::new(""),
             token: TextEdit::new(""),
@@ -86,6 +108,25 @@ impl State {
         if let Some(tx) = &self.commands {
             let _ = tx.send(command);
         }
+    }
+
+    pub fn send_words(&self, command: words::Command) {
+        if let Some(tx) = &self.word_commands {
+            let _ = tx.send(command);
+        }
+    }
+
+    /// Turns Advanced Tracking on or off straight away, and saves that setting alone.
+    pub fn set_advanced(&mut self, on: bool) {
+        self.config.advanced_tracking = on;
+        {
+            let _switch = self.shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // On/off first, then the generation: the hook reads them in the opposite order
+            // (`Input::text_generation`), so it never pairs a new generation with an old state.
+            self.shared.advanced.store(on, std::sync::atomic::Ordering::SeqCst);
+            self.shared.advanced_toggles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None });
     }
 }
 
@@ -121,6 +162,7 @@ fn main() {
     let saved = store.load_saved();
     let shared = Arc::new(Shared::default());
     shared.counters.restore(&saved.pending);
+    shared.advanced.store(config.advanced_tracking, Relaxed);
 
     let mut lifetime = saved.lifetime.clone();
     lifetime.add(&saved.pending);
@@ -136,7 +178,13 @@ fn main() {
     };
 
     let mut app = App::new(AppSpec::<State> {
-        scenes: &[("lit", view::scene_lit), ("settings", view::scene_settings), ("error", view::scene_error)],
+        scenes: &[
+            ("lit", view::scene_lit),
+            ("settings", view::scene_settings),
+            ("error", view::scene_error),
+            ("words", view::scene_words),
+            ("words-off", view::scene_words_off),
+        ],
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
     })
@@ -144,13 +192,16 @@ fn main() {
     let handle = app.handle();
 
     let (command_tx, command_rx) = mpsc::channel();
+    let (words_tx, words_rx) = mpsc::channel();
     let mut tray = None;
     if !headless {
-        let input_error = input::start(shared.clone()).err();
+        let (text_tx, text_rx) = mpsc::channel();
+        let input_error = input::start(shared.clone(), text_tx).err();
         if let Some(err) = &input_error {
             eprintln!("keypulse: {err}");
         }
         Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error);
+        words::spawn(shared.clone(), store.clone(), handle.clone(), text_rx, words_rx);
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {
             // Closing the window hides it; counting carries on until Quit in the tray.
@@ -163,19 +214,27 @@ fn main() {
     }
 
     let commands = (!headless).then(|| command_tx.clone());
+    let word_commands = (!headless).then(|| words_tx.clone());
     app.init(move || {
         let mut state = State::new(shared, config, snapshot, commands);
         state.installed = installed;
         state.setup = offer_install.then(install::Prompt::default);
         state.start_with_windows = install::start_with_windows();
+        state.word_commands = word_commands;
         state
     })
     .run();
 
     if !headless {
         let (done_tx, done_rx) = mpsc::channel();
-        if command_tx.send(Command::Shutdown(done_tx)).is_ok() {
+        let (words_done_tx, words_done_rx) = mpsc::channel();
+        let sync_saving = command_tx.send(Command::Shutdown(done_tx)).is_ok();
+        let words_saving = words_tx.send(words::Command::Shutdown(words_done_tx)).is_ok();
+        if sync_saving {
             let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        }
+        if words_saving {
+            let _ = words_done_rx.recv_timeout(Duration::from_secs(3));
         }
     }
     drop(tray);

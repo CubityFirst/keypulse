@@ -1,0 +1,210 @@
+//! Advanced Tracking on Windows: what the keyboard hook records about a key press, and reading
+//! it back as text on the words thread.
+//!
+//! The hook only captures cheap facts (virtual key, modifiers, keyboard layout, foreground
+//! process and focused control). The words thread turns them into characters with
+//! `ToUnicodeEx`, passing flag 4 so the call leaves the system's dead-key state alone and
+//! never disturbs what the app being typed into receives.
+
+#![allow(unsafe_code)]
+
+use windows_sys::Win32::Foundation::{CloseHandle, HWND};
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, ToUnicodeEx};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+};
+
+use super::{Stroke, TextEvent};
+use crate::words::Edit;
+
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0D;
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_MENU: u16 = 0x12;
+const VK_CAPITAL: u16 = 0x14;
+const VK_ESCAPE: u16 = 0x1B;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_LCONTROL: u16 = 0xA2;
+const VK_LMENU: u16 = 0xA4;
+const VK_PROCESSKEY: u16 = 0xE5;
+/// `ES_PASSWORD`: an edit control that shows bullets.
+const ES_PASSWORD: i32 = 0x20;
+/// `ToUnicodeEx` flag: don't change the keyboard state (Windows 10 1607 and later).
+const NO_STATE_CHANGE: u32 = 0x4;
+
+fn down(vk: u16) -> bool {
+    // SAFETY: GetAsyncKeyState takes any virtual-key code and only reads input state.
+    unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Called on the hook thread for each key press, so it must stay quick: a handful of
+/// non-blocking user32 calls.
+pub fn capture(info: &KBDLLHOOKSTRUCT) -> TextEvent {
+    // SAFETY: plain Win32 queries. `pid` and `gui` are live locals of the sizes the calls
+    // expect, and `gui.cbSize` is set as GetGUIThreadInfo requires.
+    let (pid, layout, focus) = unsafe {
+        let foreground = GetForegroundWindow();
+        let mut pid = 0u32;
+        let thread = GetWindowThreadProcessId(foreground, &mut pid);
+        let layout = GetKeyboardLayout(thread) as usize;
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let focus = if thread != 0 && GetGUIThreadInfo(thread, &mut gui) != 0 && !gui.hwndFocus.is_null() {
+            gui.hwndFocus
+        } else {
+            foreground
+        };
+        (pid, layout, focus as usize)
+    };
+    TextEvent::Key(Stroke {
+        vk: info.vkCode as u16,
+        scan: info.scanCode as u16,
+        extended: info.flags & LLKHF_EXTENDED != 0,
+        shift: down(VK_SHIFT),
+        ctrl: down(VK_CONTROL),
+        alt: down(VK_MENU),
+        win: down(VK_LWIN) || down(VK_RWIN),
+        layout,
+        pid,
+        focus,
+        time_ms: info.time,
+        generation: 0,
+    })
+}
+
+/// The characters a key press types on its keyboard layout, if any.
+fn chars(s: &Stroke) -> Option<String> {
+    let mut state = [0u8; 256];
+    for (on, keys) in [(s.shift, [VK_SHIFT, VK_LSHIFT]), (s.ctrl, [VK_CONTROL, VK_LCONTROL]), (s.alt, [VK_MENU, VK_LMENU])] {
+        if on {
+            keys.iter().for_each(|&k| state[k as usize] = 0x80);
+        }
+    }
+    // Caps Lock is left off: it only changes case, and words are counted in lower case.
+    let mut buf = [0u16; 8];
+    // SAFETY: `state` is the 256-byte array ToUnicodeEx reads and `buf` holds `buf.len()`
+    // UTF-16 units. NO_STATE_CHANGE keeps the call from touching shared keyboard state.
+    let n = unsafe {
+        ToUnicodeEx(s.vk as u32, s.scan as u32, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, NO_STATE_CHANGE, s.layout as _)
+    };
+    // Negative: a dead key, waiting for the next one. Its accent is lost, the letter isn't.
+    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+}
+
+/// Reads a key press as an edit, given the characters it types (if any).
+pub fn classify(s: &Stroke, chars: Option<String>) -> Option<Edit> {
+    match s.vk {
+        // Modifiers and lock keys on their own type nothing.
+        0x10..=0x12 | 0xA0..=0xA5 | VK_LWIN | VK_RWIN | 0x5D | VK_CAPITAL | 0x90 | 0x91 => return None,
+        // An IME is composing; its result isn't visible from here.
+        VK_PROCESSKEY => return None,
+        VK_BACK if s.ctrl && !s.alt => return Some(Edit::WordBack),
+        VK_BACK => return Some(Edit::Back),
+        VK_RETURN => return Some(Edit::End),
+        // Tab, Esc, Page Up/Down, End, Home, arrows, Insert, Delete: the cursor moves.
+        VK_TAB | VK_ESCAPE | 0x21..=0x28 | 0x2D | 0x2E => return Some(Edit::Break),
+        _ => {}
+    }
+    // Shortcuts. Ctrl+Alt together is AltGr on many layouts, which types characters.
+    if s.win || (s.ctrl != s.alt) {
+        return Some(Edit::Break);
+    }
+    match chars {
+        Some(text) if !text.is_empty() && !text.chars().any(char::is_control) => Some(Edit::Text(text)),
+        _ if s.ctrl && s.alt => Some(Edit::Break),
+        _ => None,
+    }
+}
+
+pub fn interpret(s: &Stroke) -> Option<Edit> {
+    classify(s, chars(s))
+}
+
+/// The executable name of process `pid`, lower case (`notepad.exe`).
+pub fn app_name(pid: u32) -> Option<String> {
+    // SAFETY: the handle is checked before use and closed afterwards; `buf` holds `len` units.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/']).next().map(str::to_lowercase)
+    }
+}
+
+/// Whether `focus` is a classic Win32 password box (an edit control showing bullets).
+/// Password fields inside browsers and most modern UI frameworks aren't windows of their own,
+/// so they can't be detected this way.
+pub fn is_password_field(focus: usize) -> bool {
+    let hwnd = focus as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: both calls tolerate stale handles (they fail and return 0); `class` holds
+    // `class.len()` units.
+    unsafe {
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]).to_ascii_lowercase();
+        class.contains("edit") && GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stroke(vk: u16) -> Stroke {
+        Stroke { vk, scan: 0, extended: false, shift: false, ctrl: false, alt: false, win: false, layout: 0, pid: 1, focus: 1, time_ms: 0, generation: 0 }
+    }
+
+    #[test]
+    fn keys_become_edits() {
+        let a = stroke(0x41);
+        assert_eq!(classify(&a, Some("a".into())), Some(Edit::Text("a".into())));
+        assert_eq!(classify(&stroke(VK_BACK), None), Some(Edit::Back));
+        assert_eq!(classify(&Stroke { ctrl: true, ..stroke(VK_BACK) }, None), Some(Edit::WordBack));
+        assert_eq!(classify(&stroke(VK_RETURN), Some("\r".into())), Some(Edit::End));
+        assert_eq!(classify(&stroke(0x25), None), Some(Edit::Break), "left arrow");
+        assert_eq!(classify(&stroke(VK_LSHIFT), None), None);
+        assert_eq!(classify(&stroke(0x70), None), None, "F1 types nothing");
+    }
+
+    #[test]
+    fn shortcuts_break_but_altgr_types() {
+        assert_eq!(classify(&Stroke { ctrl: true, ..stroke(0x56) }, Some("\u{16}".into())), Some(Edit::Break), "Ctrl+V");
+        assert_eq!(classify(&Stroke { alt: true, ..stroke(0x46) }, None), Some(Edit::Break), "Alt+F");
+        assert_eq!(classify(&Stroke { win: true, ..stroke(0x44) }, Some("d".into())), Some(Edit::Break), "Win+D");
+        let altgr = Stroke { ctrl: true, alt: true, ..stroke(0x45) };
+        assert_eq!(classify(&altgr, Some("€".into())), Some(Edit::Text("€".into())));
+        assert_eq!(classify(&altgr, None), Some(Edit::Break));
+    }
+
+    #[test]
+    fn current_layout_translates() {
+        // SAFETY: GetKeyboardLayout(0) only reads this thread's layout.
+        let layout = unsafe { GetKeyboardLayout(0) } as usize;
+        let key = |vk, scan, shift| Stroke { scan, shift, layout, ..stroke(vk) };
+        assert_eq!(chars(&key(0x20, 0x39, false)).as_deref(), Some(" "));
+        assert_eq!(chars(&key(0x70, 0x3B, false)), None, "F1 types nothing");
+        // English layouts (US, UK, …) agree on these; other layouts may not.
+        if layout & 0x3FF == 0x09 {
+            assert_eq!(chars(&key(0x41, 0x1E, false)).as_deref(), Some("a"));
+            assert_eq!(chars(&key(0x41, 0x1E, true)).as_deref(), Some("A"));
+            assert_eq!(chars(&key(0x31, 0x02, true)).as_deref(), Some("!"));
+        }
+    }
+}

@@ -1,0 +1,823 @@
+//! Advanced Tracking: the words, word pairs, phrases and sentences you type.
+//!
+//! Off by default (Settings → Advanced tracking). While it's on, the input hook sends each
+//! key press with its context ([`crate::input::TextEvent`]) to the thread in this module,
+//! which turns them back into text ([`crate::input::interpret`]), keeps the sentence being
+//! typed in memory, and counts it once it's finished: on Enter, after `.` `!` `?` and a
+//! space, on a click, a shortcut, a switch to another field or window, or a pause.
+//!
+//! Only counts are kept, in `words.json` on this computer, and they are never uploaded.
+//! Backspace edits the sentence before it's counted, so typos you fix aren't recorded.
+//! Nothing is recorded from password fields that Windows can identify, from keypulse itself,
+//! or from password managers ([`EXCLUDED_APPS`]). Tokens holding digits or symbols
+//! (passwords, emails, URLs, code) are never counted as words.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use rune::AppHandle;
+use serde::{Deserialize, Serialize};
+
+use crate::State;
+use crate::input::{self, TextEvent};
+use crate::stats::{Shared, now_ms};
+use crate::store::Store;
+
+/// Apps whose keystrokes are never read as text, by executable name (lower case).
+pub const EXCLUDED_APPS: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "keeper.exe",
+    "lastpass.exe",
+    "nordpass.exe",
+    "proton pass.exe",
+    "roboform.exe",
+];
+
+/// Punctuation that may open or close a word in prose. Any other symbol (`@alice`,
+/// `secret$`, `/admin`) keeps the token from being a word.
+const PROSE_OPEN: &[char] = &['"', '\'', '(', '[', '{', '“', '‘', '¿', '¡'];
+const PROSE_CLOSE: &[char] = &['"', '\'', ')', ']', '}', '”', '’', '.', ',', '!', '?', ';', ':', '…'];
+
+/// Words longer than this aren't words (hashes, keyboard mashing).
+const MAX_WORD_CHARS: usize = 32;
+/// Phrases are runs of this many words.
+const PHRASE_WORDS: std::ops::RangeInclusive<usize> = 3..=6;
+/// Sentences outside this many words aren't kept as sentences.
+const SENTENCE_WORDS: std::ops::RangeInclusive<usize> = 2..=14;
+/// A sentence longer than this is counted and a new one started.
+const MAX_BUFFER_CHARS: usize = 600;
+/// Gaps between keystrokes shorter than this count as time spent typing.
+const ACTIVE_GAP_MS: u32 = 5_000;
+/// A sentence left alone this long is counted.
+const IDLE_COMMIT: Duration = Duration::from_secs(10);
+
+// Each table is pruned back to three quarters of its cap, dropping the rarest entries.
+const CAP_WORDS: usize = 30_000;
+const CAP_PAIRS: usize = 80_000;
+const CAP_PHRASES: usize = 80_000;
+const CAP_SENTENCES: usize = 20_000;
+
+const TOP_WORDS: usize = 10;
+const TOP_NEXT: usize = 5;
+const TOP_PHRASES: usize = 4;
+const TOP_SENTENCES: usize = 4;
+const CHAIN_LEN: usize = 6;
+
+/// One key press, read as an edit to the text being typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Printable characters (usually one; more after a dead key or an IME commit).
+    Text(String),
+    /// Backspace.
+    Back,
+    /// Ctrl+Backspace: deletes the word before the cursor.
+    WordBack,
+    /// The cursor may have moved or the text changed in ways we can't follow (a click, an
+    /// arrow key, a shortcut): count what was typed and start over.
+    Break,
+    /// Enter: the end of a line or message.
+    End,
+}
+
+/// An [`Edit`] with where and when it happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Typed {
+    pub edit: Edit,
+    /// The process and focused control typed into; a change ends the sentence.
+    pub context: (u32, usize),
+    /// The hook's millisecond clock (wraps).
+    pub time_ms: u32,
+    /// A password field, keypulse itself, or an excluded app: drop it and what came before.
+    pub private: bool,
+}
+
+/// Everything Advanced Tracking has counted: the contents of `words.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WordStats {
+    /// When counting started, or the data was last cleared (Unix ms).
+    pub since: i64,
+    pub words_total: u64,
+    pub sentences_total: u64,
+    /// Characters typed, before corrections.
+    pub chars: u64,
+    pub backspaces: u64,
+    /// Time spent typing: the sum of gaps under five seconds between keystrokes.
+    pub active_ms: u64,
+    /// Times each word was typed, lower case.
+    pub words: BTreeMap<String, u64>,
+    /// Times each word followed another, as `"first second"`. This is the word map.
+    pub pairs: BTreeMap<String, u64>,
+    /// Runs of three to six words, as typed within a sentence.
+    pub phrases: BTreeMap<String, u64>,
+    /// Whole sentences of two to fourteen words.
+    pub sentences: BTreeMap<String, u64>,
+}
+
+impl WordStats {
+    pub fn new(since: i64) -> Self {
+        Self { since, ..Self::default() }
+    }
+
+    /// Counts a finished stretch of typed text.
+    pub fn record(&mut self, text: &str) {
+        let mut run: Vec<String> = Vec::new();
+        let mut sentence: Vec<String> = Vec::new();
+        let mut clean = true;
+        for raw in text.split_whitespace() {
+            let core = raw.trim_start_matches(PROSE_OPEN).trim_end_matches(PROSE_CLOSE);
+            match word(core) {
+                Some(w) => {
+                    self.words_total += 1;
+                    *self.words.entry(w.clone()).or_default() += 1;
+                    run.push(w.clone());
+                    sentence.push(w);
+                }
+                None => {
+                    // Digits, symbols, emails, URLs: never counted, and phrases don't span them.
+                    self.flush_run(&mut run);
+                    // A lone dash or ellipsis is punctuation; anything with letters or digits
+                    // in it isn't prose.
+                    if core.chars().any(char::is_alphanumeric) {
+                        clean = false;
+                    }
+                }
+            }
+            let tail = raw.trim_end_matches(['"', '\'', ')', ']', '’', '”']);
+            if tail.ends_with(['.', '!', '?', '…']) {
+                self.flush_run(&mut run);
+                self.flush_sentence(&mut sentence, &mut clean);
+            } else if tail.ends_with([';', ':']) || core.is_empty() {
+                self.flush_run(&mut run);
+            }
+        }
+        self.flush_run(&mut run);
+        self.flush_sentence(&mut sentence, &mut clean);
+        prune(&mut self.words, CAP_WORDS);
+        prune(&mut self.pairs, CAP_PAIRS);
+        prune(&mut self.phrases, CAP_PHRASES);
+        prune(&mut self.sentences, CAP_SENTENCES);
+    }
+
+    fn flush_run(&mut self, run: &mut Vec<String>) {
+        for pair in run.windows(2) {
+            *self.pairs.entry(pair.join(" ")).or_default() += 1;
+        }
+        for n in PHRASE_WORDS {
+            for phrase in run.windows(n) {
+                *self.phrases.entry(phrase.join(" ")).or_default() += 1;
+            }
+        }
+        run.clear();
+    }
+
+    fn flush_sentence(&mut self, sentence: &mut Vec<String>, clean: &mut bool) {
+        if !sentence.is_empty() {
+            self.sentences_total += 1;
+            if *clean && SENTENCE_WORDS.contains(&sentence.len()) {
+                *self.sentences.entry(sentence.join(" ")).or_default() += 1;
+            }
+        }
+        sentence.clear();
+        *clean = true;
+    }
+
+    /// The words typed most often after `word`.
+    pub fn next_words(&self, word: &str, n: usize) -> Vec<(String, u64)> {
+        let prefix = format!("{word} ");
+        let followers = self
+            .pairs
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, &c)| (&k[prefix.len()..], c));
+        top(followers, n)
+    }
+
+    /// Starting from `word`, the most likely word after each word in turn, up to `len` words
+    /// long, never revisiting a word.
+    pub fn chain(&self, word: &str, len: usize) -> Vec<String> {
+        let mut chain = vec![word.to_owned()];
+        while chain.len() < len {
+            let last = chain.last().expect("chain starts non-empty");
+            let next = self.next_words(last, 8).into_iter().map(|(w, _)| w).find(|w| !chain.contains(w));
+            match next {
+                Some(w) => chain.push(w),
+                None => break,
+            }
+        }
+        chain
+    }
+
+    /// What the Words page shows.
+    pub fn view(&self) -> WordView {
+        let top_words = top(self.words.iter().map(|(k, &c)| (k.as_str(), c)), TOP_WORDS);
+        let sentences = distinct(&self.sentences, TOP_SENTENCES, &[], false);
+        // Phrases that are just part of a repeated sentence add nothing to it.
+        let repeated: Vec<(&str, u64)> = self.sentences.iter().filter(|(_, c)| **c >= 2).map(|(k, &c)| (k.as_str(), c)).collect();
+        let maps = top_words
+            .into_iter()
+            .map(|(word, count)| WordMap {
+                next: self.next_words(&word, TOP_NEXT),
+                chain: self.chain(&word, CHAIN_LEN),
+                word,
+                count,
+            })
+            .collect();
+        WordView {
+            words_total: self.words_total,
+            unique: self.words.len() as u64,
+            chars: self.chars,
+            backspaces: self.backspaces,
+            active_ms: self.active_ms,
+            since: self.since,
+            maps,
+            phrases: distinct(&self.phrases, TOP_PHRASES, &repeated, true),
+            sentences,
+        }
+    }
+}
+
+/// `core` as a counted word: letters, with apostrophes or hyphens inside, lower case.
+fn word(core: &str) -> Option<String> {
+    let letters = core.chars().filter(|c| c.is_alphabetic()).count();
+    let ok = letters > 0
+        && core.chars().count() <= MAX_WORD_CHARS
+        && core.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
+    ok.then(|| core.to_lowercase().replace('’', "'"))
+}
+
+/// The `n` entries with the highest counts, ties alphabetically.
+fn top<'a>(entries: impl Iterator<Item = (&'a str, u64)>, n: usize) -> Vec<(String, u64)> {
+    let mut all: Vec<(&str, u64)> = entries.collect();
+    let by_count = |a: &(&str, u64), b: &(&str, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+    if all.len() > n {
+        all.select_nth_unstable_by(n, by_count);
+        all.truncate(n);
+    }
+    all.sort_unstable_by(by_count);
+    all.into_iter().map(|(k, c)| (k.to_owned(), c)).collect()
+}
+
+/// The most frequent entries typed at least twice, skipping any that only echo another about as
+/// often: one sitting inside a longer one already chosen or in `inside_of` ("know what to do"
+/// under "i don't know what to do"), or, with `overlaps`, one extending one already chosen or
+/// sharing two or more words with its end or start (the sliding windows of a longer stretch).
+fn distinct(map: &BTreeMap<String, u64>, n: usize, inside_of: &[(&str, u64)], overlaps: bool) -> Vec<(String, u64)> {
+    /// Candidates looked at before giving up; a list that is mostly echoes stays short.
+    const LOOK_AT: usize = 2_000;
+    let mut candidates: Vec<(&str, u64)> = map.iter().filter(|(_, c)| **c >= 2).map(|(k, &c)| (k.as_str(), c)).collect();
+    candidates.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| b.0.split(' ').count().cmp(&a.0.split(' ').count())).then_with(|| a.0.cmp(b.0))
+    });
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for &(phrase, count) in candidates.iter().take(LOOK_AT) {
+        let padded = format!(" {phrase} ");
+        let words: Vec<&str> = phrase.split(' ').collect();
+        // Typed inside `kept` nearly every time it was typed.
+        let inside = |kept: &str, k: u64| count * 3 <= k * 4 && format!(" {kept} ").contains(&padded);
+        // About as often as `kept`, and either holds the other ("let me know" and "let me know
+        // if") or they overlap end to start by two words or more.
+        let near = |kept: &str, k: u64| {
+            let similar = count * 4 >= k * 3 && k * 4 >= count * 3;
+            let kept_words: Vec<&str> = kept.split(' ').collect();
+            similar
+                && (format!(" {phrase} ").contains(&format!(" {kept} "))
+                    || (2..words.len().min(kept_words.len()))
+                        .any(|j| words[..j] == kept_words[kept_words.len() - j..] || kept_words[..j] == words[words.len() - j..]))
+        };
+        let echo = inside_of.iter().any(|&(kept, k)| inside(kept, k))
+            || out.iter().any(|(kept, k)| inside(kept, *k) || overlaps && near(kept, *k));
+        if echo {
+            continue;
+        }
+        out.push((phrase.to_owned(), count));
+        if out.len() == n {
+            break;
+        }
+    }
+    out
+}
+
+/// Drops the rarest entries once `map` grows past `cap`, keeping three quarters of it.
+fn prune(map: &mut BTreeMap<String, u64>, cap: usize) {
+    if map.len() <= cap {
+        return;
+    }
+    let keep = cap * 3 / 4;
+    let cut = map.len() - keep;
+    let mut counts: Vec<u64> = map.values().copied().collect();
+    let threshold = *counts.select_nth_unstable(cut - 1).1;
+    let below = counts.iter().filter(|&&c| c < threshold).count();
+    let mut at_threshold = cut - below;
+    map.retain(|_, c| {
+        if *c < threshold {
+            false
+        } else if *c == threshold && at_threshold > 0 {
+            at_threshold -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// One of the most-typed words, with what tends to come after it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordMap {
+    pub word: String,
+    pub count: u64,
+    /// The words typed most often right after it.
+    pub next: Vec<(String, u64)>,
+    /// The most likely run of words starting with it.
+    pub chain: Vec<String>,
+}
+
+/// What the Words page shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WordView {
+    pub words_total: u64,
+    pub unique: u64,
+    pub chars: u64,
+    pub backspaces: u64,
+    pub active_ms: u64,
+    pub since: i64,
+    /// The most-typed words, most first.
+    pub maps: Vec<WordMap>,
+    pub phrases: Vec<(String, u64)>,
+    pub sentences: Vec<(String, u64)>,
+}
+
+impl WordView {
+    /// Typing speed while typing, in words per minute (five characters to a word).
+    pub fn wpm(&self) -> Option<u64> {
+        (self.active_ms >= 60_000).then(|| (self.chars as f64 / 5.0 / (self.active_ms as f64 / 60_000.0)).round() as u64)
+    }
+
+    /// Share of keystrokes that weren't corrections, as a whole percentage.
+    pub fn accuracy(&self) -> Option<u64> {
+        let total = self.chars + self.backspaces;
+        (total >= 100).then(|| (self.chars as f64 * 100.0 / total as f64).round() as u64)
+    }
+
+    /// Made-up data for headless renders (`--scene words`).
+    pub fn demo() -> Self {
+        let mut stats = WordStats::new(0);
+        let lines = [
+            ("i think we should ship it today.", 14),
+            ("i don't know what to do about the build.", 9),
+            ("sounds good to me!", 12),
+            ("can you take a look at the pr when you get a chance?", 7),
+            ("thanks for the review.", 10),
+            ("i think the test is flaky.", 6),
+            ("let me know if you need anything else.", 8),
+            ("the build is green now.", 5),
+            ("i'm going to grab lunch.", 4),
+            ("that makes sense to me.", 6),
+            ("i think it's fine.", 5),
+            ("we should probably add a test for that.", 3),
+            ("let me know if it breaks again.", 5),
+            ("let me know when it's merged.", 4),
+            ("i think we should wait until monday.", 4),
+            ("can you take a look at the logs?", 3),
+        ];
+        for (line, times) in lines {
+            for _ in 0..times {
+                stats.record(line);
+            }
+        }
+        stats.chars = 3_480;
+        stats.backspaces = 212;
+        stats.active_ms = 12 * 60_000;
+        stats.view()
+    }
+}
+
+/// Turns [`Typed`] edits into finished text and counts it.
+pub struct Collector {
+    pub stats: WordStats,
+    buffer: String,
+    context: Option<(u32, usize)>,
+    last_ms: Option<u32>,
+    /// Changed since the last save.
+    pub dirty: bool,
+    /// Bumped whenever the counts change, so the view is only rebuilt when it might differ.
+    pub version: u64,
+    /// Dropping the rest of an over-long token, up to the next space.
+    skipping: bool,
+}
+
+impl Collector {
+    pub fn new(stats: WordStats) -> Self {
+        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false }
+    }
+
+    pub fn feed(&mut self, typed: Typed) {
+        if self.context != Some(typed.context) {
+            self.commit();
+            self.context = Some(typed.context);
+            self.last_ms = None;
+            self.skipping = false;
+        }
+        if typed.private {
+            // Whatever was typed here belongs to the private field too; let it all go.
+            self.buffer.clear();
+            self.last_ms = None;
+            return;
+        }
+        if let Some(last) = self.last_ms {
+            let gap = typed.time_ms.wrapping_sub(last);
+            if gap < ACTIVE_GAP_MS {
+                self.stats.active_ms += gap as u64;
+            }
+        }
+        self.last_ms = Some(typed.time_ms);
+        self.dirty = true;
+        match typed.edit {
+            Edit::Text(mut text) => {
+                self.stats.chars += text.chars().count() as u64;
+                if self.skipping {
+                    let Some(at) = text.find(char::is_whitespace) else { return };
+                    text.drain(..at);
+                    self.skipping = false;
+                }
+                let ends_sentence = self.buffer.trim_end_matches(['"', '\'', ')', '’', '”']).ends_with(['.', '!', '?', '…']);
+                if ends_sentence && text.starts_with(char::is_whitespace) {
+                    self.commit();
+                } else {
+                    self.buffer.push_str(&text);
+                    if self.buffer.len() > MAX_BUFFER_CHARS {
+                        // Count up to the last space and keep the word being typed. A run
+                        // this long with no space isn't prose: drop it.
+                        let rest = match self.buffer.rfind(char::is_whitespace) {
+                            Some(at) => self.buffer.split_off(at),
+                            None => String::new(),
+                        };
+                        if rest.is_empty() {
+                            self.buffer.clear();
+                            self.skipping = true;
+                        }
+                        self.commit();
+                        self.buffer = rest.trim_start().to_owned();
+                    }
+                }
+            }
+            Edit::Back => {
+                self.stats.backspaces += 1;
+                self.buffer.pop();
+            }
+            Edit::WordBack => {
+                self.stats.backspaces += 1;
+                let kept = self.buffer.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+                self.buffer.truncate(kept);
+            }
+            Edit::Break | Edit::End => {
+                self.skipping = false;
+                self.commit();
+            }
+        }
+    }
+
+    /// Counts the text typed so far and starts a new sentence.
+    pub fn commit(&mut self) {
+        if self.buffer.trim().is_empty() {
+            self.buffer.clear();
+            return;
+        }
+        let text = std::mem::take(&mut self.buffer);
+        self.stats.record(&text);
+        self.dirty = true;
+        self.version += 1;
+    }
+
+    /// Forgets the sentence in progress without counting it.
+    pub fn discard(&mut self) {
+        self.buffer.clear();
+        self.skipping = false;
+        self.context = None;
+        self.last_ms = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.discard();
+        self.stats = WordStats::new(now_ms());
+        self.dirty = true;
+        self.version += 1;
+    }
+}
+
+pub enum Command {
+    /// Forget every word, phrase and sentence counted so far.
+    Clear,
+    /// Save and reply; sent on quit.
+    Shutdown(Sender<()>),
+}
+
+const TICK: Duration = Duration::from_millis(200);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+const PUBLISH_EVERY: Duration = Duration::from_secs(1);
+
+/// Starts the thread that reads keystrokes back into text and counts it.
+pub fn spawn(
+    shared: Arc<Shared>,
+    store: Store,
+    handle: AppHandle<State>,
+    events: Receiver<TextEvent>,
+    commands: Receiver<Command>,
+) {
+    std::thread::Builder::new()
+        .name("keypulse-words".into())
+        .spawn(move || run(shared, store, handle, events, commands))
+        .expect("spawn words thread");
+}
+
+fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Receiver<TextEvent>, commands: Receiver<Command>) {
+    let mut collector = Collector::new(store.load_words().unwrap_or_else(|| WordStats::new(now_ms())));
+    let own_pid = std::process::id();
+    let mut apps: HashMap<u32, Option<String>> = HashMap::new();
+    let mut last_event = Instant::now();
+    let mut seen_toggles = shared.advanced_toggles.load(Relaxed);
+    let mut last_save = Instant::now();
+    let mut last_publish: Option<Instant> = None;
+    let mut published: Option<u64> = None;
+    loop {
+        let received = events.recv_timeout(TICK);
+        // Turned off, even briefly: whatever was being typed goes unrecorded. Checked before
+        // anything below can commit, and on every tick, because the hook stops sending as soon
+        // as the switch flips. The switch waits for this lock, so it can't flip between this
+        // check and a commit below.
+        let switch = shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let toggles = shared.advanced_toggles.load(Relaxed);
+        if !shared.advanced.load(Relaxed) || toggles != seen_toggles {
+            seen_toggles = toggles;
+            collector.discard();
+        }
+        match received {
+            Ok(event) => {
+                if !shared.advanced.load(Relaxed) || event.generation() != seen_toggles {
+                    // Off, or typed before tracking was last switched: never counted.
+                    collector.discard();
+                } else if let Some((edit, stroke)) = input::interpret(&event) {
+                    let private = match stroke {
+                        Some(s) => {
+                            if apps.len() > 512 {
+                                apps.clear();
+                            }
+                            let app = apps.entry(s.pid).or_insert_with(|| input::app_name(s.pid));
+                            s.pid == own_pid
+                                || app.as_deref().is_some_and(|a| EXCLUDED_APPS.contains(&a))
+                                || input::is_password_field(s.focus)
+                        }
+                        None => false,
+                    };
+                    let context = stroke.map_or_else(|| collector.context.unwrap_or_default(), |s| (s.pid, s.focus));
+                    let time_ms = stroke.map_or_else(|| collector.last_ms.unwrap_or_default(), |s| s.time_ms);
+                    collector.feed(Typed { edit, context, time_ms, private });
+                    last_event = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if shared.advanced.load(Relaxed) {
+                    collector.commit();
+                }
+                store.save_words(&collector.stats);
+                return;
+            }
+        }
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                Command::Clear => {
+                    // Keys typed before the clear mustn't count after it.
+                    while events.try_recv().is_ok() {}
+                    collector.clear();
+                    store.save_words(&collector.stats);
+                    collector.dirty = false;
+                }
+                Command::Shutdown(done) => {
+                    collector.commit();
+                    store.save_words(&collector.stats);
+                    let _ = done.send(());
+                    return;
+                }
+            }
+        }
+        if last_event.elapsed() >= IDLE_COMMIT {
+            collector.commit();
+        }
+        drop(switch);
+        if collector.dirty && last_save.elapsed() >= SAVE_EVERY {
+            store.save_words(&collector.stats);
+            collector.dirty = false;
+            last_save = Instant::now();
+        }
+        let visible = handle.is_visible() && handle.is_minimized() != Some(true);
+        // Typing speed and accuracy change with every key, but only need refreshing with the
+        // counts.
+        let stale = published != Some(collector.version);
+        if visible && stale && last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
+            last_publish = Some(Instant::now());
+            published = Some(collector.version);
+            let view = collector.stats.view();
+            handle.update(move |s, _| s.words = view);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn typed(edit: Edit) -> Typed {
+        Typed { edit, context: (1, 1), time_ms: 0, private: false }
+    }
+
+    fn type_text(c: &mut Collector, text: &str) {
+        for ch in text.chars() {
+            c.feed(typed(Edit::Text(ch.to_string())));
+        }
+    }
+
+    #[test]
+    fn words_are_letters_only() {
+        assert_eq!(word("Hello"), Some("hello".into()));
+        assert_eq!(word("don’t"), Some("don't".into()));
+        assert_eq!(word("well-known"), Some("well-known".into()));
+        assert_eq!(word("hunter2"), None);
+        assert_eq!(word("a_b"), None);
+        assert_eq!(word(""), None);
+        assert_eq!(word(&"a".repeat(40)), None);
+    }
+
+    #[test]
+    fn records_words_pairs_phrases_and_sentences() {
+        let mut s = WordStats::new(0);
+        s.record("I don't know what to do. Sounds good!");
+        assert_eq!(s.words_total, 8);
+        assert_eq!(s.words["i"], 1);
+        assert_eq!(s.words["don't"], 1);
+        assert_eq!(s.pairs["know what"], 1);
+        assert!(!s.pairs.contains_key("do sounds"), "pairs don't cross sentences");
+        assert_eq!(s.phrases["i don't know what to do"], 1);
+        assert_eq!(s.phrases["know what to"], 1);
+        assert_eq!(s.sentences["i don't know what to do"], 1);
+        assert_eq!(s.sentences["sounds good"], 1);
+        assert_eq!(s.sentences_total, 2);
+    }
+
+    #[test]
+    fn symbols_break_phrases_and_spoil_sentences() {
+        let mut s = WordStats::new(0);
+        s.record("mail me at someone@example.com tomorrow please");
+        assert!(!s.words.keys().any(|w| w.contains('@')));
+        assert!(!s.pairs.contains_key("at tomorrow"));
+        assert_eq!(s.pairs["tomorrow please"], 1);
+        assert!(s.sentences.is_empty(), "a sentence with an address isn't kept whole");
+        s.record("hello, world");
+        assert_eq!(s.pairs["hello world"], 1, "commas don't break pairs");
+        assert_eq!(s.sentences["hello world"], 1);
+        s.record("ping @alice with secret$ at /admin or #general");
+        for symbolic in ["alice", "secret", "admin", "general"] {
+            assert!(!s.words.contains_key(symbolic), "{symbolic} came from a token with a symbol");
+        }
+        s.record("(quoted) \"words\" - fine...");
+        assert_eq!(s.sentences["quoted words fine"], 1, "prose punctuation is trimmed");
+    }
+
+    #[test]
+    fn backspace_fixes_typos_before_counting() {
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "teh");
+        c.feed(typed(Edit::Back));
+        c.feed(typed(Edit::Back));
+        type_text(&mut c, "he cat sta");
+        c.feed(typed(Edit::WordBack));
+        type_text(&mut c, "sat");
+        c.feed(typed(Edit::End));
+        assert_eq!(c.stats.sentences["the cat sat"], 1);
+        assert!(!c.stats.words.contains_key("teh"));
+        assert!(!c.stats.words.contains_key("sta"));
+        assert_eq!(c.stats.backspaces, 3);
+    }
+
+    #[test]
+    fn sentences_end_at_a_full_stop_and_a_space() {
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "see you soon. ");
+        assert_eq!(c.stats.sentences["see you soon"], 1, "counted once the space follows");
+        type_text(&mut c, "version 1.2 is out");
+        assert!(!c.stats.words.contains_key("is"), "a dot inside a token doesn't end it");
+        c.feed(typed(Edit::Break));
+        assert_eq!(c.stats.words["is"], 1);
+    }
+
+    #[test]
+    fn long_runs_split_at_a_space() {
+        let mut c = Collector::new(WordStats::new(0));
+        let filler = "word ".repeat(MAX_BUFFER_CHARS / 5);
+        type_text(&mut c, &filler);
+        type_text(&mut c, "elephant");
+        c.feed(typed(Edit::End));
+        assert_eq!(c.stats.words["elephant"], 1, "the word crossing the cap stays whole");
+        assert!(!c.stats.words.keys().any(|w| w != "word" && w != "elephant"), "{:?}", c.stats.words.keys());
+
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, &"x".repeat(MAX_BUFFER_CHARS + 3));
+        c.feed(typed(Edit::Text("xx ok".into())));
+        type_text(&mut c, " then");
+        c.feed(typed(Edit::End));
+        assert_eq!(c.stats.words.keys().collect::<Vec<_>>(), ["ok", "then"], "a run with no space isn't prose");
+    }
+
+    #[test]
+    fn private_fields_and_context_switches() {
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "hello there");
+        // Focus moves to another field: the first is counted.
+        c.feed(Typed { edit: Edit::Text("x".into()), context: (1, 2), time_ms: 0, private: true });
+        assert_eq!(c.stats.pairs["hello there"], 1);
+        for ch in "secret".chars() {
+            c.feed(Typed { edit: Edit::Text(ch.into()), context: (1, 2), time_ms: 0, private: true });
+        }
+        c.feed(Typed { edit: Edit::End, context: (1, 2), time_ms: 0, private: true });
+        c.commit();
+        assert!(!c.stats.words.contains_key("secret"));
+        assert!(!c.stats.words.contains_key("xsecret"));
+    }
+
+    #[test]
+    fn active_time_skips_pauses() {
+        let mut c = Collector::new(WordStats::new(0));
+        for (i, t) in [0u32, 200, 400, 60_000, 60_100].into_iter().enumerate() {
+            c.feed(Typed { edit: Edit::Text(i.to_string()), context: (1, 1), time_ms: t, private: false });
+        }
+        assert_eq!(c.stats.active_ms, 500);
+    }
+
+    #[test]
+    fn word_map_and_chain() {
+        let mut s = WordStats::new(0);
+        for _ in 0..3 {
+            s.record("i think so");
+        }
+        s.record("i know");
+        assert_eq!(s.next_words("i", 5), [("think".to_owned(), 3), ("know".to_owned(), 1)]);
+        assert_eq!(s.chain("i", 6), ["i", "think", "so"]);
+        assert!(s.next_words("so", 5).is_empty());
+    }
+
+    #[test]
+    fn view_hides_phrases_inside_longer_ones() {
+        let mut s = WordStats::new(0);
+        for _ in 0..4 {
+            s.record("i don't know what to do");
+        }
+        s.record("once only phrase here");
+        for end in ["you", "them", "everyone"] {
+            s.record(&format!("let me know if that works for {end}"));
+        }
+        s.record("i think we should ship it today");
+        s.record("i think we should ship it today");
+        let view = s.view();
+        assert_eq!(view.sentences[0], ("i don't know what to do".to_owned(), 4));
+        // Already a sentence; the six-word windows of the seven-word sentence are echoes too.
+        assert!(!view.phrases.iter().any(|(p, _)| p.contains("what to do") || p.contains("ship")), "{:?}", view.phrases);
+        assert_eq!(view.phrases, [("let me know if that works".to_owned(), 3)]);
+        assert_eq!(view.maps[0].word, "know");
+    }
+
+    #[test]
+    fn prune_keeps_the_most_frequent() {
+        let mut map: BTreeMap<String, u64> = (0..100).map(|i| (format!("w{i:03}"), 1)).collect();
+        map.insert("common".into(), 50);
+        map.insert("often".into(), 9);
+        prune(&mut map, 80);
+        assert_eq!(map.len(), 60);
+        assert_eq!(map["common"], 50);
+        assert_eq!(map["often"], 9);
+    }
+
+    #[test]
+    fn speed_and_accuracy_need_enough_data() {
+        let view = WordView { chars: 1000, backspaces: 50, active_ms: 120_000, ..WordView::default() };
+        assert_eq!(view.wpm(), Some(100));
+        assert_eq!(view.accuracy(), Some(95));
+        assert_eq!(WordView::default().wpm(), None);
+        assert_eq!(WordView::default().accuracy(), None);
+    }
+
+    #[test]
+    fn stats_round_trip_as_json() {
+        let mut s = WordStats::new(7);
+        s.record("hello there friend");
+        let back: WordStats = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+}

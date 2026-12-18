@@ -1,5 +1,5 @@
 //! The window: lifetime stats, a keyboard and mouse whose keys glow as they're pressed, the
-//! push status, and settings. Under `rune dev`, function-body edits here hot-patch live.
+//! words page (Advanced Tracking), the push status, and settings. Under `rune dev`, function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
 //! without rebuilding this view.
@@ -11,6 +11,7 @@ use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
 use crate::store::Config;
 use crate::sync::{Command, Snapshot};
+use crate::words::{self, WordView};
 
 /// One key unit in points, and the gap between keys.
 const U: f32 = 40.0;
@@ -22,6 +23,16 @@ const BODY: TextStyle = TextStyle::new(12.5, 400.0);
 const LABEL: TextStyle = TextStyle::new(12.0, 500.0);
 const STAT: TextStyle = TextStyle::new(20.0, 600.0);
 const BRAND: TextStyle = TextStyle::new(15.0, 650.0);
+
+/// What the window's body shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    /// The keyboard and mouse, lighting up as you press them.
+    #[default]
+    Keys,
+    /// Advanced Tracking: the words, phrases and sentences you type most.
+    Words,
+}
 
 /// The app draws its own titlebar (`App::titlebar`): a band in the window's own colour that
 /// drags the window, with Windows' caption buttons drawn over its trailing edge.
@@ -80,17 +91,16 @@ impl Mono {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let m = Mono::new(cx.system_dark());
     cx.caption_color(m.text);
-    let body = if let Some(prompt) = &s.setup {
-        setup(prompt, &m)
-    } else if s.settings_open {
-        settings(s, &m)
-    } else {
-        row()
+    let body = match s.page {
+        _ if let Some(prompt) = &s.setup => setup(prompt, &m),
+        _ if s.settings_open => settings(s, &m),
+        Page::Keys => row()
             .key("devices")
             .gap(32.0)
             .items_center()
             .child(keyboard(s, &m))
-            .child(mouse(s, &m))
+            .child(mouse(s, &m)),
+        Page::Words => words_page(s, &m),
     };
     let titlebar = el().key("titlebar").w_full().h(TITLEBAR_H).window_drag();
     col()
@@ -109,25 +119,66 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pt(4.0)
                 .pb(28.0)
                 .gap(24.0)
-                .child(header(&s.snapshot, &m))
+                .child(header(s, &m))
                 .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
                 .child(footer(s, &m)),
         )
 }
 
-fn header(snap: &Snapshot, m: &Mono) -> El {
+fn header(s: &State, m: &Mono) -> El {
+    let snap = &s.snapshot;
     row()
         .key("header")
         .w_full()
         .window_drag()
         .items_center()
         .gap(36.0)
-        .child(text("keypulse").font(BRAND).color(m.text))
+        .child(
+            row()
+                .gap(20.0)
+                .items_center()
+                .child(text("keypulse").font(BRAND).color(m.text))
+                .child(tabs(s, m)),
+        )
         .child(el().grow(1.0))
         .child(stat("stat/keys", "KEYS", group(snap.lifetime_keys), m))
         .child(stat("stat/clicks", "CLICKS", group(snap.lifetime_clicks), m))
         .child(stat("stat/scroll", "SCROLL", group(snap.lifetime_scroll), m))
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
+}
+
+/// Switches the body between the keyboard and the Words page.
+fn tabs(s: &State, m: &Mono) -> El {
+    let tab = |page: Page, key: &'static str, label: &'static str| {
+        let on = s.page == page && !s.settings_open;
+        let mut tab = row()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(6.0)
+            .border(1.0, if on { m.edge } else { Color::TRANSPARENT })
+            .hover_fill(m.key_hover)
+            .on_press(move |s: &mut State| {
+                s.page = page;
+                close_settings(s);
+            })
+            .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }));
+        if on {
+            tab = tab.fill(m.key);
+        }
+        tab
+    };
+    row()
+        .key("tabs")
+        .role("tablist")
+        .gap(2.0)
+        .child(tab(Page::Keys, "tab/keys", "Keys"))
+        .child(tab(Page::Words, "tab/words", "Words"))
 }
 
 fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
@@ -260,13 +311,25 @@ fn footer(s: &State, m: &Mono) -> El {
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
         .child(button("push-now", "Push now", m, |s: &mut State| s.send(Command::PushNow)))
         .child(button("settings-toggle", toggle, m, |s: &mut State| {
-            s.settings_open = !s.settings_open;
-            s.settings_message = None;
-            if !s.settings_open {
-                let config = s.config.clone();
-                s.reset_form(config);
+            if s.settings_open {
+                close_settings(s);
+            } else {
+                s.settings_open = true;
+                s.settings_message = None;
             }
         }))
+}
+
+/// Leaves settings, discarding unsaved edits.
+fn close_settings(s: &mut State) {
+    if !s.settings_open {
+        return;
+    }
+    s.settings_open = false;
+    s.settings_message = None;
+    s.confirm_clear_words = false;
+    let config = s.config.clone();
+    s.reset_form(config);
 }
 
 fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
@@ -299,19 +362,22 @@ fn settings(s: &State, m: &Mono) -> El {
     } else {
         "kp_… — create one under Devices on keypulse.cubityfir.st"
     };
-    let pair = |a: El, b: El| row().w_full().gap(16.0).child(a.grow(1.0)).child(b.grow(1.0));
     col()
         .key("settings")
         .w(640.0)
         .gap(14.0)
         .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token))
         .child(field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint))
-        .child(pair(
-            field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys),
-            field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours),
-        ))
-        .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name))
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.0))
+                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0))
+                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(2.0)),
+        )
         .child(install_row(s, m))
+        .child(advanced_row(s, m))
         .child(
             row()
                 .gap(12.0)
@@ -434,6 +500,256 @@ fn checkbox<M>(key: &'static str, label: &'static str, on: bool, m: &Mono, on_pr
         .child(text(label).font(BODY).color(m.text))
 }
 
+/// The Advanced Tracking switch, which applies straight away, and clearing its data.
+fn advanced_row(s: &State, m: &Mono) -> El {
+    let on = s.config.advanced_tracking;
+    row()
+        .key("settings/advanced")
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(switch("settings/advanced/switch", "Advanced tracking", on, m, |s: &mut State| {
+            let on = !s.config.advanced_tracking;
+            s.set_advanced(on);
+        }))
+        .child(
+            col()
+                .gap(3.0)
+                .shrink()
+                .child(text("Advanced tracking").font(LABEL).color(m.text))
+                .child(
+                    text("Counts the words, phrases and sentences you type, on this computer only.")
+                        .font(SMALL)
+                        .color(m.dim)
+                        .truncate(),
+                ),
+        )
+        .child(el().grow(1.0))
+        .child(button(
+            "settings/clear-words",
+            if s.confirm_clear_words { "Press again to clear" } else { "Clear word data" },
+            m,
+            clear_words,
+        ))
+}
+
+/// Clears Advanced Tracking's counts on the second press.
+fn clear_words(s: &mut State) {
+    if !s.confirm_clear_words {
+        s.confirm_clear_words = true;
+        return;
+    }
+    s.confirm_clear_words = false;
+    s.send_words(words::Command::Clear);
+    s.words = WordView::default();
+    s.word_pick = None;
+    s.settings_message = Some("Word data cleared.".into());
+}
+
+/// An on/off switch.
+fn switch(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: impl Fn(&mut State) + 'static) -> El {
+    el()
+        .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(if on { m.text } else { m.track })
+        .border(1.0, m.edge)
+        .on_press(on_press)
+        .child(el().absolute(if on { 18.0 } else { 3.0 }, 3.0).size(14.0, 14.0).radius(7.0).fill(if on { m.bg } else { m.dim }))
+}
+
+/// The Words page: the most-typed words, what follows them, and repeated phrases and
+/// sentences. Explains Advanced Tracking while it's off.
+fn words_page(s: &State, m: &Mono) -> El {
+    let w = &s.words;
+    if !s.config.advanced_tracking {
+        return col()
+            .key("words/off")
+            .w(560.0)
+            .gap(12.0)
+            .items_center()
+            .child(text("Advanced tracking is off").font(STAT).color(m.text))
+            .child(
+                text(
+                    "Turn it on to see the words you type most, which words follow them, and the phrases and sentences you repeat. \
+                     It reads your keystrokes back into text, but keeps only counts, in words.json on this computer. Nothing is uploaded.",
+                )
+                .font(BODY)
+                .color(m.dim)
+                .wrap(),
+            )
+            .child(button("words/turn-on", "Turn on advanced tracking", m, |s: &mut State| s.set_advanced(true)));
+    }
+    if w.maps.is_empty() {
+        return col()
+            .key("words/empty")
+            .gap(8.0)
+            .items_center()
+            .child(text("Listening…").font(STAT).color(m.text))
+            .child(
+                text("Words show up here as you finish sentences: after Enter, a full stop, or a pause.")
+                    .font(BODY)
+                    .color(m.dim),
+            );
+    }
+    let pick = s.word_pick.as_ref().and_then(|word| w.maps.iter().position(|m| &m.word == word)).unwrap_or(0);
+    col()
+        .key("words")
+        .w_full()
+        .gap(14.0)
+        .child(
+            row()
+                .key("words/columns")
+                .w_full()
+                .gap(36.0)
+                .child(top_words(w, pick, m))
+                .child(word_map(&w.maps[pick], m))
+                .child(phrases(w, m)),
+        )
+        .child(text(words_caption(w)).key("words/caption").font(SMALL).color(m.dim))
+}
+
+const ROW_H: f32 = 20.0;
+
+fn heading(label: &'static str, m: &Mono) -> El {
+    text(label).font(SMALL).color(m.dim)
+}
+
+/// A thin bar showing `frac` of `width`.
+fn bar(width: f32, frac: f32, m: &Mono) -> El {
+    el().w(width).h(4.0).radius(2.0).fill(m.track).child(el().w(width * frac.clamp(0.0, 1.0)).h(4.0).radius(2.0).fill(m.text))
+}
+
+/// The most-typed words; pressing one points the word map at it.
+fn top_words(w: &WordView, pick: usize, m: &Mono) -> El {
+    let most = w.maps.first().map_or(1, |x| x.count).max(1);
+    let mut list = col().key("words/top").w(280.0).gap(2.0).child(heading("TOP WORDS", m));
+    for (i, map) in w.maps.iter().enumerate() {
+        let on = i == pick;
+        let mut item = row()
+            .key(format!("words/top/{i}"))
+            .role("button")
+            .label(map.word.clone())
+            .checked(on)
+            .focusable(true)
+            .w_full()
+            .h(ROW_H)
+            .px(6.0)
+            .gap(10.0)
+            .items_center()
+            .radius(5.0)
+            .hover_fill(m.key_hover)
+            .on_press({
+                let word = map.word.clone();
+                move |s: &mut State| s.word_pick = Some(word.clone())
+            })
+            .child(text(map.word.clone()).font(LABEL).color(if on { m.text } else { m.dim }).w(92.0).truncate())
+            .child(bar(110.0, map.count as f32 / most as f32, m))
+            .child(el().grow(1.0))
+            .child(text(group(map.count)).font(SMALL.mono()).color(m.label));
+        if on {
+            item = item.fill(m.key);
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+/// What tends to follow the picked word, and the most likely run of words from it.
+fn word_map(map: &words::WordMap, m: &Mono) -> El {
+    let total: u64 = map.next.iter().map(|(_, c)| c).sum::<u64>().max(1);
+    let mut next = col().key("words/next").w_full().gap(2.0);
+    if map.next.is_empty() {
+        next = next.child(text("Nothing typed after it yet.").font(BODY).color(m.dim));
+    }
+    for (i, (word, count)) in map.next.iter().enumerate() {
+        next = next.child(
+            row()
+                .key(format!("words/next/{i}"))
+                .w_full()
+                .h(ROW_H)
+                .gap(10.0)
+                .items_center()
+                .child(text(word.clone()).font(LABEL).color(m.text).w(100.0).truncate())
+                .child(bar(120.0, *count as f32 / total as f32, m))
+                .child(el().grow(1.0))
+                .child(text(group(*count)).font(SMALL.mono()).color(m.label)),
+        );
+    }
+    let mut chain = row().key("words/chain").w_full().gap(6.0).items_center();
+    for (i, word) in map.chain.iter().enumerate() {
+        if i > 0 {
+            chain = chain.child(text("→").font(SMALL).color(m.label));
+        }
+        chain = chain.child(
+            el().h(22.0).px(7.0).center().radius(5.0).fill(m.key).border(1.0, m.edge).child(text(word.clone()).font(SMALL).color(m.text)),
+        );
+    }
+    col()
+        .key("words/map")
+        .w(320.0)
+        .gap(6.0)
+        .child(heading("WORD MAP", m))
+        .child(text(format!("After \u{201c}{}\u{201d}", map.word)).font(LABEL).color(m.text))
+        .child(next)
+        .child(el().h(4.0))
+        .child(heading("MOST LIKELY NEXT", m))
+        .child(chain)
+}
+
+/// Phrases and sentences typed more than once.
+fn phrases(w: &WordView, m: &Mono) -> El {
+    let list = |key: &'static str, items: &[(String, u64)], empty: &'static str| {
+        let mut list = col().key(key).w_full().gap(2.0);
+        if items.is_empty() {
+            list = list.child(text(empty).font(BODY).color(m.dim).h(ROW_H));
+        }
+        for (i, (phrase, count)) in items.iter().enumerate() {
+            list = list.child(
+                row()
+                    .key(format!("{key}/{i}"))
+                    .w_full()
+                    .h(ROW_H)
+                    .gap(10.0)
+                    .items_center()
+                    .child(text(phrase.clone()).font(BODY).color(m.text).shrink().truncate())
+                    .child(el().grow(1.0))
+                    .child(text(format!("×{}", group(*count))).font(SMALL.mono()).color(m.label)),
+            );
+        }
+        list
+    };
+    col()
+        .key("words/repeats")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(heading("COMMON PHRASES", m))
+        .child(list("words/phrases", &w.phrases, "No repeated phrases yet."))
+        .child(el().h(2.0))
+        .child(heading("COMMON SENTENCES", m))
+        .child(list("words/sentences", &w.sentences, "No repeated sentences yet."))
+}
+
+fn words_caption(w: &WordView) -> String {
+    let mut parts = vec![
+        format!("{} words", group(w.words_total)),
+        format!("{} different", group(w.unique)),
+    ];
+    if let Some(wpm) = w.wpm() {
+        parts.push(format!("{wpm} wpm while typing"));
+    }
+    if let Some(accuracy) = w.accuracy() {
+        parts.push(format!("{accuracy}% of keystrokes kept"));
+    }
+    parts.push("stays on this computer".into());
+    parts.join(" · ")
+}
+
 fn save_settings(s: &mut State) {
     let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
     let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
@@ -450,6 +766,7 @@ fn save_settings(s: &mut State) {
         device_name: s.device_name.text.trim().to_owned(),
         push_every_keys,
         push_every_hours,
+        advanced_tracking: s.config.advanced_tracking,
     };
     if !config.endpoint.is_empty() && config.endpoint_url().is_none() {
         s.settings_message = Some("The URL must start with https:// (http:// only for localhost).".into());
@@ -567,6 +884,18 @@ pub fn scene_settings(s: &mut State) {
     s.has_token = true;
 }
 
+pub fn scene_words(s: &mut State) {
+    scene_lit(s);
+    s.config.advanced_tracking = true;
+    s.page = Page::Words;
+    s.words = WordView::demo();
+}
+
+pub fn scene_words_off(s: &mut State) {
+    scene_lit(s);
+    s.page = Page::Words;
+}
+
 pub fn scene_error(s: &mut State) {
     s.snapshot.configured = true;
     s.snapshot.queued = 2;
@@ -579,6 +908,7 @@ mod tests {
     use crate::stats::Shared;
     use rune::{Env, Runtime};
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     fn runtime() -> Runtime<State> {
         let state = State::new(Arc::new(Shared::default()), Config::default(), Snapshot::default(), None);
@@ -611,6 +941,60 @@ mod tests {
         assert!(rt.find("key/KeyA").is_none());
     }
 
+    fn press(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn words_tab_offers_to_turn_tracking_on() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "tab/words");
+        assert_eq!(rt.state.page, Page::Words);
+        assert!(rt.find("key/KeyA").is_none());
+        press(&mut rt, "words/turn-on");
+        assert!(rt.state.config.advanced_tracking);
+        assert!(rt.state.shared.advanced.load(Ordering::Relaxed));
+        assert!(rt.find("words/empty").is_some(), "nothing counted yet");
+
+        rt.update(|s, _| s.words = WordView::demo());
+        rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.word_pick, None);
+        let third = rt.state.words.maps[2].word.clone();
+        press(&mut rt, "words/top/2");
+        assert_eq!(rt.state.word_pick.as_ref(), Some(&third));
+        // A refresh that reorders the list keeps following the same word.
+        rt.update(|s, _| s.words.maps.swap(0, 2));
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("words/top/0").is_some());
+        assert_eq!(rt.state.word_pick.as_ref(), Some(&third));
+        assert!(rt.find("words/next/0").is_some());
+        assert!(rt.find("words/sentences/0").is_some());
+    }
+
+    #[test]
+    fn settings_switch_and_clearing_word_data() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "settings-toggle");
+        press(&mut rt, "settings/advanced/switch");
+        assert!(rt.state.config.advanced_tracking);
+        press(&mut rt, "settings/advanced/switch");
+        assert!(!rt.state.config.advanced_tracking);
+        assert!(!rt.state.shared.advanced.load(Ordering::Relaxed));
+
+        rt.update(|s, _| s.words = WordView::demo());
+        press(&mut rt, "settings/clear-words");
+        assert!(rt.state.confirm_clear_words);
+        assert!(!rt.state.words.maps.is_empty(), "the first press only asks");
+        press(&mut rt, "settings/clear-words");
+        assert!(rt.state.words.maps.is_empty());
+        assert_eq!(rt.state.settings_message.as_deref(), Some("Word data cleared."));
+    }
+
     #[test]
     fn install_offer_toggles_and_keeps_portable() {
         let mut rt = runtime();
@@ -641,13 +1025,6 @@ mod tests {
         rt.state.settings_open = true;
         rt.frame(0.0);
         assert!(rt.find("settings/install-now").is_none());
-    }
-
-    fn press(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
     }
 
     #[test]

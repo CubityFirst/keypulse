@@ -2,7 +2,33 @@
 
 A small monochrome desktop app, built with [Rune](https://github.com/anomalyco/rune), that counts your keypresses, mouse clicks, scroll and pointer travel. While its window is open, each key on the on-screen keyboard lights up as you press it and fades out gently when you let go. Every **50,000 keypresses** or **6 hours**, whichever comes first (both can be changed), it uploads the counts to the keypulse Worker.
 
-It records counts only: how many times each key was pressed, by physical position. It never records which characters you typed, in what order, or when.
+By default it records counts only: how many times each key was pressed, by physical position. It doesn't record which characters you typed, in what order, or when. The opt-in **Advanced tracking** setting (below) is the one exception, and its data never leaves your computer.
+
+## Words (Advanced tracking)
+
+Turn on **Advanced tracking** in Settings, or from the **Words** tab, to see:
+
+- **Top words:** the ten words you type most. Click one to point the word map at it.
+- **Word map:** the words you type most often right after the selected word, and the most likely run of words starting from it.
+- **Common phrases:** runs of three to six words you repeat across different sentences.
+- **Common sentences:** whole sentences of two to fourteen words that you've typed more than once.
+- **Totals:** words typed, distinct words, typing speed (counting only time spent typing), and the share of keystrokes that weren't corrections.
+
+How it works:
+
+- While it's on, each key press goes to a background thread with the keyboard layout and the focused window. That thread turns it back into text with `ToUnicodeEx`, without disturbing dead keys in the app you're typing into.
+- It keeps the sentence you're typing in memory and edits it as you press Backspace or Ctrl+Backspace, so a typo you fix isn't counted.
+- The sentence is counted when it ends: on Enter, after `.` `!` or `?` and a space, on a click, arrow key or shortcut, when you switch fields or windows, or after a ten-second pause.
+- Only lower-case counts are kept, in `words.json`; the text itself is never saved and nothing is uploaded. Each table keeps its most frequent entries and drops the rarest once it grows past its cap (30,000 words; 80,000 pairs and phrases; 20,000 sentences).
+- **Clear word data** in Settings erases everything; press it twice.
+
+What it skips:
+
+- Keys typed into keypulse itself.
+- Keys typed into password managers: 1Password, Bitwarden, Dashlane, Enpass, KeePass, KeePassXC, Keeper, LastPass, NordPass, Proton Pass and RoboForm.
+- Keys typed into classic Windows password boxes. Password fields in browsers and most modern apps can't be detected this way, so treat Advanced tracking as able to see what you type there.
+- Any token containing digits or symbols (most passwords, email addresses, URLs, code). These are never counted as words and break up phrases. A password made only of letters would still be counted as a word, so turn tracking off or clear the data if that matters to you.
+- Text entered through an IME composition window (Chinese, Japanese, Korean input). Accents typed with dead keys are dropped, but the letter is still counted.
 
 ## Run
 
@@ -68,6 +94,7 @@ Data lives in `%APPDATA%\keypulse`; set `KEYPULSE_DATA_DIR` to put it somewhere 
 
 - `config.json`: the ingest URL, device id and name, and push thresholds.
 - `state.json`: lifetime totals, the counts not yet sealed into a batch, and the upload queue. It is saved every 30 s, after each upload, and on quit.
+- `words.json`: Advanced tracking's word, pair, phrase and sentence counts. It is saved every 30 s while you type and on quit, and is never uploaded.
 
 For development, these environment variables override the saved settings: `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS`.
 
@@ -79,6 +106,8 @@ For development, these environment variables override the saved settings: `KEYPU
 | `src/keyboard.rs` | The 104-key layout, mapping scan codes to key codes. |
 | `src/stats.rs` | Lock-free counters, tallies, batches, and the `Live<f32>` glows. |
 | `src/sync.rs` | Sealing batches, uploads and retries, saving state, and the UI snapshot. |
+| `src/words.rs` | Advanced tracking: rebuilding sentences from keystrokes, counting words, pairs, phrases and sentences, and the Words page's data. Runs on its own thread. |
+| `src/input/text_windows.rs` | What the hook captures for Advanced tracking, reading it back as text with `ToUnicodeEx`, and spotting password boxes and password managers. |
 | `src/store.rs` | Config and state files, and the token in the credential store. |
 | `src/install.rs` | Installing for the current user, Start with Windows, and uninstalling. |
 | `src/view.rs` | The UI. Glows are `Live` values set straight from the input thread, so a keypress repaints one key without rebuilding the view. |
@@ -87,7 +116,7 @@ For development, these environment variables override the saved settings: `KEYPU
 Headless renders:
 
 ```sh
-cargo run -- --snap lit.png --scene lit --settle   # also: --scene settings, --scene error, --theme light
+cargo run -- --snap lit.png --scene lit --settle   # also: --scene settings, --scene error, --scene words, --scene words-off, --theme light
 ```
 
 Global input capture is Windows-only for now. On other platforms the app runs and shows a message in place of counts.
