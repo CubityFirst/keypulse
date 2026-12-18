@@ -113,18 +113,21 @@ export async function handleProfilePost(request: Request, sub: string): Promise<
 	const visibility = rawVisibility;
 	const now = Date.now();
 	const current = await loadProfileSettings(sub);
-	// A form without the layout fields (e.g. a page loaded before they existed) keeps the saved layout.
-	const rawShape = form.get("keyboard_shape") ?? current.layout.shape;
-	const rawLegend = form.get("keyboard_legend") ?? current.layout.legend;
-	const valid = isShape(rawShape) && isLegend(rawLegend);
+	// Each layout field is saved only if it's valid. A missing one (e.g. a page loaded before the
+	// fields existed) is left as stored. NULL makes the UPDATE keep the column's current value.
+	const rawShape = form.get("keyboard_shape");
+	const rawLegend = form.get("keyboard_legend");
+	const shape = isShape(rawShape) ? rawShape : null;
+	const legend = isLegend(rawLegend) ? rawLegend : null;
+	const badLayout = (rawShape !== null && !shape) || (rawLegend !== null && !legend);
 	// Going private must still work with a bad layout; it just keeps the saved one.
-	if (!valid && visibility !== "private") return redirect("/account?profile=keyboard#profile");
-	const layout: KeyboardLayout = valid ? { shape: rawShape, legend: rawLegend } : current.layout;
+	if (badLayout && visibility !== "private") return redirect("/account?profile=keyboard#profile");
 	const savePrivate = () =>
 		env.DB.prepare(
-			"UPDATE users SET profile_visibility = 'private', keyboard_shape = ?, keyboard_legend = ? WHERE sub = ?",
+			`UPDATE users SET profile_visibility = 'private', keyboard_shape = COALESCE(?, keyboard_shape),
+			 keyboard_legend = COALESCE(?, keyboard_legend) WHERE sub = ?`,
 		)
-			.bind(layout.shape, layout.legend, sub)
+			.bind(shape, legend, sub)
 			.run();
 	const check = checkHandle(typeof rawHandle === "string" ? rawHandle : "", current, now);
 
@@ -142,9 +145,11 @@ export async function handleProfilePost(request: Request, sub: string): Promise<
 	const changedAt = changed && current.handle !== null ? now : current.handleChangedAt;
 	try {
 		await env.DB.prepare(
-			"UPDATE users SET handle = ?, profile_visibility = ?, handle_changed_at = ?, keyboard_shape = ?, keyboard_legend = ? WHERE sub = ?",
+			`UPDATE users SET handle = ?, profile_visibility = ?, handle_changed_at = ?,
+			 keyboard_shape = COALESCE(?, keyboard_shape), keyboard_legend = COALESCE(?, keyboard_legend)
+			 WHERE sub = ?`,
 		)
-			.bind(check.handle, visibility, changedAt, layout.shape, layout.legend, sub)
+			.bind(check.handle, visibility, changedAt, shape, legend, sub)
 			.run();
 	} catch (err) {
 		if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {

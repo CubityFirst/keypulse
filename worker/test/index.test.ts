@@ -743,6 +743,7 @@ describe("public profiles", () => {
 		const dashBody = await dash.text();
 		expect(dashBody).toMatch(/data-code="KeyE" tabindex="0" role="img" aria-label="\.: 30,000"/);
 		expect(dashBody).toContain('data-code="IntlBackslash"');
+		expect(dashBody.match(/data-tip="Space\|[^"]*"/g)).toHaveLength(2); // both Space halves
 
 		const account = await (
 			await exports.default.fetch(`${ORIGIN}/account`, { headers: u.headers() })
@@ -776,6 +777,11 @@ describe("public profiles", () => {
 		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
 		expect(await settings("pub-kb")).toMatchObject({ profile_visibility: "private" });
 		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
+
+		// A field left out keeps whatever is stored now, not what the request first read.
+		res = await u.save({ handle: "kb_user", visibility: "private", keyboard_legend: "qwertz" });
+		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
+		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "qwertz" });
 	});
 
 	it("shows the profile panel on /account", async () => {

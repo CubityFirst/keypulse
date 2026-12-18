@@ -343,14 +343,18 @@ export function keyboardSvg(
 			!opts.public && top.has(cap.code) ? "top" : "",
 		].join(" ");
 		const name = cap.label || cap.code;
+		const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
+		const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
 		let a11y: Raw | string = "";
 		if (labelled.has(cap.code)) {
-			a11y = raw('aria-hidden="true"');
+			// A repeat (the right half of a split Space): hidden from screen readers, same tooltip.
+			a11y =
+				opts.public || opts.decorative
+					? raw('aria-hidden="true"')
+					: html`aria-hidden="true" data-tip="${tip}"`;
 		} else if (opts.public) {
 			a11y = html`role="img" aria-label="${name}: ${band(level)}"`;
 		} else if (!opts.decorative) {
-			const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
-			const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
 			a11y = html`tabindex="0" role="img" aria-label="${name}: ${full(n)}" data-tip="${tip}"`;
 		}
 		labelled.add(cap.code);
