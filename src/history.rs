@@ -1,0 +1,355 @@
+//! Counts per local calendar day, so the keyboard heatmap can show today, yesterday, the last
+//! week or month, or any span of days ([`Range`]).
+//!
+//! The sync thread credits whatever was counted since its last look to the current day
+//! ([`DayLog::credit`]), so counts land on the day they happened even when a batch spans
+//! midnight. Days are saved in `days.json` and never uploaded. Day-by-day counts start the first
+//! time this version runs; "All time" uses the lifetime totals, which go back further.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::stats::Tally;
+
+/// Days since 1970-01-01.
+pub type Day = i64;
+
+/// Which days the keyboard heatmap covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Range {
+    #[default]
+    Today,
+    Yesterday,
+    /// The last 7 days, today included.
+    Week,
+    /// The last 30 days, today included.
+    Month,
+    /// Lifetime totals, from before day-by-day counts began too.
+    AllTime,
+    /// From one day to another, both included.
+    Custom,
+}
+
+impl Range {
+    pub const EVERY: [Range; 6] = [Range::Today, Range::Yesterday, Range::Week, Range::Month, Range::AllTime, Range::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Range::Today => "Today",
+            Range::Yesterday => "Yesterday",
+            Range::Week => "Week",
+            Range::Month => "Month",
+            Range::AllTime => "All",
+            Range::Custom => "Custom",
+        }
+    }
+
+    /// The first and last day covered, or `None` for all time. `custom` is the picked span.
+    pub fn span(self, today: Day, custom: (Day, Day)) -> Option<(Day, Day)> {
+        match self {
+            Range::Today => Some((today, today)),
+            Range::Yesterday => Some((today - 1, today - 1)),
+            Range::Week => Some((today - 6, today)),
+            Range::Month => Some((today - 29, today)),
+            Range::AllTime => None,
+            Range::Custom => Some((custom.0.min(custom.1), custom.0.max(custom.1))),
+        }
+    }
+}
+
+/// The contents of `days.json`: one tally per day, keyed `YYYY-MM-DD`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaysSaved {
+    pub days: BTreeMap<String, Tally>,
+}
+
+/// Every day's counts, owned by the sync thread.
+pub struct DayLog {
+    /// Every day but `today`. Shared with the window, so it's only copied when it changes,
+    /// which is about once a day.
+    past: Arc<BTreeMap<Day, Tally>>,
+    today: Day,
+    current: Tally,
+    /// How much of the pending counters has already been credited. The counters only grow
+    /// until a batch is sealed, which resets them and this.
+    mark: Tally,
+    unsaved: bool,
+}
+
+impl DayLog {
+    /// `pending` is what the counters were restored with: it was credited before it was saved.
+    pub fn new(saved: DaysSaved, pending: Tally, today: Day) -> Self {
+        let mut past: BTreeMap<Day, Tally> = saved.days.into_iter().filter_map(|(day, tally)| Some((parse(&day)?, tally))).collect();
+        let current = past.remove(&today).unwrap_or_default();
+        Self { past: Arc::new(past), today, current, mark: pending, unsaved: false }
+    }
+
+    /// Credits what the counters gained since the last call to `today`. `pending` is the
+    /// counters' current reading.
+    pub fn credit(&mut self, pending: &Tally, today: Day) {
+        let gained = pending.since(&self.mark);
+        self.mark = pending.clone();
+        self.add(&gained, today);
+    }
+
+    /// The counters were drained into a batch: credits what they gained before that, and starts
+    /// over from zero.
+    pub fn sealed(&mut self, drained: &Tally, today: Day) {
+        self.credit(drained, today);
+        self.mark = Tally::default();
+    }
+
+    fn add(&mut self, gained: &Tally, today: Day) {
+        if today != self.today {
+            let done = std::mem::take(&mut self.current);
+            let past = Arc::make_mut(&mut self.past);
+            if !done.is_empty() {
+                past.entry(self.today).or_default().add(&done);
+            }
+            // A clock set back lands on a day already counted: carry on from it.
+            self.current = past.remove(&today).unwrap_or_default();
+            self.today = today;
+            self.unsaved = true;
+        }
+        if !gained.is_empty() {
+            self.current.add(gained);
+            self.unsaved = true;
+        }
+    }
+
+    /// Takes the unsaved flag: `true` if anything changed since the last call.
+    pub fn take_unsaved(&mut self) -> bool {
+        std::mem::take(&mut self.unsaved)
+    }
+
+    pub fn to_saved(&self) -> DaysSaved {
+        let mut days: BTreeMap<String, Tally> = self.past.iter().map(|(&day, tally)| (format(day), tally.clone())).collect();
+        if !self.current.is_empty() {
+            days.insert(format(self.today), self.current.clone());
+        }
+        DaysSaved { days }
+    }
+
+    /// What the window needs; `lifetime` is every count ever, pending ones included.
+    pub fn view(&self, lifetime: Tally) -> DaysView {
+        DaysView { past: self.past.clone(), today: self.today, current: self.current.clone(), lifetime }
+    }
+}
+
+/// Every day's counts as the window sees them.
+#[derive(Clone, Debug, Default)]
+pub struct DaysView {
+    pub past: Arc<BTreeMap<Day, Tally>>,
+    pub today: Day,
+    /// Today's counts so far.
+    pub current: Tally,
+    pub lifetime: Tally,
+}
+
+impl PartialEq for DaysView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.past, &other.past) && self.today == other.today && self.current == other.current && self.lifetime == other.lifetime
+    }
+}
+
+impl DaysView {
+    /// Everything counted in `span` (first and last day), or ever with `None`.
+    pub fn tally(&self, span: Option<(Day, Day)>) -> Tally {
+        let Some((first, last)) = span else { return self.lifetime.clone() };
+        let mut sum = Tally::default();
+        for tally in self.past.range(first..=last).map(|(_, t)| t) {
+            sum.add(tally);
+        }
+        if (first..=last).contains(&self.today) {
+            sum.add(&self.current);
+        }
+        sum
+    }
+
+    /// Made-up days of typing, for headless renders (`--scene lit`).
+    pub fn demo(today: Day) -> Self {
+        use crate::keyboard::KEYS;
+        // Rough English letter and key frequencies, per 10,000 presses.
+        let weights: &[(&str, u64)] = &[
+            ("Space", 1500), ("KeyE", 900), ("KeyT", 650), ("KeyA", 580), ("KeyO", 560), ("KeyI", 520), ("KeyN", 500),
+            ("KeyS", 470), ("KeyR", 450), ("KeyH", 380), ("KeyL", 300), ("KeyD", 280), ("Backspace", 420), ("KeyC", 210),
+            ("KeyU", 200), ("KeyM", 180), ("KeyF", 160), ("KeyP", 150), ("KeyG", 140), ("KeyW", 140), ("KeyY", 130),
+            ("KeyB", 100), ("Comma", 110), ("Period", 120), ("KeyV", 70), ("KeyK", 50), ("ShiftLeft", 260), ("Enter", 180),
+            ("ControlLeft", 160), ("KeyX", 20), ("KeyJ", 15), ("KeyQ", 10), ("KeyZ", 8), ("Tab", 60), ("ArrowDown", 70),
+            ("ArrowUp", 60), ("ArrowLeft", 40), ("ArrowRight", 45), ("Slash", 25), ("Semicolon", 20), ("Quote", 30),
+            ("Digit1", 20), ("Digit2", 18), ("Digit0", 16), ("MetaLeft", 12), ("AltLeft", 25), ("Escape", 30), ("Minus", 15),
+        ];
+        let day_tally = |scale: u64| {
+            let mut tally = Tally::default();
+            for &(code, w) in weights {
+                debug_assert!(KEYS.iter().any(|k| k.code == code), "{code}");
+                tally.keys.insert(code.to_owned(), w * scale / 10);
+                tally.keys_total += w * scale / 10;
+            }
+            tally.mouse.left = 90 * scale;
+            tally.mouse.right = 9 * scale;
+            tally.mouse.middle = scale;
+            tally.mouse.back = scale / 2;
+            tally.mouse.wheel = 140 * scale;
+            tally.mouse.distance_px = 400_000 * scale;
+            tally
+        };
+        let past: BTreeMap<Day, Tally> = (1..40).map(|ago| (today - ago, day_tally(3 + (ago as u64 * 7) % 11))).collect();
+        let mut lifetime = day_tally(600);
+        past.values().for_each(|t| lifetime.add(t));
+        Self { past: Arc::new(past), today, current: day_tally(4), lifetime }
+    }
+}
+
+/// Today, in local time.
+pub fn today() -> Day {
+    let (y, m, d) = local_date();
+    from_civil(y, m, d)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn local_date() -> (i64, u32, u32) {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut t = SYSTEMTIME::default();
+    // SAFETY: GetLocalTime only fills in the SYSTEMTIME it's given, which lives on this stack.
+    unsafe { GetLocalTime(&mut t) };
+    (t.wYear as i64, t.wMonth as u32, t.wDay as u32)
+}
+
+/// Elsewhere, UTC.
+#[cfg(not(windows))]
+fn local_date() -> (i64, u32, u32) {
+    civil(crate::stats::now_ms().div_euclid(86_400_000))
+}
+
+/// The day of a calendar date (Howard Hinnant's `days_from_civil`).
+pub fn from_civil(y: i64, m: u32, d: u32) -> Day {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The calendar date of a day: year, month (1–12) and day of the month.
+pub fn civil(day: Day) -> (i64, u32, u32) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// `2026-12-18`.
+pub fn format(day: Day) -> String {
+    let (y, m, d) = civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Reads `2026-12-18` (or `2026-12-8`); `None` unless it's a real date.
+pub fn parse(s: &str) -> Option<Day> {
+    let mut parts = s.trim().splitn(3, '-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let day = from_civil(y, m, d);
+    (civil(day) == (y, m, d)).then_some(day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(code: &str, n: u64) -> Tally {
+        let mut t = Tally { keys_total: n, ..Tally::default() };
+        t.keys.insert(code.into(), n);
+        t
+    }
+
+    #[test]
+    fn calendar_round_trips() {
+        assert_eq!(from_civil(1970, 1, 1), 0);
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(format(from_civil(2026, 12, 18)), "2026-12-18");
+        assert_eq!(civil(from_civil(2024, 2, 29)), (2024, 2, 29));
+        assert_eq!(from_civil(2025, 3, 1) - from_civil(2025, 2, 28), 1);
+        assert_eq!(from_civil(2024, 3, 1) - from_civil(2024, 2, 28), 2);
+        for day in -1000..30_000 {
+            let (y, m, d) = civil(day);
+            assert_eq!(from_civil(y, m, d), day);
+        }
+        assert_eq!(parse(" 2026-12-8 "), Some(from_civil(2026, 12, 8)));
+        assert_eq!(parse("2025-02-29"), None, "not a leap year");
+        assert_eq!(parse("2026-13-01"), None);
+        assert_eq!(parse("yesterday"), None);
+    }
+
+    #[test]
+    fn ranges_cover_the_right_days() {
+        let today = 100;
+        assert_eq!(Range::Today.span(today, (0, 0)), Some((100, 100)));
+        assert_eq!(Range::Yesterday.span(today, (0, 0)), Some((99, 99)));
+        assert_eq!(Range::Week.span(today, (0, 0)), Some((94, 100)));
+        assert_eq!(Range::Month.span(today, (0, 0)), Some((71, 100)));
+        assert_eq!(Range::AllTime.span(today, (0, 0)), None);
+        assert_eq!(Range::Custom.span(today, (90, 80)), Some((80, 90)), "backwards spans are flipped");
+    }
+
+    #[test]
+    fn counts_land_on_the_day_they_happened() {
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 10);
+        log.credit(&keys("KeyA", 3), 10);
+        log.credit(&keys("KeyA", 5), 10); // the counters kept growing: 2 more
+        assert_eq!(log.view(Tally::default()).current.keys["KeyA"], 5);
+
+        // Midnight: what comes next goes to the new day.
+        log.credit(&keys("KeyA", 9), 11);
+        let view = log.view(keys("KeyA", 1000));
+        assert_eq!(view.past[&10].keys["KeyA"], 5);
+        assert_eq!(view.current.keys["KeyA"], 4);
+        assert_eq!(view.tally(Range::Week.span(11, (0, 0))).keys["KeyA"], 9);
+        assert_eq!(view.tally(Range::Yesterday.span(11, (0, 0))).keys["KeyA"], 5);
+        assert_eq!(view.tally(None).keys["KeyA"], 1000, "all time is the lifetime total");
+
+        // Sealing drains the counters, so the next reading starts from zero.
+        log.sealed(&keys("KeyA", 10), 11);
+        log.credit(&keys("KeyA", 2), 11);
+        assert_eq!(log.view(Tally::default()).current.keys["KeyA"], 7);
+        assert!(log.take_unsaved());
+        assert!(!log.take_unsaved());
+    }
+
+    #[test]
+    fn saved_days_round_trip_and_restored_counts_are_not_counted_twice() {
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 10);
+        log.credit(&keys("KeyA", 3), 10);
+        log.credit(&keys("KeyA", 4), 11);
+        let saved = log.to_saved();
+        assert_eq!(saved.days.keys().collect::<Vec<_>>(), ["1970-01-11", "1970-01-12"]);
+
+        // After a restart the counters hold the 4 saved as pending; only new presses count.
+        let json = serde_json::to_string(&saved).unwrap();
+        let mut log = DayLog::new(serde_json::from_str(&json).unwrap(), keys("KeyA", 4), 11);
+        log.credit(&keys("KeyA", 6), 11);
+        let view = log.view(Tally::default());
+        assert_eq!(view.current.keys["KeyA"], 3);
+        assert_eq!(view.past[&10].keys["KeyA"], 3);
+
+        let junk = DaysSaved { days: [("not a day".to_owned(), keys("KeyA", 1))].into() };
+        assert!(DayLog::new(junk, Tally::default(), 0).view(Tally::default()).past.is_empty());
+    }
+}

@@ -5,7 +5,8 @@
 //! With Advanced Tracking turned on in Settings, it also counts the words, phrases and
 //! sentences you type, which stay on this computer ([`words`]).
 //!
-//! It also keeps click and hover heatmaps for each display, which stay on this computer too.
+//! It also keeps click and hover heatmaps for each display, and counts per day for the keyboard
+//! heatmap's date ranges, which stay on this computer too.
 //!
 //! Closing the window keeps counting in the tray; quit from the tray menu.
 
@@ -15,6 +16,7 @@
 mod account;
 mod connect;
 mod heatmap;
+mod history;
 mod input;
 mod install;
 mod keyboard;
@@ -33,6 +35,7 @@ use std::time::Duration;
 use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 use crate::heatmap::{HeatView, Heatmap};
+use crate::history::{DayLog, DaysView, Range};
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
@@ -54,6 +57,13 @@ pub struct State {
     /// The keyboard, one of the heatmaps, or the Words page.
     pub page: Page,
     pub heat: HeatView,
+    /// Counts per day, for the keyboard heatmap.
+    pub days: DaysView,
+    /// Which days the keyboard heatmap covers.
+    pub range: Range,
+    /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
+    pub range_from: TextEdit,
+    pub range_to: TextEdit,
     /// What Advanced Tracking has counted.
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
@@ -94,6 +104,10 @@ impl State {
             has_token: false,
             page: Page::default(),
             heat: HeatView::default(),
+            days: DaysView { today: history::today(), ..DaysView::default() },
+            range: Range::default(),
+            range_from: TextEdit::new(""),
+            range_to: TextEdit::new(""),
             words: WordView::default(),
             word_pick: None,
             account: None,
@@ -234,6 +248,7 @@ fn main() {
     let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("lit", view::scene_lit),
+            ("custom-range", view::scene_custom_range),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
             ("settings-pulse", view::scene_settings_pulse),
@@ -262,7 +277,8 @@ fn main() {
             eprintln!("keypulse: {err}");
         }
         let heat = Heatmap::new(store.load_heat());
-        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx);
+        let days = DayLog::new(store.load_days(), saved.pending.clone(), history::today());
+        Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx, days);
         words::spawn(shared.clone(), store.clone(), handle.clone(), text_rx, words_rx);
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {
