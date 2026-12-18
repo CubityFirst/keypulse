@@ -34,6 +34,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+# Embeds the exe's icon (what the Start menu shortcut and the taskbar show) and version info; the
+# lean `win-resources` feature pulls nothing else into the build script. Same revision as `rune`.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["win-resources"] }
+
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
