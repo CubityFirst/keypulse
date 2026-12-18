@@ -225,6 +225,7 @@ impl Engine {
         loop {
             match self.commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown(done)) => {
+                    self.collect_apps();
                     self.collect_heat();
                     self.save();
                     let _ = done.send(());

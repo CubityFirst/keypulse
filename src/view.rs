@@ -1250,7 +1250,9 @@ fn apps_page(s: &State, m: &Mono) -> El {
     }
     let apps = picked_span(s).map(|span| s.days.apps(span)).unwrap_or_default();
     let list = if apps.is_empty() {
-        let (title, detail) = if s.days.has_apps() {
+        let (title, detail) = if !s.config.track_apps {
+            ("Nothing typed in an app on these days", "Pick another range.")
+        } else if s.days.has_apps() {
             ("Nothing typed in an app on these days", "Pick another range, or type something.")
         } else {
             ("Listening…", "Apps show up here as you type in them.")
@@ -1265,7 +1267,12 @@ fn apps_page(s: &State, m: &Mono) -> El {
     } else {
         app_list(&apps, s.config.track_apps, m)
     };
-    col().key("apps-page").gap(14.0).items_center().child(list).child(range_bar(s, m))
+    let mut bar = range_bar(s, m);
+    if !s.config.track_apps {
+        // What was kept still shows, so offer to start counting again beside it.
+        bar = bar.child(button("apps/turn-on", "Turn on app tracking", m, |s: &mut State| s.set_track_apps(true)));
+    }
+    col().key("apps-page").gap(14.0).items_center().child(list).child(bar)
 }
 
 /// The most apps listed by name; the rest share one "N more apps" row.
@@ -2020,6 +2027,7 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("apps/row/0").is_some());
         assert!(rt.find("apps/off").is_none());
+        assert!(rt.find("apps/turn-on").is_some(), "still offers to turn it back on");
         rt.update(|s, _| s.open_settings(SettingsTab::Danger));
         rt.frame(1.0 / 60.0);
         press(&mut rt, "settings/danger/apps");
