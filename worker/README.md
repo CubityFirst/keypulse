@@ -146,3 +146,10 @@ npx cf d1 migrations apply 7a0b62ea-1baf-4507-ab49-e16bfcbc476a --local   # loca
 npx cf d1 migrations apply 7a0b62ea-1baf-4507-ab49-e16bfcbc476a           # production schema
 npx cf deploy --secrets-file .dev.vars
 ```
+
+## Deploys
+
+Every push to `main` that touches `worker/` is deployed by `.github/workflows/deploy-worker.yml`: tests,
+typecheck, build, prod D1 migrations, then `cf deploy`. Pull requests run the same checks with a dry run.
+Secrets already on the Worker are kept, so a new secret still goes in with `npx cf workers secrets update`
+before the PR that uses it merges. You only need a local `cf deploy` for a hotfix that isn't on `main`.
