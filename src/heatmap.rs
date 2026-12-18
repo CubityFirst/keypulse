@@ -54,6 +54,13 @@ impl Monitor {
     }
 }
 
+/// One of the two heatmaps: where buttons were pressed, or where the pointer rested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Clicks,
+    Hover,
+}
+
 /// One display's counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,9 +90,11 @@ impl Grid {
         cy as usize * self.cols + cx as usize
     }
 
-    fn clear(&mut self) {
-        self.clicks.fill(0);
-        self.dwell_ms.fill(0);
+    fn clear(&mut self, layer: Layer) {
+        match layer {
+            Layer::Clicks => self.clicks.fill(0),
+            Layer::Hover => self.dwell_ms.fill(0),
+        }
     }
 }
 
@@ -200,9 +209,9 @@ impl Heatmap {
         self.stale = true;
     }
 
-    /// Zeroes every grid, including those of displays not connected now.
-    pub fn clear(&mut self) {
-        self.saved.displays.values_mut().for_each(Grid::clear);
+    /// Zeroes one heatmap on every grid, including those of displays not connected now.
+    pub fn clear(&mut self, layer: Layer) {
+        self.saved.displays.values_mut().for_each(|grid| grid.clear(layer));
         self.unsaved = true;
         self.stale = true;
     }
@@ -420,7 +429,12 @@ mod tests {
         assert!(heat.saved().displays.is_empty(), "malformed grids are dropped on load");
         heat.set_monitors(two_displays());
         heat.record(Event::Click { x: 10, y: 10 });
-        heat.clear();
-        assert_eq!(heat.render().clicks, 0);
+        heat.record(Event::Dwell { x: 10, y: 10, ms: 2_000 });
+        heat.clear(Layer::Clicks);
+        let view = heat.render();
+        assert_eq!(view.clicks, 0);
+        assert_eq!(view.dwell_ms, 2_000, "clearing clicks keeps the hover heatmap");
+        heat.clear(Layer::Hover);
+        assert_eq!(heat.render().dwell_ms, 0);
     }
 }

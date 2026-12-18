@@ -42,8 +42,11 @@ pub enum Command {
     SignIn { flow: Arc<AtomicBool>, origin: String, outcome: Outcome },
     /// Revoke the token on the server (best effort), forget it and the cached account.
     SignOut,
-    /// Zero the click and hover heatmaps.
-    ClearHeatmaps,
+    /// Zero the click or the hover heatmap.
+    ClearHeatmap(heatmap::Layer),
+    /// Zero the lifetime totals. Pending counts are sealed into a batch first, so they're still
+    /// uploaded.
+    ResetTotals,
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -218,11 +221,12 @@ impl Engine {
                 Ok(Command::SaveSettings { config, token, quiet }) => self.save_settings(config, token, quiet),
                 Ok(Command::SignIn { flow, origin, outcome }) => self.signed_in(flow, origin, outcome),
                 Ok(Command::SignOut) => self.sign_out(),
-                Ok(Command::ClearHeatmaps) => {
+                Ok(Command::ClearHeatmap(layer)) => {
                     self.collect_heat(); // so what came before the press is cleared with it
-                    self.heat.clear();
+                    self.heat.clear(layer);
                     self.save();
                 }
+                Ok(Command::ResetTotals) => self.reset_totals(),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.collect_heat();
@@ -344,6 +348,14 @@ impl Engine {
         self.seal(SealReason::Manual);
         self.next_attempt = Instant::now();
         self.retry = FIRST_RETRY;
+    }
+
+    /// Zeroes the totals in the header. What's counted but not yet sealed goes into a batch
+    /// first, so the site still gets it; batches already queued are untouched.
+    fn reset_totals(&mut self) {
+        self.seal(SealReason::Manual);
+        self.saved.lifetime = Default::default();
+        self.save();
     }
 
     fn start_upload(&mut self) {
