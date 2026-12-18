@@ -168,10 +168,11 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard, the two heatmaps and the Words page or, while settings is open,
-/// between the settings tabs.
+/// Switches the body between the keyboard, the two heatmaps and the Words page, after a gear that opens
+/// settings. While settings is open it switches between the settings tabs, and the gear becomes a back
+/// arrow in the same spot.
 fn tabs(s: &State, m: &Mono) -> El {
-    let strip = row().key("tabs").role("tablist").gap(2.0);
+    let strip = row().key("tabs").role("tablist").gap(2.0).items_center();
     if s.settings_open {
         let settings_tab = |t: SettingsTab, key: &'static str, label: &'static str| {
             tab(key, label, s.settings_tab == t, m, move |s: &mut State| {
@@ -183,6 +184,8 @@ fn tabs(s: &State, m: &Mono) -> El {
             })
         };
         return strip
+            .child(icon_tab("settings/back", "Back", &ARROW_LEFT, m, close_settings))
+            .child(el().w(6.0))
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
             .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
@@ -190,10 +193,31 @@ fn tabs(s: &State, m: &Mono) -> El {
     }
     let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
     strip
+        .child(icon_tab("tab/settings", "Settings", &GEAR, m, |s: &mut State| {
+            s.settings_open = true;
+            s.settings_message = None;
+        }))
+        .child(el().w(6.0))
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
         .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
         .child(page_tab(Page::Hover, "tab/hover", "Hover"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
+}
+
+/// A tab-sized button showing only `glyph`, for leaving or entering settings from the tab strip.
+fn icon_tab<M>(key: &'static str, label: &'static str, glyph: &'static Icon, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(26.0, 26.0)
+        .center()
+        .radius(6.0)
+        .hover_fill(m.key_hover)
+        .on_press(on_press)
+        .child(icon(glyph, 14.0).color(m.dim))
 }
 
 /// One tab in a tab strip; `on` is the selected one.
@@ -413,24 +437,18 @@ fn footer(s: &State, m: &Mono, solid: bool) -> El {
         );
 
     let (status, status_color) = status_line(snap, m);
-    let (toggle, toggle_icon) = if s.settings_open { ("Close settings", &CLOSE) } else { ("Settings", &GEAR) };
     row()
         .key("footer")
         .w_full()
         .items_center()
         .gap(12.0)
-        .child(row().gap(28.0).items_center().child(account_badge(s, m, solid)).child(progress))
+        .child(match account_badge(s, m, solid) {
+            Some(badge) => row().gap(28.0).items_center().child(badge).child(progress),
+            None => progress,
+        })
         .child(el().grow(1.0))
         .child(text(status).key("status").font(BODY).color(status_color).shrink().truncate())
         .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
-        .child(icon_button("settings-toggle", toggle, toggle_icon, m, |s: &mut State| {
-            if s.settings_open {
-                close_settings(s);
-            } else {
-                s.settings_open = true;
-                s.settings_message = None;
-            }
-        }))
 }
 
 /// Leaves settings, discarding unsaved edits.
@@ -1105,7 +1123,7 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
         s.settings_message = Some("Sign-in cancelled.".into());
         return;
     }
-    // Started from the header, Settings is closed: open it so a problem below can be read.
+    // Show a problem under Account, where it can be read.
     let fail = |s: &mut State, message: String| {
         s.open_settings(SettingsTab::Account);
         s.settings_message = Some(message);
@@ -1233,29 +1251,25 @@ fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl In
         .child(text(label).font(LABEL).color(m.text))
 }
 
-/// Bottom left: who keypulse uploads as. The avatar and name when signed in (pressing it opens
-/// Settings), else a prompt that starts the browser sign-in. Privacy Mode blurs the name and email
-/// until the pointer is over the badge.
-fn account_badge(s: &State, m: &Mono, solid: bool) -> El {
-    let name = s.account.as_ref().and_then(Account::display_name);
-    let (title, subtitle, face) = match (name, s.has_token) {
-        (Some(name), _) => {
-            let account = s.account.as_ref().expect("name comes from the account");
-            let subtitle = match (&account.name, &account.email) {
-                (Some(_), Some(email)) if email != name => email.clone(),
-                _ => "Signed in".to_owned(),
-            };
-            (name.to_owned(), subtitle, avatar(s.avatar.as_ref(), Some(name), m))
-        }
-        (None, true) => ("Connected".to_owned(), "Upload token saved".to_owned(), avatar(None, None, m)),
-        (None, false) => ("Not signed in".to_owned(), String::new(), avatar(None, None, m)),
-    };
-    let mut words = col().gap(2.0).max_w(200.0).child(text(title).key("account/name").font(LABEL).color(m.text).truncate());
-    if !subtitle.is_empty() {
-        words = words.child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
+/// Bottom left: who keypulse uploads as, once `/v1/me` has said; pressing it opens Settings. Nothing while
+/// signed out, or while a token's profile is unknown. Privacy Mode blurs the name and email until the
+/// pointer is over the badge.
+fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
+    if !s.has_token {
+        return None;
     }
-    let private = s.config.privacy_mode && name.is_some();
-    if private && !s.identity_hovered {
+    let account = s.account.as_ref()?;
+    let name = account.display_name()?;
+    let subtitle = match (&account.name, &account.email) {
+        (Some(_), Some(email)) if email != name => email.clone(),
+        _ => "Signed in".to_owned(),
+    };
+    let mut words = col()
+        .gap(2.0)
+        .max_w(200.0)
+        .child(text(name).key("account/name").font(LABEL).color(m.text).truncate())
+        .child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
+    if s.config.privacy_mode && !s.identity_hovered {
         words = words.child(privacy_veil(m, solid));
     }
     // Tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
@@ -1264,21 +1278,17 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> El {
         .gap(10.0)
         .items_center()
         .on_hover_change(|s: &mut State, inside, _| s.identity_hovered = inside)
-        .child(face)
-        .child(words);
-    if s.has_token {
-        let help = match name {
-            Some(name) => format!("Signed in to keypulse.cubityfir.st as {name}"),
-            None => "Connected to keypulse.cubityfir.st".to_owned(),
-        };
-        badge.role("button").label("Account settings").help(help).focusable(true).on_press(|s: &mut State| {
+        .child(avatar(s.avatar.as_ref(), name, m))
+        .child(words)
+        .role("button")
+        .label("Account settings")
+        .help(format!("Signed in to keypulse.cubityfir.st as {name}"))
+        .focusable(true)
+        .on_press(|s: &mut State| {
             s.open_settings(SettingsTab::Account);
             s.settings_message = None;
-        })
-    } else {
-        let label = if s.sign_in.is_some() { "Cancel sign-in" } else { "Sign in" };
-        badge.child(button("account/sign-in", label, m, sign_in))
-    }
+        });
+    Some(badge)
 }
 
 /// Laid over the name and email in Privacy Mode: frosted glass, or a plain cover when the system
@@ -1293,14 +1303,13 @@ fn privacy_veil(m: &Mono, solid: bool) -> El {
     if solid { veil.fill(m.key).border(1.0, m.edge) } else { veil.backdrop_blur(6.0) }
 }
 
-/// A round profile picture, the name's initials, or a person outline.
-fn avatar(picture: Option<&Pixels>, name: Option<&str>, m: &Mono) -> El {
+/// A round profile picture, or the name's initials.
+fn avatar(picture: Option<&Pixels>, name: &str, m: &Mono) -> El {
     const SIZE: f32 = 32.0;
     let circle = el().key("account/avatar").size(SIZE, SIZE).radius(SIZE / 2.0).border(1.0, m.edge);
-    match (picture, name) {
-        (Some(picture), _) => circle.pixels_fit(picture, SurfaceFit::Fill),
-        (None, Some(name)) => circle.fill(m.key).center().child(text(account::initials(name)).font(SMALL).color(m.text)),
-        (None, None) => circle.fill(m.key).center().child(icon(&USER, 16.0).color(m.dim)),
+    match picture {
+        Some(picture) => circle.pixels_fit(picture, SurfaceFit::Fill),
+        None => circle.fill(m.key).center().child(text(account::initials(name)).font(SMALL).color(m.text)),
     }
 }
 
@@ -1335,16 +1344,10 @@ static GEAR: Icon = Icon {
     body: r#"<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z" stroke="currentColor" stroke-width="2" fill="none"/>"#,
 };
 
-static CLOSE: Icon = Icon {
-    name: "keypulse-close",
+static ARROW_LEFT: Icon = Icon {
+    name: "keypulse-arrow-left",
     view: 24.0,
-    body: r#"<path d="M18 6L6 18M6 6l12 12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-static USER: Icon = Icon {
-    name: "keypulse-user",
-    view: 24.0,
-    body: r#"<path d="M17 8a5 5 0 1 1-10 0a5 5 0 1 1 10 0z" stroke="currentColor" stroke-width="2" fill="none"/><path d="M20 21a8 8 0 0 0-16 0" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/>"#,
+    body: r#"<path d="M12 19l-7-7 7-7M19 12H5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// `1234567` → `1,234,567`.
@@ -1409,8 +1412,8 @@ pub fn scene_privacy(s: &mut State) {
 }
 
 pub fn scene_settings(s: &mut State) {
+    scene_lit(s);
     s.settings_open = true;
-    s.has_token = true;
 }
 
 pub fn scene_settings_pulse(s: &mut State) {
@@ -1485,13 +1488,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_toggle_swaps_the_keyboard_for_the_form() {
+    fn settings_gear_swaps_the_keyboard_for_the_form() {
         let mut rt = runtime();
         rt.frame(0.0);
-        let (x, y) = rt.find("settings-toggle").unwrap();
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
+        press(&mut rt, "tab/settings");
         assert!(rt.state.settings_open);
         assert!(rt.find("settings/endpoint").is_some());
         assert!(rt.find("key/KeyA").is_none());
@@ -1548,7 +1548,7 @@ mod tests {
     fn advanced_tracking_switch_applies_at_once() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/general");
         press(&mut rt, "settings/advanced/switch");
         assert!(rt.state.config.advanced_tracking);
@@ -1564,7 +1564,7 @@ mod tests {
         rt.state.commands = Some(tx);
         rt.state.words = WordView::demo();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/danger");
 
         press(&mut rt, "settings/danger/words");
@@ -1635,7 +1635,7 @@ mod tests {
     fn settings_offer_install_only_when_portable() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/start-with-windows").is_some());
         press(&mut rt, "settings/install-now");
@@ -1652,13 +1652,17 @@ mod tests {
     fn footer_shows_who_is_signed_in() {
         let mut rt = runtime();
         rt.frame(0.0);
-        assert!(rt.find("account/sign-in").is_some(), "signed out offers sign-in");
+        assert!(rt.find("account").is_none(), "nothing while signed out");
 
         let mut rt = runtime();
         rt.state.has_token = true;
-        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
         rt.frame(0.0);
-        assert!(rt.find("account/sign-in").is_none());
+        assert!(rt.find("account").is_none(), "nothing for a token whose profile is unknown");
+
+        rt.update(|s, _| {
+            s.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        });
+        rt.frame(1.0 / 60.0);
         let (x, y) = rt.find("account").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1702,9 +1706,12 @@ mod tests {
         press(&mut rt, "tab/words");
         assert_eq!(rt.state.page, Page::Words);
 
-        // In settings the header offers its tabs instead of the pages.
-        press(&mut rt, "settings-toggle");
+        // In settings the header offers its tabs instead of the pages, and a back arrow where the gear was.
+        let gear = rt.find("tab/settings").unwrap();
+        press(&mut rt, "tab/settings");
         assert!(rt.find("tab/keys").is_none());
+        assert!(rt.find("tab/settings").is_none());
+        assert_eq!(rt.find("settings/back"), Some(gear), "back sits where the gear was");
         assert!(rt.find("settings/token").is_some(), "Account is the first tab");
         press(&mut rt, "settings/tab/pulse");
         assert!(rt.find("settings/token").is_none());
@@ -1712,8 +1719,8 @@ mod tests {
         press(&mut rt, "settings/tab/general");
         assert!(rt.find("settings/apps/switch").is_some());
 
-        // Closing settings brings the pages back, where you left off.
-        press(&mut rt, "settings-toggle");
+        // The back arrow brings the pages back, where you left off.
+        press(&mut rt, "settings/back");
         assert!(!rt.state.settings_open);
         assert_eq!(rt.state.page, Page::Words);
         press(&mut rt, "tab/keys");
@@ -1724,7 +1731,7 @@ mod tests {
     fn each_settings_tab_saves_only_its_own_fields() {
         let mut rt = runtime();
         rt.frame(0.0);
-        press(&mut rt, "settings-toggle");
+        press(&mut rt, "tab/settings");
         rt.state.device_name = TextEdit::new("Desk");
         press(&mut rt, "settings/tab/pulse");
         rt.state.every_keys = TextEdit::new("1,000");
