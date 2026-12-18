@@ -34,7 +34,8 @@ const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 
 pub enum Command {
     PushNow,
-    SaveSettings { config: Config, token: Option<String> },
+    /// `quiet` saves without a "Saved." line, for switches that save as they're flipped.
+    SaveSettings { config: Config, token: Option<String>, quiet: bool },
     /// The browser sign-in finished ([`crate::connect`]). `flow` is that sign-in's cancel flag,
     /// which also identifies it.
     /// `origin` is the server the sign-in talked to; its token is only good there.
@@ -214,7 +215,7 @@ impl Engine {
                     return;
                 }
                 Ok(Command::PushNow) => self.push_now(),
-                Ok(Command::SaveSettings { config, token }) => self.save_settings(config, token),
+                Ok(Command::SaveSettings { config, token, quiet }) => self.save_settings(config, token, quiet),
                 Ok(Command::SignIn { flow, origin, outcome }) => self.signed_in(flow, origin, outcome),
                 Ok(Command::SignOut) => self.sign_out(),
                 Ok(Command::ClearHeatmaps) => {
@@ -437,8 +438,8 @@ impl Engine {
         }
     }
 
-    fn save_settings(&mut self, config: Config, token: Option<String>) {
-        let mut message = "Saved.".to_owned();
+    fn save_settings(&mut self, config: Config, token: Option<String>, quiet: bool) {
+        let mut message = (!quiet).then(|| "Saved.".to_owned());
         let mut identity_changed = config.endpoint != self.config.endpoint;
         let from_env = std::env::var("KEYPULSE_TOKEN").is_ok_and(|t| !t.is_empty());
         let token = token.filter(|t| !t.trim().is_empty());
@@ -456,7 +457,7 @@ impl Engine {
             });
         };
         if token.is_some() && from_env {
-            message = "KEYPULSE_TOKEN is set, so the pasted token wasn't saved.".into();
+            message = Some("KEYPULSE_TOKEN is set, so the pasted token wasn't saved.".into());
         } else if let Some(token) = &token {
             match self.store.write_token(token.trim()) {
                 Ok(()) => {
@@ -464,7 +465,7 @@ impl Engine {
                     self.token = Some(token.trim().to_owned());
                 }
                 Err(err) if server_changed => return keep_server(self, err),
-                Err(err) => message = err,
+                Err(err) => message = Some(err),
             }
         } else if server_changed {
             // A token belongs to the server that issued it: don't send it to another one. Clear
@@ -475,11 +476,11 @@ impl Engine {
                 return keep_server(self, err);
             }
             if !from_env && self.token.take().is_some() {
-                message = if origin_of(&config).is_some() {
+                message = Some(if origin_of(&config).is_some() {
                     "Saved. The server changed, so sign in again for it.".into()
                 } else {
                     "Saved. Uploads are off, and the token was forgotten.".into()
-                };
+                });
             }
         }
         if identity_changed {
@@ -505,7 +506,9 @@ impl Engine {
         self.retry = FIRST_RETRY;
         let has_token = self.token.is_some();
         self.handle.update(move |s, _| {
-            s.settings_message = Some(message);
+            if message.is_some() {
+                s.settings_message = message;
+            }
             s.has_token = has_token;
         });
     }

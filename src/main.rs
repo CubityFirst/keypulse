@@ -165,7 +165,7 @@ impl State {
             self.shared.advanced.store(on, std::sync::atomic::Ordering::SeqCst);
             self.shared.advanced_toggles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        self.send(Command::SaveSettings { config: self.config.clone(), token: None });
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
 
     /// Turns app tracking on or off straight away, and saves that setting alone. The hook reads
@@ -173,7 +173,7 @@ impl State {
     pub fn set_track_apps(&mut self, on: bool) {
         self.config.track_apps = on;
         self.shared.track_apps.store(on, Relaxed);
-        self.send(Command::SaveSettings { config: self.config.clone(), token: None });
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
 }
 

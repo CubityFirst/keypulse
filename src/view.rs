@@ -1059,7 +1059,7 @@ fn save_account(s: &mut State) {
         flow.store(true, Ordering::Relaxed);
     }
     s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token });
+    s.send(Command::SaveSettings { config: config.clone(), token, quiet: false });
     s.reset_account_form(&config);
     s.config = config;
 }
@@ -1077,7 +1077,7 @@ fn save_pulse(s: &mut State) {
     };
     let config = Config { push_every_keys, push_every_hours, ..s.config.clone() };
     s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token: None });
+    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: false });
     s.reset_pulse_form(&config);
     s.config = config;
 }
