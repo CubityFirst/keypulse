@@ -487,7 +487,9 @@ impl Engine {
             if let Err(err) = self.store.delete_token() {
                 return keep_server(self, err);
             }
-            if !from_env && self.token.take().is_some() {
+            // Quiet saves leave the line alone (it may be saying why settings stayed open); the
+            // footer already says to sign in again.
+            if !from_env && self.token.take().is_some() && !quiet {
                 message = Some(if origin_of(&config).is_some() {
                     "Saved. The server changed, so sign in again for it.".into()
                 } else {
