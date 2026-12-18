@@ -1027,13 +1027,6 @@ mod tests {
         assert!(rt.find("settings/install-now").is_none());
     }
 
-    fn press(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-    }
-
     #[test]
     fn numbers_are_grouped() {
         assert_eq!(group(0), "0");
