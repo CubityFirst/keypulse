@@ -4,9 +4,10 @@
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
 //! without rebuilding this view.
 
-use rune::{Color, Cx, El, Live, Spring, TextStyle, TextEdit, col, el, oklch, oklcha, row, text, text_input};
+use rune::{Color, Cx, El, IntoPressHandler, Live, LoginItemStatus, Spring, TextStyle, TextEdit, Tx, col, el, oklch, oklcha, row, text, text_input};
 
 use crate::State;
+use crate::install;
 use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
 use crate::store::Config;
 use crate::sync::{Command, Snapshot};
@@ -79,7 +80,9 @@ impl Mono {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let m = Mono::new(cx.system_dark());
     cx.caption_color(m.text);
-    let body = if s.settings_open {
+    let body = if let Some(prompt) = &s.setup {
+        setup(prompt, &m)
+    } else if s.settings_open {
         settings(s, &m)
     } else {
         row()
@@ -308,6 +311,7 @@ fn settings(s: &State, m: &Mono) -> El {
             field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours),
         ))
         .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name))
+        .child(install_row(s, m))
         .child(
             row()
                 .gap(12.0)
@@ -315,6 +319,119 @@ fn settings(s: &State, m: &Mono) -> El {
                 .child(button("settings/save", "Save", m, save_settings))
                 .child(text(s.settings_message.clone().unwrap_or_default()).key("settings/message").font(BODY).color(m.dim)),
         )
+}
+
+/// Start with Windows, and installing (or where to uninstall).
+fn install_row(s: &State, m: &Mono) -> El {
+    let on = s.start_with_windows.is_enabled();
+    let mut line = row()
+        .key("settings/install")
+        .w_full()
+        .gap(16.0)
+        .items_center()
+        .child(checkbox("settings/start-with-windows", "Start with Windows", on, m, toggle_start_with_windows));
+    if s.start_with_windows == LoginItemStatus::RequiresApproval {
+        line = line.child(text("Turned off in Task Manager › Startup apps").font(SMALL).color(m.dim));
+    }
+    line = line.child(el().grow(1.0));
+    if s.installed {
+        line.child(text("Installed · uninstall from Windows Settings › Apps").font(SMALL).color(m.dim))
+    } else {
+        line.child(button("settings/install-now", "Install keypulse…", m, |s: &mut State| {
+            s.setup = Some(install::Prompt { start_with_windows: s.start_with_windows.is_enabled(), ..Default::default() });
+        }))
+    }
+}
+
+fn toggle_start_with_windows(s: &mut State) {
+    if s.commands.is_none() {
+        return; // Headless: don't touch the system.
+    }
+    match install::set_start_with_windows(!s.start_with_windows.is_enabled()) {
+        Ok(status) => s.start_with_windows = status,
+        Err(err) => s.settings_message = Some(err),
+    }
+}
+
+/// The first-run offer: install for this user, or keep running from here.
+fn setup(prompt: &install::Prompt, m: &Mono) -> El {
+    let mut actions = row()
+        .gap(12.0)
+        .items_center()
+        .child(button("setup/install", "Install", m, install_now))
+        .child(button("setup/portable", "Keep portable", m, |s: &mut State| {
+            if s.commands.is_some() {
+                install::keep_portable();
+            }
+            s.setup = None;
+        }));
+    if let Some(err) = &prompt.error {
+        actions = actions.child(text(err.clone()).key("setup/error").font(BODY).color(m.text).shrink().truncate());
+    }
+    col()
+        .key("setup")
+        .w(560.0)
+        .gap(14.0)
+        .child(text("Install keypulse?").font(STAT).color(m.text))
+        .child(
+            text(
+                "keypulse will copy itself to your Programs folder (%LOCALAPPDATA%\\Programs\\keypulse) and \
+                 appear in Windows Settings › Apps, where you can uninstall it. It doesn't need admin \
+                 rights, and your counts carry over.",
+            )
+            .w_full()
+            .wrap()
+            .font(BODY)
+            .color(m.dim),
+        )
+        .child(checkbox("setup/start-menu", "Add to Start menu", prompt.start_menu, m, |s: &mut State| {
+            if let Some(p) = &mut s.setup {
+                p.start_menu = !p.start_menu;
+            }
+        }))
+        .child(checkbox(
+            "setup/start-with-windows",
+            "Start with Windows, in the tray",
+            prompt.start_with_windows,
+            m,
+            |s: &mut State| {
+                if let Some(p) = &mut s.setup {
+                    p.start_with_windows = !p.start_with_windows;
+                }
+            },
+        ))
+        .child(actions)
+        .child(text("Keep portable runs it from where it is and won't ask again; Settings can install it later.").font(SMALL).color(m.label))
+}
+
+/// Installs, then quits so `main` can start the installed copy.
+fn install_now(s: &mut State, tx: &mut Tx) {
+    let Some(prompt) = s.setup.clone() else { return };
+    if s.commands.is_none() {
+        return; // Headless: don't touch the system.
+    }
+    match install::install(&prompt) {
+        Ok(()) => tx.quit(),
+        Err(err) => s.setup = Some(install::Prompt { error: Some(err), ..prompt }),
+    }
+}
+
+fn checkbox<M>(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
+    let mut tick = el().size(16.0, 16.0).radius(4.0).border(1.0, if on { m.text } else { m.glow_edge }).center();
+    if on {
+        tick = tick.child(el().size(8.0, 8.0).radius(2.0).fill(m.text));
+    }
+    row()
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .gap(10.0)
+        .items_center()
+        .on_press(on_press)
+        .child(tick)
+        .child(text(label).font(BODY).color(m.text))
 }
 
 fn save_settings(s: &mut State) {
@@ -374,7 +491,7 @@ fn field(
     col().key(key).gap(6.0).child(text(label).font(SMALL).color(m.dim)).child(input)
 }
 
-fn button(key: &'static str, label: &'static str, m: &Mono, on_press: impl Fn(&mut State) + 'static) -> El {
+fn button<M>(key: &'static str, label: &'static str, m: &Mono, on_press: impl IntoPressHandler<M>) -> El {
     row()
         .key(key)
         .role("button")
@@ -492,6 +609,45 @@ mod tests {
         assert!(rt.state.settings_open);
         assert!(rt.find("settings/endpoint").is_some());
         assert!(rt.find("key/KeyA").is_none());
+    }
+
+    #[test]
+    fn install_offer_toggles_and_keeps_portable() {
+        let mut rt = runtime();
+        rt.state.setup = Some(install::Prompt::default());
+        rt.frame(0.0);
+        assert!(rt.find("key/KeyA").is_none(), "the offer replaces the keyboard");
+        press(&mut rt, "setup/start-menu");
+        press(&mut rt, "setup/start-with-windows");
+        let prompt = rt.state.setup.clone().unwrap();
+        assert!(!prompt.start_menu);
+        assert!(prompt.start_with_windows);
+        press(&mut rt, "setup/portable");
+        assert!(rt.state.setup.is_none());
+        assert!(rt.find("key/KeyA").is_some());
+    }
+
+    #[test]
+    fn settings_offer_install_only_when_portable() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "settings-toggle");
+        assert!(rt.find("settings/start-with-windows").is_some());
+        press(&mut rt, "settings/install-now");
+        assert!(rt.state.setup.is_some());
+
+        let mut rt = runtime();
+        rt.state.installed = true;
+        rt.state.settings_open = true;
+        rt.frame(0.0);
+        assert!(rt.find("settings/install-now").is_none());
+    }
+
+    fn press(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
     }
 
     #[test]

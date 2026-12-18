@@ -17,6 +17,24 @@ The project pins Rust **1.99.1** in `rust-toolchain.toml`, because Rune needs it
 
 Closing the window keeps keypulse counting in the system tray. To stop it, choose **Quit** from the tray menu. Only one copy runs at a time.
 
+## Install
+
+There's no separate installer. The first time a release build runs from anywhere else, such as Downloads, it offers to install itself for the current user. No admin rights are needed:
+
+- It copies itself to `%LOCALAPPDATA%\Programs\keypulse` and starts from there.
+- It adds a Start menu shortcut, unless you untick it.
+- It adds an entry under **Settings › Apps**, so you can uninstall it like any other app.
+- If you tick **Start with Windows**, it starts in the tray when you sign in.
+
+To skip installing, choose **Keep portable**. It won't ask again, and you can install later from Settings. Settings also has **Start with Windows**. If you turn keypulse off under Task Manager › Startup apps, it stays off until you turn it back on there. Debug builds never offer to install on their own.
+
+Uninstalling (from Settings › Apps, or `keypulse.exe --uninstall`) asks a running copy to save and quit, and removes the startup entry. It then asks whether to delete your data as well:
+
+- **No** (the default) keeps `%APPDATA%\keypulse` and the upload token, ready for a reinstall.
+- **Yes** deletes them too.
+
+`--uninstall --quiet` never asks and keeps the data. Rune's `win_install` handles the Start menu shortcut, the Apps entry and removal; see `src/install.rs`.
+
 ## Connect it
 
 1. Sign in at keypulse.cubityfir.st. Under **Devices**, create an upload token (`kp_…`).
@@ -62,6 +80,7 @@ For development, these environment variables override the saved settings: `KEYPU
 | `src/stats.rs` | Lock-free counters, tallies, batches, and the `Live<f32>` glows. |
 | `src/sync.rs` | Sealing batches, uploads and retries, saving state, and the UI snapshot. |
 | `src/store.rs` | Config and state files, and the token in the credential store. |
+| `src/install.rs` | Installing for the current user, Start with Windows, and uninstalling. |
 | `src/view.rs` | The UI. Glows are `Live` values set straight from the input thread, so a keypress repaints one key without rebuilding the view. |
 | `worker/` | The Cloudflare Worker (site and ingest), configured with `cf` and `cloudflare.config.ts`. |
 

@@ -170,7 +170,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -413,6 +413,7 @@ name = "keypulse"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "rune-update",
  "serde",
  "serde_json",
  "ureq",
@@ -1068,6 +1069,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
@@ -1251,6 +1257,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
+dependencies = [
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-sha",
+ "rune-win32",
+]
+
+[[package]]
 name = "rune-vector"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=5ddf09951a2c828fb33f9e4dab145f8a708a73ad#5ddf09951a2c828fb33f9e4dab145f8a708a73ad"
@@ -1348,7 +1366,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
