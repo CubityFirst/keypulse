@@ -324,9 +324,10 @@ export const JS = String.raw`
 		const shapeSel = kbForm.elements.keyboard_shape;
 		const legendSel = kbForm.elements.keyboard_legend;
 		const update = () => {
-			const labels = legends[legendSel.value] || {};
+			const legend = legends[legendSel.value] || {};
 			for (const box of kbPreview.querySelectorAll("[data-shape]")) {
 				box.hidden = box.dataset.shape !== shapeSel.value;
+				const labels = legend[box.dataset.shape.startsWith("iso") ? "iso" : "ansi"] || {};
 				for (const g of box.querySelectorAll("g[data-code]")) {
 					const text = g.querySelector("text");
 					if (text && g.dataset.code in labels) text.textContent = labels[g.dataset.code];

@@ -777,9 +777,10 @@ describe("public profiles", () => {
 				.replaceAll("&lt;", "<")
 				.replaceAll("&gt;", ">"),
 		);
-		expect(legends.colemak.KeyE).toBe("F");
-		expect(legends.azerty.IntlBackslash).toBe("<");
-		expect(legends.qwerty.KeyE).toBe("E");
+		expect(legends.colemak.ansi.KeyE).toBe("F");
+		expect(legends.azerty.iso.IntlBackslash).toBe("<");
+		expect(legends.qwerty.ansi.Backslash).toBe("\\");
+		expect(legends.qwerty.iso.Backslash).toBe("#");
 
 		// Unknown values are refused without touching anything; a form without the fields keeps them.
 		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_shape: "hhkb" });

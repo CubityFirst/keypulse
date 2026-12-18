@@ -1034,14 +1034,16 @@ function profilePanel(
 	</section>`;
 }
 
-/** Every legend's key labels, keyed by code, so app.js can relabel the account preview live. */
-function legendLabels(): Record<string, Record<string, string>> {
-	const out: Record<string, Record<string, string>> = {};
+/** Key labels by legend, then ANSI or ISO, then code, so app.js can relabel the account preview live. */
+function legendLabels(): Record<string, Record<string, Record<string, string>>> {
+	const out: Record<string, Record<string, Record<string, string>>> = {};
 	for (const legend of Object.keys(LEGENDS) as Legend[]) {
-		const labels: Record<string, string> = {};
+		out[legend] = {};
+		// Some codes differ by shape: Backslash is "\" on ANSI but "#" on ISO.
 		for (const shape of ["ansi", "iso"] as const)
-			for (const cap of board({ shape, legend }).caps) labels[cap.code] = cap.label;
-		out[legend] = labels;
+			out[legend][shape] = Object.fromEntries(
+				board({ shape, legend }).caps.map((cap) => [cap.code, cap.label]),
+			);
 	}
 	return out;
 }
