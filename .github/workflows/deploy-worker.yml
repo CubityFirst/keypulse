@@ -1,9 +1,10 @@
 name: Deploy worker
 
 # Tests the Worker (site + ingest at keypulse.cubityfir.st) on every pull request that touches worker/,
-# and deploys it on every push to main that does. Prod D1 migrations are applied before the deploy,
-# so a schema change and the code that needs it ship together. Secrets set on the Worker
-# (OIDC_CLIENT_ID, OIDC_CLIENT_SECRET) are kept by cf deploy; CI never sees them.
+# and deploys it on every push to main that does. A manual run deploys only from main, never from
+# another branch. Prod D1 migrations are applied before the deploy, so a schema change and the
+# code that needs it ship together. Secrets set on the Worker (OIDC_CLIENT_ID, OIDC_CLIENT_SECRET)
+# are kept by cf deploy; CI never sees them.
 #
 # Repository secrets: CLOUDFLARE_API_TOKEN (Workers Scripts, Workers Routes and D1 edit) and
 # CLOUDFLARE_ACCOUNT_ID.
@@ -61,14 +62,14 @@ jobs:
         run: npx cf deploy --prebuilt --dry-run
 
       - name: Apply D1 migrations
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main'
         run: npx cf d1 migrations apply "$D1_DATABASE_ID"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: Deploy
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main'
         run: |
           title="${COMMIT_MESSAGE%%$'\n'*}"
           message="${GITHUB_SHA::7} ${title:-manual deploy}"
