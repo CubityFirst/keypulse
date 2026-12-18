@@ -36,7 +36,7 @@ use crate::heatmap::{HeatView, Heatmap};
 use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
-use crate::view::{Page, SettingsTab};
+use crate::view::{Danger, Page, SettingsTab};
 use crate::words::WordView;
 
 pub const APP_ID: &str = "app.keypulse";
@@ -69,10 +69,8 @@ pub struct State {
     /// Whether this copy runs from the install folder.
     pub installed: bool,
     pub start_with_windows: rune::LoginItemStatus,
-    /// "Clear word data" was pressed once; the next press clears it.
-    pub confirm_clear_words: bool,
-    /// "Clear heatmaps" was pressed once; the next press clears them.
-    pub confirm_clear_heat: bool,
+    /// A Danger zone button pressed once; the next press clears that data.
+    pub confirm_clear: Option<Danger>,
     pub settings_message: Option<String>,
     /// The browser sign-in in progress, as its cancel flag.
     pub sign_in: Option<Arc<AtomicBool>>,
@@ -103,8 +101,7 @@ impl State {
             setup: None,
             installed: false,
             start_with_windows: rune::LoginItemStatus::Disabled,
-            confirm_clear_words: false,
-            confirm_clear_heat: false,
+            confirm_clear: None,
             settings_message: None,
             sign_in: None,
             endpoint: TextEdit::new(""),
@@ -231,6 +228,7 @@ fn main() {
             ("settings", view::scene_settings),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
+            ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),
             ("words", view::scene_words),
             ("words-off", view::scene_words_off),

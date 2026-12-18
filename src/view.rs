@@ -178,21 +178,17 @@ fn tabs(s: &State, m: &Mono) -> El {
                 if s.settings_tab != t {
                     s.settings_tab = t;
                     s.settings_message = None;
-                    s.confirm_clear_words = false;
+                    s.confirm_clear = None;
                 }
             })
         };
         return strip
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
             .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
-            .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"));
+            .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
+            .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
-    let page_tab = |page: Page, key: &'static str, label: &'static str| {
-        tab(key, label, s.page == page, m, move |s: &mut State| {
-            s.page = page;
-            s.confirm_clear_heat = false;
-        })
-    };
+    let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
     strip
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
         .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
@@ -346,18 +342,7 @@ fn heatmap(s: &State, m: &Mono) -> El {
         .gap(12.0)
         .items_center()
         .child(desktop)
-        .child(
-            row()
-                .gap(16.0)
-                .items_center()
-                .child(text(caption).key("heatmap/caption").font(SMALL).color(m.dim))
-                .child(button(
-                    "heatmap/clear",
-                    if s.confirm_clear_heat { "Press again to clear" } else { "Clear heatmaps" },
-                    m,
-                    clear_heatmaps,
-                )),
-        )
+        .child(text(caption).key("heatmap/caption").font(SMALL).color(m.dim))
 }
 
 /// The rectangle around every display, `[x, y, w, h]` in physical pixels.
@@ -454,7 +439,7 @@ fn close_settings(s: &mut State) {
     }
     s.settings_open = false;
     s.settings_message = None;
-    s.confirm_clear_words = false;
+    s.confirm_clear = None;
     let config = s.config.clone();
     s.reset_form(config);
 }
@@ -493,6 +478,8 @@ pub enum SettingsTab {
     Pulse,
     /// Installing, starting with Windows, and what gets tracked.
     General,
+    /// Clearing what's been counted on this computer.
+    Danger,
 }
 
 fn settings(s: &State, m: &Mono) -> El {
@@ -500,6 +487,7 @@ fn settings(s: &State, m: &Mono) -> El {
         SettingsTab::Account => account_tab(s, m),
         SettingsTab::Pulse => pulse_tab(s, m),
         SettingsTab::General => general_tab(s, m),
+        SettingsTab::Danger => danger_tab(s, m),
     };
     col().key("settings").w(800.0).child(panel)
 }
@@ -575,6 +563,124 @@ fn general_tab(s: &State, m: &Mono) -> El {
         .child(apps_row(s, m))
         .child(el().grow(1.0))
         .child(save_row(None, s, m))
+}
+
+/// Data counted on this computer that can be cleared from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Danger {
+    /// The keys, clicks, scroll and travel totals in the header.
+    Totals,
+    Clicks,
+    Hover,
+    /// Advanced Tracking's words, phrases and sentences.
+    Words,
+}
+
+impl Danger {
+    fn key(self) -> &'static str {
+        match self {
+            Danger::Totals => "settings/danger/totals",
+            Danger::Clicks => "settings/danger/clicks",
+            Danger::Hover => "settings/danger/hover",
+            Danger::Words => "settings/danger/words",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Danger::Totals => "Lifetime totals",
+            Danger::Clicks => "Click heatmap",
+            Danger::Hover => "Hover heatmap",
+            Danger::Words => "Word data",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Danger::Totals => "Zeroes the keys, clicks, scroll and travel above. Counts not yet pushed still upload.",
+            Danger::Clicks => "Forgets where you clicked, on every display.",
+            Danger::Hover => "Forgets where the pointer rested, on every display.",
+            Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Danger::Totals => "Reset totals",
+            Danger::Clicks | Danger::Hover => "Clear heatmap",
+            Danger::Words => "Clear word data",
+        }
+    }
+
+    fn done(self) -> &'static str {
+        match self {
+            Danger::Totals => "Lifetime totals reset.",
+            Danger::Clicks => "Click heatmap cleared.",
+            Danger::Hover => "Hover heatmap cleared.",
+            Danger::Words => "Word data cleared.",
+        }
+    }
+}
+
+/// Clearing local data, one kind at a time. Each button asks once before it clears.
+fn danger_tab(s: &State, m: &Mono) -> El {
+    let mut rows = col().w_full().gap(8.0);
+    for danger in [Danger::Totals, Danger::Clicks, Danger::Hover, Danger::Words] {
+        rows = rows.child(danger_row(danger, s, m));
+    }
+    panel("settings/danger", "Danger zone").child(rows).child(
+        row()
+            .gap(12.0)
+            .items_center()
+            .h(32.0)
+            .child(
+                text(s.settings_message.clone().unwrap_or_else(|| "Clears this computer's copy only. Anything already uploaded stays on the site.".into()))
+                    .key("settings/message")
+                    .font(BODY)
+                    .color(m.dim)
+                    .shrink()
+                    .truncate(),
+            ),
+    )
+}
+
+fn danger_row(danger: Danger, s: &State, m: &Mono) -> El {
+    let asking = s.confirm_clear == Some(danger);
+    row()
+        .w_full()
+        .h(32.0)
+        .gap(12.0)
+        .items_center()
+        .child(
+            col()
+                .gap(3.0)
+                .shrink()
+                .child(text(danger.title()).font(LABEL).color(m.text))
+                .child(text(danger.detail()).font(SMALL).color(m.dim).truncate()),
+        )
+        .child(el().grow(1.0))
+        .child(button(danger.key(), if asking { "Press again to clear" } else { danger.action() }, m, move |s: &mut State| clear(s, danger)))
+}
+
+/// Asks on the first press, and clears `danger` on the second.
+fn clear(s: &mut State, danger: Danger) {
+    if s.confirm_clear != Some(danger) {
+        s.confirm_clear = Some(danger);
+        s.settings_message = None;
+        return;
+    }
+    s.confirm_clear = None;
+    match danger {
+        Danger::Totals => s.send(Command::ResetTotals),
+        Danger::Clicks => s.send(Command::ClearHeatmap(heatmap::Layer::Clicks)),
+        Danger::Hover => s.send(Command::ClearHeatmap(heatmap::Layer::Hover)),
+        Danger::Words => {
+            s.send_words(words::Command::Clear);
+            s.words = WordView::default();
+            s.word_pick = None;
+        }
+    }
+    s.settings_message = Some(danger.done().into());
 }
 
 /// The body of a settings tab. Every tab is as tall as the tallest, so switching doesn't move
@@ -708,7 +814,7 @@ fn checkbox<M>(key: &'static str, label: &'static str, on: bool, m: &Mono, on_pr
         .child(text(label).font(BODY).color(m.text))
 }
 
-/// The Advanced Tracking switch, which applies straight away, and clearing its data.
+/// The Advanced Tracking switch, which applies straight away.
 fn advanced_row(s: &State, m: &Mono) -> El {
     let on = s.config.advanced_tracking;
     row()
@@ -732,13 +838,6 @@ fn advanced_row(s: &State, m: &Mono) -> El {
                         .truncate(),
                 ),
         )
-        .child(el().grow(1.0))
-        .child(button(
-            "settings/clear-words",
-            if s.confirm_clear_words { "Press again to clear" } else { "Clear word data" },
-            m,
-            clear_words,
-        ))
 }
 
 /// The app-tracking switch, which applies straight away and leaves the rest of the form as typed.
@@ -765,29 +864,6 @@ fn apps_row(s: &State, m: &Mono) -> El {
                         .truncate(),
                 ),
         )
-}
-
-/// Clears the click and hover heatmaps on the second press.
-fn clear_heatmaps(s: &mut State) {
-    if !s.confirm_clear_heat {
-        s.confirm_clear_heat = true;
-        return;
-    }
-    s.confirm_clear_heat = false;
-    s.send(Command::ClearHeatmaps);
-}
-
-/// Clears Advanced Tracking's counts on the second press.
-fn clear_words(s: &mut State) {
-    if !s.confirm_clear_words {
-        s.confirm_clear_words = true;
-        return;
-    }
-    s.confirm_clear_words = false;
-    s.send_words(words::Command::Clear);
-    s.words = WordView::default();
-    s.word_pick = None;
-    s.settings_message = Some("Word data cleared.".into());
 }
 
 /// An on/off switch.
@@ -1290,6 +1366,12 @@ pub fn scene_settings_general(s: &mut State) {
     s.settings_tab = SettingsTab::General;
 }
 
+pub fn scene_settings_danger(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::Danger;
+    s.confirm_clear = Some(Danger::Hover);
+}
+
 pub fn scene_words(s: &mut State) {
     scene_lit(s);
     s.config.advanced_tracking = true;
@@ -1406,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_switch_and_clearing_word_data() {
+    fn advanced_tracking_switch_applies_at_once() {
         let mut rt = runtime();
         rt.frame(0.0);
         press(&mut rt, "settings-toggle");
@@ -1416,14 +1498,39 @@ mod tests {
         press(&mut rt, "settings/advanced/switch");
         assert!(!rt.state.config.advanced_tracking);
         assert!(!rt.state.shared.advanced.load(Ordering::Relaxed));
+    }
 
-        rt.update(|s, _| s.words = WordView::demo());
-        press(&mut rt, "settings/clear-words");
-        assert!(rt.state.confirm_clear_words);
+    #[test]
+    fn danger_zone_clears_on_the_second_press() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        rt.state.commands = Some(tx);
+        rt.state.words = WordView::demo();
+        rt.frame(0.0);
+        press(&mut rt, "settings-toggle");
+        press(&mut rt, "settings/tab/danger");
+
+        press(&mut rt, "settings/danger/words");
+        assert_eq!(rt.state.confirm_clear, Some(Danger::Words));
         assert!(!rt.state.words.maps.is_empty(), "the first press only asks");
-        press(&mut rt, "settings/clear-words");
+        press(&mut rt, "settings/danger/words");
         assert!(rt.state.words.maps.is_empty());
         assert_eq!(rt.state.settings_message.as_deref(), Some("Word data cleared."));
+
+        press(&mut rt, "settings/danger/clicks");
+        press(&mut rt, "settings/danger/hover");
+        assert_eq!(rt.state.confirm_clear, Some(Danger::Hover), "pressing another button asks about that one instead");
+        press(&mut rt, "settings/danger/hover");
+        assert!(matches!(rx.try_recv(), Ok(Command::ClearHeatmap(heatmap::Layer::Hover))));
+        assert!(rx.try_recv().is_err(), "the click heatmap was never confirmed");
+
+        press(&mut rt, "settings/danger/totals");
+        press(&mut rt, "settings/tab/general");
+        assert_eq!(rt.state.confirm_clear, None, "switching tabs drops the question");
+        press(&mut rt, "settings/tab/danger");
+        press(&mut rt, "settings/danger/totals");
+        press(&mut rt, "settings/danger/totals");
+        assert!(matches!(rx.try_recv(), Ok(Command::ResetTotals)));
     }
 
     #[test]
@@ -1441,21 +1548,6 @@ mod tests {
         assert!(rt.find("display/1").is_some());
         press(&mut rt, "tab/keys");
         assert!(rt.find("key/KeyA").is_some());
-    }
-
-    #[test]
-    fn clearing_heatmaps_takes_two_presses() {
-        let mut rt = runtime();
-        rt.frame(0.0);
-        rt.state.heat = heatmap::demo();
-        press(&mut rt, "tab/clicks");
-        press(&mut rt, "heatmap/clear");
-        assert!(rt.state.confirm_clear_heat, "the first press only asks");
-        press(&mut rt, "tab/hover");
-        assert!(!rt.state.confirm_clear_heat, "switching tabs drops the question");
-        press(&mut rt, "heatmap/clear");
-        press(&mut rt, "heatmap/clear");
-        assert!(!rt.state.confirm_clear_heat);
     }
 
     #[test]
