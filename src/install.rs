@@ -205,8 +205,11 @@ pub fn install(prompt: &Prompt) -> Result<(), String> {
         // Copy beside it, then swap it in, so a failed copy leaves any earlier install intact.
         let partial = root.join("keypulse.exe.partial");
         std::fs::create_dir_all(&root)
+            .and_then(|()| make_writable(&partial))
             .and_then(|()| std::fs::copy(&exe, &partial))
-            .and_then(|_| std::fs::rename(&partial, &target))
+            .and_then(|_| make_writable(&partial))
+            .and_then(|()| make_writable(&target))
+            .and_then(|()| std::fs::rename(&partial, &target))
             .map_err(|e| {
                 let _ = std::fs::remove_file(&partial);
                 format!("Couldn't copy keypulse to {}: {e}", root.display())
@@ -234,6 +237,23 @@ pub fn install(prompt: &Prompt) -> Result<(), String> {
         eprintln!("keypulse: {err}");
     }
     *HANDOVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((target, prompt.start_with_windows));
+    Ok(())
+}
+
+/// Clears the read-only attribute, if the file exists. `fs::copy` carries it over from the exe
+/// being installed, and Windows won't replace or delete a read-only file.
+#[cfg(windows)]
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let mut perms = match std::fs::metadata(path) {
+        Ok(meta) => meta.permissions(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)] // Windows: only clears the attribute.
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms)?;
+    }
     Ok(())
 }
 
@@ -294,4 +314,29 @@ fn ask_to_delete_data() -> bool {
     let (text, title) = (wide(&text), wide("Uninstall keypulse"));
     // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call; no owner window.
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_a_read_only_install() {
+        let dir = std::env::temp_dir().join(format!("keypulse-install-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (partial, target) = (dir.join("new.exe"), dir.join("keypulse.exe"));
+        for (path, body) in [(&partial, "new"), (&target, "old")] {
+            std::fs::write(path, body).unwrap();
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+        assert!(std::fs::rename(&partial, &target).is_err(), "Windows refuses to replace a read-only file");
+        make_writable(&partial).and_then(|()| make_writable(&target)).unwrap();
+        std::fs::rename(&partial, &target).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        assert!(!std::fs::metadata(&target).unwrap().permissions().readonly());
+        make_writable(&dir.join("missing.exe")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
