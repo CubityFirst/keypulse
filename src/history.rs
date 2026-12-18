@@ -106,7 +106,7 @@ impl DayLog {
         if today != self.today {
             let done = std::mem::take(&mut self.current);
             let past = Arc::make_mut(&mut self.past);
-            if !done.is_empty() {
+            if !nothing(&done) {
                 past.entry(self.today).or_default().add(&done);
             }
             // A clock set back lands on a day already counted: carry on from it.
@@ -114,7 +114,7 @@ impl DayLog {
             self.today = today;
             self.unsaved = true;
         }
-        if !gained.is_empty() {
+        if !nothing(gained) {
             self.current.add(gained);
             self.unsaved = true;
         }
@@ -135,7 +135,7 @@ impl DayLog {
 
     pub fn to_saved(&self) -> DaysSaved {
         let mut days: BTreeMap<String, Tally> = self.past.iter().map(|(&day, tally)| (format(day), tally.clone())).collect();
-        if !self.current.is_empty() {
+        if !nothing(&self.current) {
             days.insert(format(self.today), self.current.clone());
         }
         DaysSaved { days }
@@ -145,6 +145,12 @@ impl DayLog {
     pub fn view(&self, lifetime: Tally) -> DaysView {
         DaysView { past: self.past.clone(), today: self.today, current: self.current.clone(), lifetime }
     }
+}
+
+/// Whether `t` counted nothing. A reading can catch a key's press before the total's, so the
+/// keys are checked too, or that press would be dropped.
+fn nothing(t: &Tally) -> bool {
+    t.is_empty() && t.keys.is_empty()
 }
 
 /// Every day's counts as the window sees them.
@@ -362,6 +368,13 @@ mod tests {
         let view = log.view(Tally::default());
         assert_eq!(view.current.keys["KeyA"], 3);
         assert_eq!(view.past[&10].keys["KeyA"], 3);
+
+        // A reading that caught a key's press but not yet the total's still counts the key.
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 0);
+        let mut torn = keys("KeyA", 1);
+        torn.keys_total = 0;
+        log.credit(&torn, 0);
+        assert_eq!(log.view(Tally::default()).current.keys["KeyA"], 1);
 
         let junk = DaysSaved { days: [("not a day".to_owned(), keys("KeyA", 1))].into() };
         assert!(DayLog::new(junk, Tally::default(), 0).view(Tally::default()).past.is_empty());
