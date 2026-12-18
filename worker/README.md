@@ -81,7 +81,7 @@ Expired codes are removed by the hourly cron. Codes are also deleted along with 
 Off by default. On `/account`, a user picks a handle and one of three levels:
 
 - `private`: the page is a 404.
-- `counts`: the page shows all-time totals for completed UTC days, rounded (`compact()`).
+- `counts`: the page shows live all-time totals (as of the last ingest, including today), rounded (`compact()`).
 - `heatmap`: counts, plus a keyboard heatmap with shading only.
 
 Rules:
@@ -90,7 +90,7 @@ Rules:
 - **Going private** always succeeds, even if the handle field holds something invalid.
 - **Identical 404s:** private, unknown, invalid and not-in-good-standing handles all get the same 404, with `X-Robots-Tag: noindex, nofollow`. Good standing comes from `IDENTITY.getUser`, cached on the `users` row for 10 minutes. If that lookup fails, the page is a 404.
 - **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 10,000 keys. There are no counts, tooltips or tables in the markup.
-- **Never public:** name, email, picture, device names, today's figures, the timeline, and anything else on the dashboard.
+- **Never public:** name, email, picture, device names, today's figures on their own (they're only in the all-time total), the timeline, and anything else on the dashboard.
 
 ## Heatmap display
 

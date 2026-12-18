@@ -131,7 +131,7 @@ export async function listDevices(sub: string): Promise<Device[]> {
 // reads what a public page may show.
 
 export interface PublicProfile {
-	/** Totals over completed UTC days only, so the page can't reveal live activity. */
+	/** All-time totals, as current as the last ingest. */
 	totals: Totals;
 	/** Per-key totals, only loaded for the heatmap level. Never rendered as numbers. */
 	keys: Map<string, number> | null;
@@ -143,13 +143,12 @@ export async function loadPublicProfile(
 	level: "counts" | "heatmap",
 ): Promise<PublicProfile> {
 	const db = env.DB;
-	const today = isoDay(Date.now());
 	const totalsStmt = db
 		.prepare(
 			`SELECT coalesce(sum(keys),0) keys, coalesce(sum(clicks),0) clicks, coalesce(sum(scroll),0) scroll,
-			 coalesce(sum(distance_px),0) distance_px FROM daily WHERE user_sub = ? AND day < ?`,
+			 coalesce(sum(distance_px),0) distance_px FROM daily WHERE user_sub = ?`,
 		)
-		.bind(sub, today);
+		.bind(sub);
 	if (level !== "heatmap") {
 		const totals = (await totalsStmt.first<Totals>()) ?? zero();
 		return { totals, keys: null, keysTotal: 0 };
