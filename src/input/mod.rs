@@ -1,27 +1,100 @@
 //! Global input capture. The platform module installs OS hooks and forwards raw events to
 //! [`Input`], which turns them into counts and glows.
 //!
-//! Only counts leave this module: no characters, no key order, no timing.
+//! Only counts leave this module: no characters, no key order, no timing. The one exception
+//! is Advanced Tracking, which is off unless turned on in Settings: while it's on, each key
+//! press and its context goes to [`crate::words`] as a [`TextEvent`], to be counted as words
+//! on this computer.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::Sender;
 
 use crate::keyboard::{self, GLOW_WHEEL, MouseButton, glow_for_button};
 use crate::stats::Shared;
+use crate::words::Edit;
 
+#[cfg(windows)]
+mod text_windows;
 #[cfg(windows)]
 mod windows;
 
-/// Starts capturing keyboard and mouse input system-wide.
-pub fn start(shared: Arc<Shared>) -> Result<(), String> {
+/// Starts capturing keyboard and mouse input system-wide. While Advanced Tracking is on, key
+/// presses and clicks also go to `text`.
+pub fn start(shared: Arc<Shared>, text: Sender<TextEvent>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows::start(Input::new(shared))
+        windows::start(Input::new(shared).with_text(text))
     }
     #[cfg(not(windows))]
     {
-        let _ = shared;
+        let _ = (shared, text);
         Err("Global input capture is only implemented on Windows so far.".into())
+    }
+}
+
+/// A key press as Advanced Tracking captures it on the hook thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stroke {
+    pub vk: u16,
+    pub scan: u16,
+    pub extended: bool,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub win: bool,
+    /// The foreground window's keyboard layout (`HKL`).
+    pub layout: usize,
+    /// The foreground process.
+    pub pid: u32,
+    /// The focused control (`HWND`), or the foreground window.
+    pub focus: usize,
+    /// The hook's millisecond clock (wraps).
+    pub time_ms: u32,
+}
+
+/// What the hook sends the words thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEvent {
+    Key(Stroke),
+    /// A mouse button went down, which may move the text cursor.
+    Click,
+}
+
+/// Reads an event as an edit to the text being typed, with the key press behind it.
+pub fn interpret(event: &TextEvent) -> Option<(Edit, Option<Stroke>)> {
+    match event {
+        TextEvent::Click => Some((Edit::Break, None)),
+        #[cfg(windows)]
+        TextEvent::Key(s) => text_windows::interpret(s).map(|edit| (edit, Some(*s))),
+        #[cfg(not(windows))]
+        TextEvent::Key(_) => None,
+    }
+}
+
+/// The executable name of a process, lower case.
+pub fn app_name(pid: u32) -> Option<String> {
+    #[cfg(windows)]
+    {
+        text_windows::app_name(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the focused control is a password box the OS can identify.
+pub fn is_password_field(focus: usize) -> bool {
+    #[cfg(windows)]
+    {
+        text_windows::is_password_field(focus)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = focus;
+        false
     }
 }
 
@@ -41,6 +114,7 @@ pub struct Input {
     last_pos: AtomicU64,
     has_pos: AtomicBool,
     travel_rest: AtomicU64,
+    text: Option<Sender<TextEvent>>,
 }
 
 impl Input {
@@ -52,6 +126,24 @@ impl Input {
             last_pos: AtomicU64::new(0),
             has_pos: AtomicBool::new(false),
             travel_rest: AtomicU64::new(0f64.to_bits()),
+            text: None,
+        }
+    }
+
+    pub fn with_text(mut self, text: Sender<TextEvent>) -> Self {
+        self.text = Some(text);
+        self
+    }
+
+    /// Whether Advanced Tracking wants key presses right now.
+    pub fn wants_text(&self) -> bool {
+        self.text.is_some() && self.shared.advanced.load(Relaxed)
+    }
+
+    /// Hands an event to the words thread. Call only when [`Self::wants_text`].
+    pub fn text(&self, event: TextEvent) {
+        if let Some(tx) = &self.text {
+            let _ = tx.send(event);
         }
     }
 
@@ -82,6 +174,9 @@ impl Input {
     pub fn button(&self, button: MouseButton, down: bool) {
         let glow = glow_for_button(button);
         if down {
+            if self.wants_text() {
+                self.text(TextEvent::Click);
+            }
             self.shared.counters.button(button);
             self.shared.press(glow);
         } else {
@@ -160,6 +255,17 @@ mod tests {
         input.wheel(-360, false);
         let tally = input.shared.counters.snapshot();
         assert_eq!(tally.mouse.wheel, 2 + 3);
+    }
+
+    #[test]
+    fn clicks_reach_the_words_thread_only_while_tracking() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = Input::new(Arc::new(Shared::default())).with_text(tx);
+        input.button(MouseButton::Left, true);
+        assert!(rx.try_recv().is_err());
+        input.shared.advanced.store(true, Relaxed);
+        input.button(MouseButton::Left, true);
+        assert_eq!(rx.try_recv(), Ok(TextEvent::Click));
     }
 
     #[test]

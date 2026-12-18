@@ -225,6 +225,8 @@ pub struct Shared {
     pub glows: Vec<Live<f32>>,
     /// Whether the window is on screen and not minimised; keys only light up while it is.
     pub visible: AtomicBool,
+    /// Advanced Tracking is on: key presses also go to the words thread ([`crate::words`]).
+    pub advanced: AtomicBool,
 }
 
 impl Default for Shared {
@@ -233,6 +235,7 @@ impl Default for Shared {
             counters: Counters::default(),
             glows: (0..GLOW_COUNT).map(|_| Live::new(0.0)).collect(),
             visible: AtomicBool::new(false),
+            advanced: AtomicBool::new(false),
         }
     }
 }

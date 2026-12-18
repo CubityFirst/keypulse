@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::stats::{Batch, Tally};
+use crate::words::WordStats;
 
 pub const DEFAULT_PUSH_EVERY_KEYS: u64 = 50_000;
 pub const DEFAULT_PUSH_EVERY_HOURS: f64 = 6.0;
@@ -27,6 +28,8 @@ pub struct Config {
     pub device_name: String,
     pub push_every_keys: u64,
     pub push_every_hours: f64,
+    /// Advanced Tracking: count the words, phrases and sentences typed, on this computer only.
+    pub advanced_tracking: bool,
 }
 
 impl Default for Config {
@@ -39,6 +42,7 @@ impl Default for Config {
                 .unwrap_or_else(|_| "this computer".into()),
             push_every_keys: DEFAULT_PUSH_EVERY_KEYS,
             push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
+            advanced_tracking: false,
         }
     }
 }
@@ -166,6 +170,15 @@ impl Store {
         rune::credentials::Credentials::system()
             .write(TOKEN_SERVICE, "ingest", token.as_bytes())
             .map_err(|e| format!("Couldn't save the token: {e}"))
+    }
+
+    /// Advanced Tracking's counts. Kept apart from `state.json` and never uploaded.
+    pub fn load_words(&self) -> Option<WordStats> {
+        self.read("words.json")
+    }
+
+    pub fn save_words(&self, words: &WordStats) {
+        self.write("words.json", words);
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
