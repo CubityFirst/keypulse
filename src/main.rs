@@ -140,7 +140,7 @@ impl State {
     /// Refills the Pulse tab: how many keys, or how many hours, between pushes.
     pub fn reset_pulse_form(&mut self, config: &Config) {
         self.every_keys = TextEdit::new(config.push_every_keys.to_string());
-        self.every_hours = TextEdit::new(trim_float(config.push_every_hours));
+        self.every_hours = TextEdit::new(config.push_every_hours.to_string());
     }
 
     /// Opens settings on `tab`.
@@ -189,10 +189,6 @@ impl State {
     }
 }
 
-fn trim_float(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
 
 fn main() {
     install::run_if_asked(); // `--uninstall`: exits when done.

@@ -451,13 +451,23 @@ fn footer(s: &State, m: &Mono, solid: bool) -> El {
         .child(icon_button("push-now", "Push now", &UPLOAD, m, |s: &mut State| s.send(Command::PushNow)))
 }
 
-/// Leaves settings, saving what was typed (a field that isn't valid goes back to its saved value).
+/// Leaves settings, saving what was typed. A value that isn't valid keeps settings open on its
+/// tab, saying why.
 fn close_settings(s: &mut State) {
     if !s.settings_open {
         return;
     }
-    commit_account(s);
-    commit_pulse(s);
+    let pulse_ok = commit_pulse(s);
+    let account_ok = commit_account(s); // second, so its message is the one showing
+    if !account_ok {
+        s.settings_tab = SettingsTab::Account;
+        s.advanced_setup = true; // the ingest URL is in there
+        return;
+    }
+    if !pulse_ok {
+        s.settings_tab = SettingsTab::Pulse;
+        return;
+    }
     s.settings_open = false;
     s.settings_message = None;
     s.confirm_clear = None;
@@ -1222,48 +1232,66 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
 
 /// Saves the Account tab if it changed, on Enter, on leaving a field, or on closing settings.
 /// Leaves the Pulse tab's edits as typed.
-fn commit_account(s: &mut State) {
-    let config = Config { endpoint: s.endpoint.text.trim().to_owned(), device_name: s.device_name.text.trim().to_owned(), ..s.config.clone() };
-    let token = Some(s.token.text.trim().to_owned()).filter(|t| !t.is_empty());
-    if token.is_none() && config.endpoint == s.config.endpoint && config.device_name == s.config.device_name {
-        return; // Nothing changed, so leaving a field quietly does nothing.
-    }
-    if !config.endpoint.is_empty() && config.endpoint_url().is_none() {
+fn commit_account(s: &mut State) -> bool {
+    let device_name = s.device_name.text.trim().to_owned();
+    let endpoint = s.endpoint.text.trim().to_owned();
+    let url_ok = endpoint.is_empty() || Config { endpoint: endpoint.clone(), ..Config::default() }.endpoint_url().is_some();
+    if !url_ok {
         s.settings_message = Some("The URL must start with https:// (http:// only for localhost).".into());
-        return;
+    }
+    // A bad URL stays as typed, and so does a token (it belongs to a server); the device name
+    // still saves.
+    let endpoint = if url_ok { endpoint } else { s.config.endpoint.clone() };
+    let token = Some(s.token.text.trim().to_owned()).filter(|t| url_ok && !t.is_empty());
+    if token.is_none() && endpoint == s.config.endpoint && device_name == s.config.device_name {
+        return url_ok; // Nothing changed, so leaving a field quietly does nothing.
     }
     // A pasted token or another server replaces whatever a browser sign-in would bring back.
-    if (token.is_some() || config.endpoint != s.config.endpoint)
+    if (token.is_some() || endpoint != s.config.endpoint)
         && let Some(flow) = s.sign_in.take()
     {
         flow.store(true, Ordering::Relaxed);
     }
-    s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token, quiet: false });
-    s.reset_account_form(&config);
+    if url_ok {
+        s.settings_message = Some("Saving…".into());
+    }
+    if token.is_some() {
+        s.token = TextEdit::new("");
+    }
+    let config = Config { endpoint, device_name, ..s.config.clone() };
+    s.send(Command::SaveSettings { config: config.clone(), token, quiet: !url_ok });
     s.config = config;
+    url_ok
 }
 
-/// Saves the Pulse tab if it changed, like [`commit_account`]. Leaves the Account tab's edits
-/// as typed.
-fn commit_pulse(s: &mut State) {
-    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "");
-    let Some(push_every_keys) = keys.parse::<u64>().ok().filter(|&n| n > 0) else {
-        s.settings_message = Some("Keys must be a whole number above zero.".into());
-        return;
-    };
-    let Some(push_every_hours) = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h)) else {
-        s.settings_message = Some("Hours must be between 0.05 and 720.".into());
-        return;
-    };
+/// Saves the Pulse tab if it changed, like [`commit_account`]: each value on its own, so a bad
+/// one stays as typed without holding back the other. Leaves the Account tab's edits as typed.
+fn commit_pulse(s: &mut State) -> bool {
+    let keys = s.every_keys.text.trim().replace([',', '_', ' '], "").parse::<u64>().ok().filter(|&n| n > 0);
+    let hours = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h));
+    let mut problems = Vec::new();
+    if keys.is_none() {
+        problems.push("Keys must be a whole number above zero.");
+    }
+    if hours.is_none() {
+        problems.push("Hours must be between 0.05 and 720.");
+    }
+    let ok = problems.is_empty();
+    if !ok {
+        s.settings_message = Some(problems.join(" "));
+    }
+    let push_every_keys = keys.unwrap_or(s.config.push_every_keys);
+    let push_every_hours = hours.unwrap_or(s.config.push_every_hours);
     if push_every_keys == s.config.push_every_keys && push_every_hours == s.config.push_every_hours {
-        return;
+        return ok;
+    }
+    if ok {
+        s.settings_message = Some("Saving…".into());
     }
     let config = Config { push_every_keys, push_every_hours, ..s.config.clone() };
-    s.settings_message = Some("Saving…".into());
-    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: false });
-    s.reset_pulse_form(&config);
+    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: !ok });
     s.config = config;
+    ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1275,7 +1303,7 @@ fn field(
     secret: bool,
     m: &Mono,
     bind: fn(&mut State) -> &mut TextEdit,
-    commit: fn(&mut State),
+    commit: fn(&mut State) -> bool,
 ) -> El {
     let mut input = text_input(edit, BODY)
         .single_line()
@@ -1291,8 +1319,8 @@ fn field(
         .fill(m.key)
         .border(1.0, m.edge)
         .on_edit(bind)
-        .on_submit(move |s: &mut State, _| commit(s))
-        .on_focus_lost(move |s: &mut State, _| commit(s));
+        .on_submit(move |s: &mut State, _| _ = commit(s))
+        .on_focus_lost(move |s: &mut State, _| _ = commit(s));
     if secret {
         input = input.secure();
     }
@@ -1911,6 +1939,37 @@ mod tests {
         rt.state.device_name = TextEdit::new("Laptop");
         close_settings(&mut rt.state);
         assert_eq!(rt.state.config.device_name, "Laptop");
+        assert!(!rt.state.settings_open);
+    }
+
+    #[test]
+    fn a_bad_value_holds_back_only_itself() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::General);
+        rt.frame(0.0);
+        let endpoint = rt.state.config.endpoint.clone();
+        rt.state.every_keys = TextEdit::new("2,000");
+        rt.state.every_hours = TextEdit::new("nope");
+        rt.state.device_name = TextEdit::new("Laptop");
+        rt.state.endpoint = TextEdit::new("http://example.com");
+
+        // Closing saves the good values, then stays open on the bad URL, still as typed.
+        close_settings(&mut rt.state);
+        assert_eq!(rt.state.config.push_every_keys, 2000);
+        assert_eq!(rt.state.config.device_name, "Laptop");
+        assert_eq!(rt.state.config.endpoint, endpoint);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Account);
+        assert!(rt.state.advanced_setup);
+        assert_eq!(rt.state.endpoint.text, "http://example.com");
+
+        // With the URL fixed, the bad hours keep it open on Pulse.
+        rt.state.endpoint = TextEdit::new(endpoint.as_str());
+        close_settings(&mut rt.state);
+        assert!(rt.state.settings_open);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Pulse);
+        assert_eq!(rt.state.every_hours.text, "nope");
+        assert_eq!(rt.state.settings_message.as_deref(), Some("Hours must be between 0.05 and 720."));
     }
 
     #[test]
