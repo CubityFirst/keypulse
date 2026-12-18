@@ -155,26 +155,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .items_center()
         .window_drag()
         .child(text("keypulse").key("brand").font(BRAND).color(m.dim));
-    col()
-        .key("root")
-        .w_full()
-        .h_full()
-        .fill(m.bg)
-        .child(titlebar)
-        .child(
-            col()
-                .key("content")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(28.0)
-                .pt(4.0)
-                .pb(28.0)
-                .gap(24.0)
-                .child(header(s, &m))
-                .child(el().key("body").grow(1.0).min_h(0.0).center().child(body))
-                .child(footer(s, &m, cx.system_reduced_transparency())),
-        )
+    let body = el().key("body").grow(1.0).min_h(0.0).center().child(body);
+    let content = col().key("content").w_full().grow(1.0).min_h(0.0).px(28.0).pt(4.0).pb(28.0).gap(24.0);
+    // The install offer stands alone: no tabs, counts, account or upload around it.
+    let content = if s.setup.is_some() {
+        content.child(body)
+    } else {
+        content.child(header(s, &m)).child(body).child(footer(s, &m, cx.system_reduced_transparency()))
+    };
+    col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content)
 }
 
 fn header(s: &State, m: &Mono) -> El {
@@ -956,55 +945,71 @@ fn toggle_start_with_windows(s: &mut State) {
     }
 }
 
-/// The first-run offer: install for this user, or keep running from here.
+/// The first-run offer, in two steps: install for this user or keep running from here, then the
+/// shortcuts and starting with Windows.
 fn setup(prompt: &install::Prompt, m: &Mono) -> El {
-    let mut actions = row()
-        .gap(12.0)
-        .items_center()
-        .child(button("setup/install", "Install", m, install_now))
-        .child(button("setup/portable", "Keep portable", m, |s: &mut State| {
-            if s.commands.is_some() {
-                install::keep_portable();
+    let page = col().key("setup").w(560.0).gap(14.0);
+    let heading = |title: &'static str, body: &'static str| {
+        [text(title).font(STAT).color(m.text), text(body).w_full().wrap().font(BODY).color(m.dim)]
+    };
+    let set_step = |step: install::Step| {
+        move |s: &mut State| {
+            if let Some(p) = &mut s.setup {
+                p.step = step;
             }
-            s.setup = None;
-        }));
-    if let Some(err) = &prompt.error {
-        actions = actions.child(text(err.clone()).key("setup/error").font(BODY).color(m.text).shrink().truncate());
-    }
-    col()
-        .key("setup")
-        .w(560.0)
-        .gap(14.0)
-        .child(text("Install keypulse?").font(STAT).color(m.text))
-        .child(
-            text(
+        }
+    };
+    match prompt.step {
+        install::Step::Install => page
+            .children(heading(
+                "Install keypulse?",
                 "keypulse will copy itself to your Programs folder (%LOCALAPPDATA%\\Programs\\keypulse) and \
                  appear in Windows Settings › Apps, where you can uninstall it. It doesn't need admin \
                  rights, and your counts carry over.",
+            ))
+            .child(
+                row()
+                    .gap(12.0)
+                    .items_center()
+                    .child(button("setup/next", "Install…", m, set_step(install::Step::Options)))
+                    .child(button("setup/portable", "Keep portable", m, |s: &mut State| {
+                        if s.commands.is_some() {
+                            install::keep_portable();
+                        }
+                        s.setup = None;
+                    })),
             )
-            .w_full()
-            .wrap()
-            .font(BODY)
-            .color(m.dim),
-        )
-        .child(checkbox("setup/start-menu", "Add to Start menu", prompt.start_menu, m, |s: &mut State| {
-            if let Some(p) = &mut s.setup {
-                p.start_menu = !p.start_menu;
-            }
-        }))
-        .child(checkbox(
-            "setup/start-with-windows",
-            "Start with Windows, in the tray",
-            prompt.start_with_windows,
-            m,
-            |s: &mut State| {
-                if let Some(p) = &mut s.setup {
-                    p.start_with_windows = !p.start_with_windows;
+            .child(text("Keep portable runs it from where it is and won't ask again; Settings can install it later.").font(SMALL).color(m.label)),
+        install::Step::Options => {
+            let toggle = |pick: fn(&mut install::Prompt) -> &mut bool| {
+                move |s: &mut State| {
+                    if let Some(p) = &mut s.setup {
+                        let on = pick(p);
+                        *on = !*on;
+                    }
                 }
-            },
-        ))
-        .child(actions)
-        .child(text("Keep portable runs it from where it is and won't ask again; Settings can install it later.").font(SMALL).color(m.label))
+            };
+            let mut actions = row()
+                .gap(12.0)
+                .items_center()
+                .child(button("setup/back", "Back", m, set_step(install::Step::Install)))
+                .child(button("setup/install", "Install", m, install_now));
+            if let Some(err) = &prompt.error {
+                actions = actions.child(text(err.clone()).key("setup/error").font(BODY).color(m.text).shrink().truncate());
+            }
+            page.children(heading("Shortcuts and startup", "Where to find keypulse, and whether it starts when you sign in. You can change starting with Windows in Settings later."))
+                .child(checkbox("setup/start-menu", "Add to Start menu", prompt.start_menu, m, toggle(|p| &mut p.start_menu)))
+                .child(checkbox("setup/desktop", "Create a Desktop shortcut", prompt.desktop_shortcut, m, toggle(|p| &mut p.desktop_shortcut)))
+                .child(checkbox(
+                    "setup/start-with-windows",
+                    "Start with Windows, in the tray",
+                    prompt.start_with_windows,
+                    m,
+                    toggle(|p| &mut p.start_with_windows),
+                ))
+                .child(actions)
+        }
+    }
 }
 
 /// Installs, then quits so `main` can start the installed copy.
@@ -1718,6 +1723,16 @@ pub fn scene_hover(s: &mut State) {
     s.page = Page::Hover;
 }
 
+pub fn scene_setup(s: &mut State) {
+    scene_lit(s);
+    s.setup = Some(install::Prompt::default());
+}
+
+pub fn scene_setup_options(s: &mut State) {
+    scene_lit(s);
+    s.setup = Some(install::Prompt { step: install::Step::Options, ..Default::default() });
+}
+
 pub fn scene_error(s: &mut State) {
     s.snapshot.configured = true;
     s.snapshot.queued = 2;
@@ -1884,11 +1899,21 @@ mod tests {
         rt.state.setup = Some(install::Prompt::default());
         rt.frame(0.0);
         assert!(rt.find("key/KeyA").is_none(), "the offer replaces the keyboard");
+        assert!(rt.find("tab/keys").is_none() && rt.find("tab/settings").is_none() && rt.find("stat/keys").is_none(), "no header");
+        assert!(rt.find("footer").is_none() && rt.find("push-now").is_none(), "no footer");
+        assert!(rt.find("setup/start-menu").is_none(), "options come on the next step");
+        press(&mut rt, "setup/next");
+        assert!(rt.find("setup/portable").is_none());
         press(&mut rt, "setup/start-menu");
+        press(&mut rt, "setup/desktop");
         press(&mut rt, "setup/start-with-windows");
         let prompt = rt.state.setup.clone().unwrap();
         assert!(!prompt.start_menu);
-        assert!(prompt.start_with_windows);
+        assert!(prompt.desktop_shortcut);
+        assert!(!prompt.start_with_windows, "on by default, so the press turns it off");
+        press(&mut rt, "setup/back");
+        assert_eq!(rt.state.setup.as_ref().unwrap().step, install::Step::Install);
+        assert!(rt.state.setup.as_ref().unwrap().desktop_shortcut, "going back keeps the choices");
         press(&mut rt, "setup/portable");
         assert!(rt.state.setup.is_none());
         assert!(rt.find("key/KeyA").is_some());
