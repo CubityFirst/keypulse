@@ -457,8 +457,10 @@ fn close_settings(s: &mut State) {
     if !s.settings_open {
         return;
     }
-    let pulse_ok = commit_pulse(s);
-    let account_ok = commit_account(s); // second, so its message is the one showing
+    // Quietly, so a "Saved." never hides why settings stayed open. Account goes second, so its
+    // problem is the one shown when both have one.
+    let pulse_ok = commit_pulse(s, false);
+    let account_ok = commit_account(s, false);
     if !account_ok {
         s.settings_tab = SettingsTab::Account;
         s.advanced_setup = true; // the ingest URL is in there
@@ -547,7 +549,7 @@ fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
         .gap(12.0)
         .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m, solid).grow(1.0)).child(account_button))
         .child(
-            field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, commit_account)
+            field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, |s: &mut State| commit_account(s, true))
                 .w(320.0),
         )
         .child(advanced_setup_toggle(s.advanced_setup, m));
@@ -557,9 +559,9 @@ fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
                 .key("settings/advanced-setup")
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token, commit_account).grow(1.0).flex_basis(0.0))
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token, |s: &mut State| commit_account(s, true)).grow(1.0).flex_basis(0.0))
                 .child(
-                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint, commit_account)
+                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint, |s: &mut State| commit_account(s, true))
                         .grow(1.0)
                         .flex_basis(0.0),
                 ),
@@ -634,8 +636,8 @@ fn pulse_tab(s: &State, m: &Mono) -> El {
             row()
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys, commit_pulse).grow(1.0).flex_basis(0.0))
-                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours, commit_pulse).grow(1.0).flex_basis(0.0)),
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0))
+                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0)),
         )
         .child(text(next).key("settings/pulse/next").font(SMALL).color(m.dim))
         .child(el().grow(1.0))
@@ -1231,8 +1233,9 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
 }
 
 /// Saves the Account tab if it changed, on Enter, on leaving a field, or on closing settings.
+/// `loud` says "Saving…" and then "Saved."; problems are always said.
 /// Leaves the Pulse tab's edits as typed.
-fn commit_account(s: &mut State) -> bool {
+fn commit_account(s: &mut State, loud: bool) -> bool {
     let device_name = s.device_name.text.trim().to_owned();
     let endpoint = s.endpoint.text.trim().to_owned();
     let url_ok = endpoint.is_empty() || Config { endpoint: endpoint.clone(), ..Config::default() }.endpoint_url().is_some();
@@ -1252,21 +1255,21 @@ fn commit_account(s: &mut State) -> bool {
     {
         flow.store(true, Ordering::Relaxed);
     }
-    if url_ok {
+    if url_ok && loud {
         s.settings_message = Some("Saving…".into());
     }
     if token.is_some() {
         s.token = TextEdit::new("");
     }
     let config = Config { endpoint, device_name, ..s.config.clone() };
-    s.send(Command::SaveSettings { config: config.clone(), token, quiet: !url_ok });
+    s.send(Command::SaveSettings { config: config.clone(), token, quiet: !(url_ok && loud) });
     s.config = config;
     url_ok
 }
 
 /// Saves the Pulse tab if it changed, like [`commit_account`]: each value on its own, so a bad
 /// one stays as typed without holding back the other. Leaves the Account tab's edits as typed.
-fn commit_pulse(s: &mut State) -> bool {
+fn commit_pulse(s: &mut State, loud: bool) -> bool {
     let keys = s.every_keys.text.trim().replace([',', '_', ' '], "").parse::<u64>().ok().filter(|&n| n > 0);
     let hours = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h));
     let mut problems = Vec::new();
@@ -1285,11 +1288,11 @@ fn commit_pulse(s: &mut State) -> bool {
     if push_every_keys == s.config.push_every_keys && push_every_hours == s.config.push_every_hours {
         return ok;
     }
-    if ok {
+    if ok && loud {
         s.settings_message = Some("Saving…".into());
     }
     let config = Config { push_every_keys, push_every_hours, ..s.config.clone() };
-    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: !ok });
+    s.send(Command::SaveSettings { config: config.clone(), token: None, quiet: !(ok && loud) });
     s.config = config;
     ok
 }
@@ -1963,9 +1966,11 @@ mod tests {
         assert!(rt.state.advanced_setup);
         assert_eq!(rt.state.endpoint.text, "http://example.com");
 
-        // With the URL fixed, the bad hours keep it open on Pulse.
+        // With the URL fixed (a change that saves), the bad hours keep it open on Pulse, saying why.
         rt.state.endpoint = TextEdit::new(endpoint.as_str());
+        rt.state.device_name = TextEdit::new("Desk");
         close_settings(&mut rt.state);
+        assert_eq!(rt.state.config.device_name, "Desk");
         assert!(rt.state.settings_open);
         assert_eq!(rt.state.settings_tab, SettingsTab::Pulse);
         assert_eq!(rt.state.every_hours.text, "nope");
