@@ -1,0 +1,36 @@
+[package]
+name = "keypulse"
+version = "0.1.0"
+edition = "2024"
+description = "Counts keypresses and mouse clicks, glows the keys you press, and pushes totals to a Cloudflare Worker."
+license = "MIT"
+publish = false
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+# Rune is pre-release: pin a `dev` revision and bump it deliberately.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.release]
+lto = "thin"
+strip = true

@@ -1,0 +1,292 @@
+//! The on-screen keyboard: a full-size ANSI layout, plus how OS key events map onto it.
+//!
+//! Keys are identified by their *physical* position (PC set-1 scan code, `0xE0xx` for extended
+//! keys) and named with web `KeyboardEvent.code` strings (`KeyA`, `NumpadEnter`, …). Counting by
+//! position rather than by character keeps per-key totals meaningful on any keyboard layout,
+//! which is what a heatmap wants.
+
+use std::sync::OnceLock;
+
+/// One key on the on-screen keyboard. Positions and sizes are in key units (1u = one letter key).
+#[derive(Clone, Copy, Debug)]
+pub struct KeyDef {
+    /// Stable identifier sent to the Worker (`KeyboardEvent.code` naming).
+    pub code: &'static str,
+    pub label: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Set-1 scan code; extended keys carry the `0xE0` prefix in the high byte.
+    pub scan: u16,
+    /// Windows virtual-key code, used as a fallback when the scan code is missing or ambiguous.
+    pub vk: u16,
+}
+
+const fn k(code: &'static str, label: &'static str, x: f32, y: f32, w: f32, scan: u16, vk: u16) -> KeyDef {
+    KeyDef { code, label, x, y, w, h: 1.0, scan, vk }
+}
+
+const fn tall(code: &'static str, label: &'static str, x: f32, y: f32, scan: u16, vk: u16) -> KeyDef {
+    KeyDef { code, label, x, y, w: 1.0, h: 2.0, scan, vk }
+}
+
+/// Layout width and height in key units.
+pub const WIDTH_U: f32 = 22.5;
+pub const HEIGHT_U: f32 = 6.25;
+
+// Row offsets: a quarter-unit gap separates the function row from the rest.
+const R0: f32 = 0.0;
+const R1: f32 = 1.25;
+const R2: f32 = 2.25;
+const R3: f32 = 3.25;
+const R4: f32 = 4.25;
+const R5: f32 = 5.25;
+
+// Column offsets for the navigation cluster and the numpad.
+const NAV: f32 = 15.25;
+const NUM: f32 = 18.5;
+
+#[rustfmt::skip]
+pub const KEYS: &[KeyDef] = &[
+    // Function row.
+    k("Escape", "Esc", 0.0, R0, 1.0, 0x01, 0x1B),
+    k("F1", "F1", 2.0, R0, 1.0, 0x3B, 0x70),
+    k("F2", "F2", 3.0, R0, 1.0, 0x3C, 0x71),
+    k("F3", "F3", 4.0, R0, 1.0, 0x3D, 0x72),
+    k("F4", "F4", 5.0, R0, 1.0, 0x3E, 0x73),
+    k("F5", "F5", 6.5, R0, 1.0, 0x3F, 0x74),
+    k("F6", "F6", 7.5, R0, 1.0, 0x40, 0x75),
+    k("F7", "F7", 8.5, R0, 1.0, 0x41, 0x76),
+    k("F8", "F8", 9.5, R0, 1.0, 0x42, 0x77),
+    k("F9", "F9", 11.0, R0, 1.0, 0x43, 0x78),
+    k("F10", "F10", 12.0, R0, 1.0, 0x44, 0x79),
+    k("F11", "F11", 13.0, R0, 1.0, 0x57, 0x7A),
+    k("F12", "F12", 14.0, R0, 1.0, 0x58, 0x7B),
+    k("PrintScreen", "PrtSc", NAV, R0, 1.0, 0xE037, 0x2C),
+    k("ScrollLock", "ScrLk", NAV + 1.0, R0, 1.0, 0x46, 0x91),
+    k("Pause", "Pause", NAV + 2.0, R0, 1.0, 0xE11D, 0x13),
+    // Number row.
+    k("Backquote", "`", 0.0, R1, 1.0, 0x29, 0xC0),
+    k("Digit1", "1", 1.0, R1, 1.0, 0x02, 0x31),
+    k("Digit2", "2", 2.0, R1, 1.0, 0x03, 0x32),
+    k("Digit3", "3", 3.0, R1, 1.0, 0x04, 0x33),
+    k("Digit4", "4", 4.0, R1, 1.0, 0x05, 0x34),
+    k("Digit5", "5", 5.0, R1, 1.0, 0x06, 0x35),
+    k("Digit6", "6", 6.0, R1, 1.0, 0x07, 0x36),
+    k("Digit7", "7", 7.0, R1, 1.0, 0x08, 0x37),
+    k("Digit8", "8", 8.0, R1, 1.0, 0x09, 0x38),
+    k("Digit9", "9", 9.0, R1, 1.0, 0x0A, 0x39),
+    k("Digit0", "0", 10.0, R1, 1.0, 0x0B, 0x30),
+    k("Minus", "-", 11.0, R1, 1.0, 0x0C, 0xBD),
+    k("Equal", "=", 12.0, R1, 1.0, 0x0D, 0xBB),
+    k("Backspace", "Backspace", 13.0, R1, 2.0, 0x0E, 0x08),
+    k("Insert", "Ins", NAV, R1, 1.0, 0xE052, 0x2D),
+    k("Home", "Home", NAV + 1.0, R1, 1.0, 0xE047, 0x24),
+    k("PageUp", "PgUp", NAV + 2.0, R1, 1.0, 0xE049, 0x21),
+    k("NumLock", "Num", NUM, R1, 1.0, 0xE045, 0x90),
+    k("NumpadDivide", "/", NUM + 1.0, R1, 1.0, 0xE035, 0x6F),
+    k("NumpadMultiply", "*", NUM + 2.0, R1, 1.0, 0x37, 0x6A),
+    k("NumpadSubtract", "-", NUM + 3.0, R1, 1.0, 0x4A, 0x6D),
+    // Top letter row.
+    k("Tab", "Tab", 0.0, R2, 1.5, 0x0F, 0x09),
+    k("KeyQ", "Q", 1.5, R2, 1.0, 0x10, 0x51),
+    k("KeyW", "W", 2.5, R2, 1.0, 0x11, 0x57),
+    k("KeyE", "E", 3.5, R2, 1.0, 0x12, 0x45),
+    k("KeyR", "R", 4.5, R2, 1.0, 0x13, 0x52),
+    k("KeyT", "T", 5.5, R2, 1.0, 0x14, 0x54),
+    k("KeyY", "Y", 6.5, R2, 1.0, 0x15, 0x59),
+    k("KeyU", "U", 7.5, R2, 1.0, 0x16, 0x55),
+    k("KeyI", "I", 8.5, R2, 1.0, 0x17, 0x49),
+    k("KeyO", "O", 9.5, R2, 1.0, 0x18, 0x4F),
+    k("KeyP", "P", 10.5, R2, 1.0, 0x19, 0x50),
+    k("BracketLeft", "[", 11.5, R2, 1.0, 0x1A, 0xDB),
+    k("BracketRight", "]", 12.5, R2, 1.0, 0x1B, 0xDD),
+    k("Backslash", "\\", 13.5, R2, 1.5, 0x2B, 0xDC),
+    k("Delete", "Del", NAV, R2, 1.0, 0xE053, 0x2E),
+    k("End", "End", NAV + 1.0, R2, 1.0, 0xE04F, 0x23),
+    k("PageDown", "PgDn", NAV + 2.0, R2, 1.0, 0xE051, 0x22),
+    k("Numpad7", "7", NUM, R2, 1.0, 0x47, 0x67),
+    k("Numpad8", "8", NUM + 1.0, R2, 1.0, 0x48, 0x68),
+    k("Numpad9", "9", NUM + 2.0, R2, 1.0, 0x49, 0x69),
+    tall("NumpadAdd", "+", NUM + 3.0, R2, 0x4E, 0x6B),
+    // Home row.
+    k("CapsLock", "Caps", 0.0, R3, 1.75, 0x3A, 0x14),
+    k("KeyA", "A", 1.75, R3, 1.0, 0x1E, 0x41),
+    k("KeyS", "S", 2.75, R3, 1.0, 0x1F, 0x53),
+    k("KeyD", "D", 3.75, R3, 1.0, 0x20, 0x44),
+    k("KeyF", "F", 4.75, R3, 1.0, 0x21, 0x46),
+    k("KeyG", "G", 5.75, R3, 1.0, 0x22, 0x47),
+    k("KeyH", "H", 6.75, R3, 1.0, 0x23, 0x48),
+    k("KeyJ", "J", 7.75, R3, 1.0, 0x24, 0x4A),
+    k("KeyK", "K", 8.75, R3, 1.0, 0x25, 0x4B),
+    k("KeyL", "L", 9.75, R3, 1.0, 0x26, 0x4C),
+    k("Semicolon", ";", 10.75, R3, 1.0, 0x27, 0xBA),
+    k("Quote", "'", 11.75, R3, 1.0, 0x28, 0xDE),
+    k("Enter", "Enter", 12.75, R3, 2.25, 0x1C, 0x0D),
+    k("Numpad4", "4", NUM, R3, 1.0, 0x4B, 0x64),
+    k("Numpad5", "5", NUM + 1.0, R3, 1.0, 0x4C, 0x65),
+    k("Numpad6", "6", NUM + 2.0, R3, 1.0, 0x4D, 0x66),
+    // Bottom letter row.
+    k("ShiftLeft", "Shift", 0.0, R4, 2.25, 0x2A, 0xA0),
+    k("KeyZ", "Z", 2.25, R4, 1.0, 0x2C, 0x5A),
+    k("KeyX", "X", 3.25, R4, 1.0, 0x2D, 0x58),
+    k("KeyC", "C", 4.25, R4, 1.0, 0x2E, 0x43),
+    k("KeyV", "V", 5.25, R4, 1.0, 0x2F, 0x56),
+    k("KeyB", "B", 6.25, R4, 1.0, 0x30, 0x42),
+    k("KeyN", "N", 7.25, R4, 1.0, 0x31, 0x4E),
+    k("KeyM", "M", 8.25, R4, 1.0, 0x32, 0x4D),
+    k("Comma", ",", 9.25, R4, 1.0, 0x33, 0xBC),
+    k("Period", ".", 10.25, R4, 1.0, 0x34, 0xBE),
+    k("Slash", "/", 11.25, R4, 1.0, 0x35, 0xBF),
+    k("ShiftRight", "Shift", 12.25, R4, 2.75, 0x36, 0xA1),
+    k("ArrowUp", "↑", NAV + 1.0, R4, 1.0, 0xE048, 0x26),
+    k("Numpad1", "1", NUM, R4, 1.0, 0x4F, 0x61),
+    k("Numpad2", "2", NUM + 1.0, R4, 1.0, 0x50, 0x62),
+    k("Numpad3", "3", NUM + 2.0, R4, 1.0, 0x51, 0x63),
+    tall("NumpadEnter", "Ent", NUM + 3.0, R4, 0xE01C, 0x0D),
+    // Space row.
+    k("ControlLeft", "Ctrl", 0.0, R5, 1.25, 0x1D, 0xA2),
+    k("MetaLeft", "Win", 1.25, R5, 1.25, 0xE05B, 0x5B),
+    k("AltLeft", "Alt", 2.5, R5, 1.25, 0x38, 0xA4),
+    k("Space", "", 3.75, R5, 6.25, 0x39, 0x20),
+    k("AltRight", "Alt", 10.0, R5, 1.25, 0xE038, 0xA5),
+    k("MetaRight", "Win", 11.25, R5, 1.25, 0xE05C, 0x5C),
+    k("ContextMenu", "Menu", 12.5, R5, 1.25, 0xE05D, 0x5D),
+    k("ControlRight", "Ctrl", 13.75, R5, 1.25, 0xE01D, 0xA3),
+    k("ArrowLeft", "←", NAV, R5, 1.0, 0xE04B, 0x25),
+    k("ArrowDown", "↓", NAV + 1.0, R5, 1.0, 0xE050, 0x28),
+    k("ArrowRight", "→", NAV + 2.0, R5, 1.0, 0xE04D, 0x27),
+    KeyDef { code: "Numpad0", label: "0", x: NUM, y: R5, w: 2.0, h: 1.0, scan: 0x52, vk: 0x60 },
+    k("NumpadDecimal", ".", NUM + 2.0, R5, 1.0, 0x53, 0x6E),
+];
+
+/// Bucket name for keys that are not on the on-screen keyboard (media keys, F13+, …).
+pub const OTHER: &str = "Other";
+
+/// Mouse buttons, in the order the counters and glows store them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl MouseButton {
+    pub const ALL: [MouseButton; 5] = [Self::Left, Self::Right, Self::Middle, Self::Back, Self::Forward];
+}
+
+/// Glow slots: one per key, one per mouse button, then the scroll wheel.
+pub const GLOW_WHEEL: usize = KEYS.len() + 5;
+pub const GLOW_COUNT: usize = KEYS.len() + 6;
+
+pub const fn glow_for_button(button: MouseButton) -> usize {
+    KEYS.len() + button as usize
+}
+
+const VK_PAUSE: u16 = 0x13;
+const VK_SNAPSHOT: u16 = 0x2C;
+const VK_NUMLOCK: u16 = 0x90;
+const VK_RETURN: u16 = 0x0D;
+
+/// Index into [`KEYS`] for an OS key event, or `None` for keys the layout doesn't show.
+///
+/// `scan` is the raw scan code and `extended` the E0-prefix flag, as Windows low-level hooks
+/// report them. Pause, Num Lock and Print Screen are matched by virtual key because their scan
+/// codes are reported inconsistently (Pause is an E1 sequence that hooks flatten to `0x45`, the
+/// same code Num Lock uses).
+pub fn lookup(scan: u16, extended: bool, vk: u16) -> Option<usize> {
+    match vk {
+        VK_PAUSE => return index_of("Pause"),
+        VK_NUMLOCK => return index_of("NumLock"),
+        VK_SNAPSHOT => return index_of("PrintScreen"),
+        _ => {}
+    }
+    if scan != 0 && scan <= 0xFF {
+        let id = (scan as usize) | if extended { 0x100 } else { 0 };
+        if let Some(i) = scan_table()[id] {
+            return Some(i as usize);
+        }
+    }
+    // No usable scan code (synthesised events, odd drivers): fall back to the virtual key.
+    // Return is shared by Enter and NumpadEnter; without a scan code assume the main one.
+    if vk == VK_RETURN {
+        return index_of("Enter");
+    }
+    KEYS.iter().position(|key| key.vk == vk)
+}
+
+pub fn index_of(code: &str) -> Option<usize> {
+    KEYS.iter().position(|key| key.code == code)
+}
+
+/// 512-entry table: low byte is the scan code, bit 8 the extended flag.
+fn scan_table() -> &'static [Option<u8>; 512] {
+    static TABLE: OnceLock<[Option<u8>; 512]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [None; 512];
+        for (i, key) in KEYS.iter().enumerate() {
+            let ext = key.scan & 0xFF00 == 0xE000;
+            if key.scan & 0xFF00 != 0 && !ext {
+                continue; // E1 (Pause): matched by virtual key instead.
+            }
+            let id = (key.scan & 0xFF) as usize | if ext { 0x100 } else { 0 };
+            table[id] = Some(i as u8);
+        }
+        table
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_unique_and_fit_the_table() {
+        assert!(KEYS.len() < 256);
+        for (i, a) in KEYS.iter().enumerate() {
+            for b in &KEYS[i + 1..] {
+                assert_ne!(a.code, b.code, "duplicate code");
+                assert!(a.scan != b.scan, "duplicate scan code {:#x} ({} / {})", a.scan, a.code, b.code);
+            }
+        }
+    }
+
+    #[test]
+    fn keys_fit_inside_the_layout() {
+        for key in KEYS {
+            assert!(key.x + key.w <= WIDTH_U + f32::EPSILON, "{} overflows width", key.code);
+            assert!(key.y + key.h <= HEIGHT_U + f32::EPSILON, "{} overflows height", key.code);
+        }
+    }
+
+    #[test]
+    fn full_size_ansi_has_104_keys() {
+        assert_eq!(KEYS.len(), 104);
+    }
+
+    #[test]
+    fn extended_flag_separates_twin_keys() {
+        let code = |scan, ext, vk| lookup(scan, ext, vk).map(|i| KEYS[i].code);
+        assert_eq!(code(0x1C, false, 0x0D), Some("Enter"));
+        assert_eq!(code(0x1C, true, 0x0D), Some("NumpadEnter"));
+        assert_eq!(code(0x1D, false, 0xA2), Some("ControlLeft"));
+        assert_eq!(code(0x1D, true, 0xA3), Some("ControlRight"));
+        // Num Lock off: the numpad reports navigation virtual keys but non-extended scan codes.
+        assert_eq!(code(0x47, false, 0x24), Some("Numpad7"));
+        assert_eq!(code(0x47, true, 0x24), Some("Home"));
+    }
+
+    #[test]
+    fn awkward_keys_match_by_virtual_key() {
+        let code = |scan, ext, vk| lookup(scan, ext, vk).map(|i| KEYS[i].code);
+        assert_eq!(code(0x45, false, 0x13), Some("Pause"));
+        assert_eq!(code(0x45, true, 0x90), Some("NumLock"));
+        assert_eq!(code(0x37, true, 0x2C), Some("PrintScreen"));
+        assert_eq!(code(0, false, 0x41), Some("KeyA"));
+        assert_eq!(code(0, false, 0x0D), Some("Enter"));
+        assert_eq!(code(0, false, 0xB3), None, "media keys are not on the board");
+    }
+}

@@ -1,0 +1,214 @@
+//! Settings and saved counts on disk, and the ingest token in the OS credential store.
+//!
+//! Files live in `%APPDATA%\keypulse` on Windows (`$XDG_CONFIG_HOME/keypulse` or
+//! `~/.config/keypulse` elsewhere); `KEYPULSE_DATA_DIR` overrides the location. Headless runs
+//! (`--snap`, tests) get a store with no directory and never touch disk.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::stats::{Batch, Tally};
+
+pub const DEFAULT_PUSH_EVERY_KEYS: u64 = 50_000;
+pub const DEFAULT_PUSH_EVERY_HOURS: f64 = 6.0;
+pub const DEFAULT_ENDPOINT: &str = "https://keypulse.cubityfir.st/v1/ingest";
+
+/// Credential-store service name for the upload token (Windows Credential Manager on Windows).
+const TOKEN_SERVICE: &str = "app.keypulse.upload-token";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Full ingest URL; batches are POSTed here.
+    pub endpoint: String,
+    /// Random id generated on first run; distinguishes this machine's batches.
+    pub device_id: String,
+    pub device_name: String,
+    pub push_every_keys: u64,
+    pub push_every_hours: f64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            endpoint: DEFAULT_ENDPOINT.into(),
+            device_id: String::new(),
+            device_name: std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "this computer".into()),
+            push_every_keys: DEFAULT_PUSH_EVERY_KEYS,
+            push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
+        }
+    }
+}
+
+impl Config {
+    pub fn interval_ms(&self) -> i64 {
+        (self.push_every_hours.max(0.05) * 3_600_000.0) as i64
+    }
+
+    /// The ingest URL, or `None` when it isn't usable.
+    /// Plain `http` is accepted only for local development servers.
+    pub fn endpoint_url(&self) -> Option<&str> {
+        let url = self.endpoint.trim();
+        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
+        (url.starts_with("https://") && url.len() > 8 || local.iter().any(|p| url.starts_with(p))).then_some(url)
+    }
+}
+
+/// Everything counted, kept across restarts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    /// Totals of every sealed batch, uploaded or still queued.
+    pub lifetime: Tally,
+    /// Counts not yet sealed into a batch.
+    pub pending: Tally,
+    /// When the current pending batch started (Unix ms).
+    pub batch_started_at: i64,
+    pub last_push_at: Option<i64>,
+    /// Sealed batches waiting to upload, oldest first.
+    pub outbox: Vec<Batch>,
+    /// Batches the Worker refused as malformed or too large (HTTP 400/413). Kept for inspection,
+    /// never retried.
+    pub rejected: Vec<Batch>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    dir: Option<PathBuf>,
+}
+
+impl Store {
+    pub fn open(headless: bool) -> Self {
+        if headless {
+            return Self { dir: None };
+        }
+        let dir = std::env::var_os("KEYPULSE_DATA_DIR").map(PathBuf::from).or_else(|| {
+            let base = if cfg!(windows) {
+                std::env::var_os("APPDATA").map(PathBuf::from)
+            } else {
+                std::env::var_os("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
+            };
+            base.map(|b| b.join("keypulse"))
+        });
+        Self { dir }
+    }
+
+    #[cfg(test)]
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    /// Loads settings, creating and saving a device id on first run. Environment variables
+    /// `KEYPULSE_ENDPOINT` and `KEYPULSE_PUSH_EVERY_KEYS` override the file (handy for dev).
+    pub fn load_config(&self) -> Config {
+        let mut config: Config = self.read("config.json").unwrap_or_default();
+        if config.device_id.is_empty() {
+            config.device_id = uuid::Uuid::new_v4().to_string();
+            self.save_config(&config);
+        }
+        if let Ok(endpoint) = std::env::var("KEYPULSE_ENDPOINT") {
+            config.endpoint = endpoint;
+        }
+        if let Some(n) = std::env::var("KEYPULSE_PUSH_EVERY_KEYS").ok().and_then(|v| v.parse().ok()) {
+            config.push_every_keys = n;
+        }
+        config
+    }
+
+    pub fn save_config(&self, config: &Config) {
+        self.write("config.json", config);
+    }
+
+    pub fn load_saved(&self) -> Saved {
+        self.read("state.json").unwrap_or_default()
+    }
+
+    pub fn save_saved(&self, saved: &Saved) {
+        self.write("state.json", saved);
+    }
+
+    /// The upload token: `KEYPULSE_TOKEN` if set, else the OS credential store.
+    /// Blocks (the store may prompt), so call it off the UI thread.
+    pub fn read_token(&self) -> Option<String> {
+        if let Ok(token) = std::env::var("KEYPULSE_TOKEN") {
+            return Some(token).filter(|t| !t.is_empty());
+        }
+        self.dir.as_ref()?;
+        let credential = rune::credentials::Credentials::system().read(TOKEN_SERVICE).ok()??;
+        String::from_utf8(credential.secret().to_vec()).ok().filter(|t| !t.is_empty())
+    }
+
+    pub fn write_token(&self, token: &str) -> Result<(), String> {
+        if self.dir.is_none() {
+            return Ok(());
+        }
+        rune::credentials::Credentials::system()
+            .write(TOKEN_SERVICE, "ingest", token.as_bytes())
+            .map_err(|e| format!("Couldn't save the token: {e}"))
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let path = self.dir.as_ref()?.join(name);
+        let bytes = std::fs::read(&path).ok()?;
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Some(value),
+            Err(err) => {
+                // Keep the unreadable file for inspection rather than overwriting it.
+                eprintln!("keypulse: {} is unreadable ({err}); starting fresh", path.display());
+                let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+                None
+            }
+        }
+    }
+
+    /// Writes via a temporary file and a rename, so a crash never leaves half a file.
+    fn write<T: Serialize>(&self, name: &str, value: &T) {
+        let Some(dir) = &self.dir else { return };
+        let result = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(dir)?;
+            let tmp = dir.join(format!("{name}.tmp"));
+            std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+            std::fs::rename(&tmp, dir.join(name))
+        })();
+        if let Err(err) = result {
+            eprintln!("keypulse: couldn't save {name}: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_requires_https_except_locally() {
+        let with = |endpoint: &str| Config { endpoint: endpoint.into(), ..Config::default() };
+        assert_eq!(with(" https://x.dev/v1/ingest ").endpoint_url(), Some("https://x.dev/v1/ingest"));
+        assert!(Config::default().endpoint_url().is_some());
+        assert_eq!(with("http://localhost:5173/v1/ingest").endpoint_url(), Some("http://localhost:5173/v1/ingest"));
+        assert_eq!(with("http://x.workers.dev").endpoint_url(), None);
+        assert_eq!(with("").endpoint_url(), None);
+    }
+
+    #[test]
+    fn saved_state_round_trips_through_disk() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let mut saved = Saved { batch_started_at: 42, ..Saved::default() };
+        saved.pending.keys_total = 7;
+        store.save_saved(&saved);
+        let back = store.load_saved();
+        assert_eq!(back.batch_started_at, 42);
+        assert_eq!(back.pending.keys_total, 7);
+
+        std::fs::write(dir.join("state.json"), b"{not json").unwrap();
+        assert_eq!(store.load_saved().batch_started_at, 0);
+        assert!(dir.join("state.json.bad").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

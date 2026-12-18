@@ -1,0 +1,74 @@
+# keypulse
+
+A small monochrome desktop app, built with [Rune](https://github.com/anomalyco/rune), that counts your keypresses, mouse clicks, scroll and pointer travel. While its window is open, each key on the on-screen keyboard lights up as you press it and fades out gently when you let go. Every **50,000 keypresses** or **6 hours**, whichever comes first (both can be changed), it uploads the counts to the keypulse Worker.
+
+It records counts only: how many times each key was pressed, by physical position. It never records which characters you typed, in what order, or when.
+
+## Run
+
+```sh
+cargo run            # debug build, with Rune's headless tooling
+cargo run --release  # no console window
+rune dev             # hot-patches src/view.rs (needs rune-cli)
+cargo test
+```
+
+The project pins Rust **1.99.1** in `rust-toolchain.toml`, because Rune needs it. Older cargo versions can't parse Rune's manifests and report `no matching package named rune`.
+
+Closing the window keeps keypulse counting in the system tray. To stop it, choose **Quit** from the tray menu. Only one copy runs at a time.
+
+## Connect it
+
+1. Sign in at keypulse.cubityfir.st. Under **Devices**, create an upload token (`kp_…`).
+2. In keypulse, open **Settings**, paste the token and click **Save**. The token goes into Windows Credential Manager and is never written to a file.
+3. The ingest URL defaults to `https://keypulse.cubityfir.st/v1/ingest`.
+
+Each upload is one batch: `POST /v1/ingest` with `Authorization: Bearer <token>` and a JSON body:
+
+```json
+{
+  "id": "uuid", "device_id": "uuid", "device_name": "PC", "app_version": "0.1.0",
+  "started_at": 1765000000000, "ended_at": 1765021600000, "reason": "threshold",
+  "keys_total": 50000,
+  "keys": { "KeyA": 3120, "Space": 7004, "Other": 12 },
+  "mouse": { "left": 0, "right": 0, "middle": 0, "back": 0, "forward": 0, "wheel": 0, "hwheel": 0, "distance_px": 0 }
+}
+```
+
+- **`reason`** is `threshold`, `interval` or `manual`.
+- **`keys`** uses `KeyboardEvent.code` names for positions on a full-size ANSI keyboard, so the counts can drive a heatmap whatever the keyboard layout.
+- **Retries:** a batch gets its `id` when it is sealed, so retrying it is idempotent.
+- **How responses are handled:**
+  - **2xx:** the upload succeeded. A duplicate counts as success.
+  - **400 / 413:** the batch is set aside under `rejected` in `state.json` and not retried.
+  - **401 / 403:** the batch stays queued, the window shows *upload token invalid*, and uploads pause until the settings change.
+  - **Anything else:** the upload is retried with backoff, starting at 30 s and doubling up to 30 min.
+
+## Files
+
+Data lives in `%APPDATA%\keypulse`; set `KEYPULSE_DATA_DIR` to put it somewhere else.
+
+- `config.json`: the ingest URL, device id and name, and push thresholds.
+- `state.json`: lifetime totals, the counts not yet sealed into a batch, and the upload queue. It is saved every 30 s, after each upload, and on quit.
+
+For development, these environment variables override the saved settings: `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS`.
+
+## Layout
+
+| Path | What it does |
+| --- | --- |
+| `src/input/` | Windows low-level keyboard and mouse hooks on their own thread. Ignores injected input and key auto-repeat. Accumulates touchpad wheel fractions. |
+| `src/keyboard.rs` | The 104-key layout, mapping scan codes to key codes. |
+| `src/stats.rs` | Lock-free counters, tallies, batches, and the `Live<f32>` glows. |
+| `src/sync.rs` | Sealing batches, uploads and retries, saving state, and the UI snapshot. |
+| `src/store.rs` | Config and state files, and the token in the credential store. |
+| `src/view.rs` | The UI. Glows are `Live` values set straight from the input thread, so a keypress repaints one key without rebuilding the view. |
+| `worker/` | The Cloudflare Worker (site and ingest), configured with `cf` and `cloudflare.config.ts`. |
+
+Headless renders:
+
+```sh
+cargo run -- --snap lit.png --scene lit --settle   # also: --scene settings, --scene error, --theme light
+```
+
+Global input capture is Windows-only for now. On other platforms the app runs and shows a message in place of counts.
