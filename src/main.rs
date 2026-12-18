@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 mod input;
+mod install;
 mod keyboard;
 mod stats;
 mod store;
@@ -24,7 +25,7 @@ use crate::stats::Shared;
 use crate::store::{Config, Store};
 use crate::sync::{Command, Engine, Snapshot};
 
-const APP_ID: &str = "app.keypulse";
+pub const APP_ID: &str = "app.keypulse";
 pub const WINDOW_SIZE: (f32, f32) = (1100.0, 460.0);
 
 pub struct State {
@@ -35,6 +36,11 @@ pub struct State {
     pub config: Config,
     pub has_token: bool,
     pub settings_open: bool,
+    /// The first-run offer to install, while it shows.
+    pub setup: Option<install::Prompt>,
+    /// Whether this copy runs from the install folder.
+    pub installed: bool,
+    pub start_with_windows: rune::LoginItemStatus,
     pub settings_message: Option<String>,
     pub endpoint: TextEdit,
     pub token: TextEdit,
@@ -52,6 +58,9 @@ impl State {
             config: Config::default(),
             has_token: false,
             settings_open: false,
+            setup: None,
+            installed: false,
+            start_with_windows: rune::LoginItemStatus::Disabled,
             settings_message: None,
             endpoint: TextEdit::new(""),
             token: TextEdit::new(""),
@@ -86,6 +95,7 @@ fn trim_float(v: f64) -> String {
 }
 
 fn main() {
+    install::run_if_asked(); // `--uninstall`: exits when done.
     let headless = rune::is_headless();
     if !headless {
         rune::set_app_id(APP_ID);
@@ -96,9 +106,17 @@ fn main() {
         if let Err(err) = rune::set_app_icon(&include_bytes!("../assets/icon.png")[..]) {
             eprintln!("keypulse: {err}");
         }
+        // Rune ends the process the moment the app quits unless told otherwise; the final save
+        // and the hand-over to an installed copy below `run()` need it to return.
+        rune::orderly_exit();
     }
 
     let store = Store::open(headless);
+    if !headless {
+        install::apply_launch_flags();
+    }
+    let installed = install::is_installed_copy();
+    let offer_install = !headless && install::should_offer(&store);
     let config = store.load_config();
     let saved = store.load_saved();
     let shared = Arc::new(Shared::default());
@@ -137,11 +155,22 @@ fn main() {
         if tray.is_some() {
             // Closing the window hides it; counting carries on until Quit in the tray.
             app = app.keep_running();
+            if install::launched_in_background() {
+                app = app.windowless(); // Started with Windows: stay in the tray.
+            }
         }
+        install::quit_when_uninstalled(handle.clone());
     }
 
     let commands = (!headless).then(|| command_tx.clone());
-    app.init(move || State::new(shared, config, snapshot, commands)).run();
+    app.init(move || {
+        let mut state = State::new(shared, config, snapshot, commands);
+        state.installed = installed;
+        state.setup = offer_install.then(install::Prompt::default);
+        state.start_with_windows = install::start_with_windows();
+        state
+    })
+    .run();
 
     if !headless {
         let (done_tx, done_rx) = mpsc::channel();
@@ -150,6 +179,7 @@ fn main() {
         }
     }
     drop(tray);
+    install::hand_over();
 }
 
 fn make_tray(handle: AppHandle<State>, commands: Sender<Command>) -> Option<Tray> {

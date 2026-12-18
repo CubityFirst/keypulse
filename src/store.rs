@@ -98,6 +98,11 @@ impl Store {
         Self { dir }
     }
 
+    /// The data folder; `None` in headless runs.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Self {
         Self { dir: Some(dir) }
@@ -141,6 +146,17 @@ impl Store {
         self.dir.as_ref()?;
         let credential = rune::credentials::Credentials::system().read(TOKEN_SERVICE).ok()??;
         String::from_utf8(credential.secret().to_vec()).ok().filter(|t| !t.is_empty())
+    }
+
+    /// Forgets the upload token (sign out). A token from `KEYPULSE_TOKEN` stays set.
+    pub fn delete_token(&self) -> Result<(), String> {
+        if self.dir.is_none() {
+            return Ok(());
+        }
+        rune::credentials::Credentials::system()
+            .delete(TOKEN_SERVICE)
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't remove the token: {e}"))
     }
 
     pub fn write_token(&self, token: &str) -> Result<(), String> {
