@@ -91,21 +91,21 @@ h2 { font-size: 13px; font-weight: 500; color: var(--dim); margin: 0; text-trans
 .tile .delta { font-size: 12px; color: var(--dim); margin-top: 2px; }
 
 .kb { width: 100%; height: auto; display: block; }
-.kb .cap rect.base { fill: var(--bg); stroke: var(--edge); stroke-width: 1; }
-.kb .cap rect.heat { fill: var(--glow-text); }
-.kb .cap rect.rim { fill: none; stroke: var(--glow-edge); stroke-width: 1; }
+.kb .cap .base { fill: var(--bg); stroke: var(--edge); stroke-width: 1; }
+.kb .cap .heat { fill: var(--glow-text); }
+.kb .cap .rim { fill: none; stroke: var(--glow-edge); stroke-width: 1; }
 .kb .cap text { fill: var(--label); font: 500 10.5px var(--sans); text-anchor: middle; dominant-baseline: central; pointer-events: none; }
 .kb .cap.warm text { fill: var(--text); font-weight: 600; }
 .kb .cap.hot text { fill: var(--bg); }
-.kb .cap:hover rect.base, .kb .cap:focus rect.base { stroke: var(--glow-edge); }
+.kb .cap:hover .base, .kb .cap:focus .base { stroke: var(--glow-edge); }
 .kb .cap { outline: none; }
-.kb .cap.top rect.base { filter: drop-shadow(0 0 6px var(--glow)); }
+.kb .cap.top .base { filter: drop-shadow(0 0 6px var(--glow)); }
 /* Live keyboard: the pressed key glows in fast and fades out slowly, like the app. */
-.kb .cap rect.glow { fill: var(--glow); stroke: var(--glow-edge); stroke-width: 1; opacity: 0; transition: opacity 850ms cubic-bezier(0.2, 0.7, 0.3, 1); filter: drop-shadow(0 0 6px var(--glow)); }
+.kb .cap .glow { fill: var(--glow); stroke: var(--glow-edge); stroke-width: 1; opacity: 0; transition: opacity 850ms cubic-bezier(0.2, 0.7, 0.3, 1); filter: drop-shadow(0 0 6px var(--glow)); }
 .kb .cap text { transition: fill 850ms cubic-bezier(0.2, 0.7, 0.3, 1); }
-.kb .cap.lit rect.glow { opacity: 1; transition-duration: 60ms; }
+.kb .cap.lit .glow { opacity: 1; transition-duration: 60ms; }
 .kb .cap.lit text { fill: var(--glow-text); transition-duration: 60ms; }
-@media (prefers-reduced-motion: reduce) { .kb .cap rect.glow, .kb .cap text { transition-duration: 0ms !important; } }
+@media (prefers-reduced-motion: reduce) { .kb .cap .glow, .kb .cap text { transition-duration: 0ms !important; } }
 .legend-ramp { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--dim); }
 .legend-ramp .ramp { width: 120px; height: 8px; border-radius: 4px; border: 1px solid var(--edge); background: linear-gradient(90deg, var(--bg), var(--glow-text)); }
 
@@ -183,6 +183,12 @@ fieldset.levels legend { padding: 0; margin-bottom: 8px; }
 .level:has(input:checked) { border-color: var(--glow-edge); box-shadow: 0 0 16px var(--glow); }
 .level input { margin-top: 3px; accent-color: var(--text); }
 .level b { font-weight: 600; }
+fieldset.keyboard { border: 0; padding: 0; margin: 0; display: grid; gap: 10px; }
+fieldset.keyboard legend { padding: 0; margin-bottom: 8px; }
+.kb-pickers { gap: 12px; align-items: flex-start; }
+.kb-pickers select { font: 500 13px var(--sans); color: var(--text); background: var(--bg); border: 1px solid var(--edge-strong); border-radius: 8px; padding: 7px 10px; cursor: pointer; }
+.kb-pickers select:focus-visible { border-color: var(--glow-edge); outline: none; box-shadow: 0 0 0 3px var(--glow); }
+.kb-preview { border: 1px solid var(--edge); border-radius: 10px; padding: 10px; }
 .notice.ok { color: var(--text); }
 .notice.bad { color: var(--text); border-color: var(--glow-edge); }
 .public-head { margin-bottom: 8px; }
@@ -270,12 +276,12 @@ export const JS = String.raw`
 		for (const svg of document.querySelectorAll("svg.kb[data-heat]")) {
 			const counts = svg.dataset.heat === "counts";
 			const max = Number(svg.dataset.max) || 1;
-			for (const rect of svg.querySelectorAll("rect.heat")) {
+			for (const rect of svg.querySelectorAll(".heat")) {
 				const g = rect.parentNode;
 				const v = Number(rect.dataset.v) || 0;
 				const t = counts ? SCALES[scale](v, max) : v; // public pages only carry quantised levels
 				const text = g.querySelector("text");
-				const rim = g.querySelector("rect.rim");
+				const rim = g.querySelector(".rim");
 				if (palette === "grayscale") {
 					const heat = 0.06 + 0.86 * t;
 					rect.style.fill = "";

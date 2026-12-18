@@ -1,6 +1,13 @@
 import { ASSET_VERSION, ICON_INLINE } from "./static.ts";
 import type { Session } from "./auth.ts";
-import { KEYBOARD, KEYBOARD_HEIGHT, KEYBOARD_WIDTH } from "./keyboard.ts";
+import {
+	DEFAULT_LAYOUT,
+	LEGENDS,
+	SHAPES,
+	type KeyCap,
+	type KeyboardLayout,
+	board,
+} from "./keyboard.ts";
 import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
 import type { ConnectParams } from "./appconnect.ts";
 import type { ProfileSettings } from "./profile.ts";
@@ -135,7 +142,12 @@ const RANGES = [
 	[365, "1 year"],
 ] as const;
 
-export function dashboard(d: Dashboard, days: number, session: Session): Raw {
+export function dashboard(
+	d: Dashboard,
+	days: number,
+	session: Session,
+	layout: KeyboardLayout = DEFAULT_LAYOUT,
+): Raw {
 	const qs = (o: { device?: string | null; days?: number }) => {
 		const p = new URLSearchParams();
 		const dev = o.device === undefined ? d.deviceFilter : o.device;
@@ -210,7 +222,7 @@ export function dashboard(d: Dashboard, days: number, session: Session): Raw {
 				<h2 id="h-heat">Keyboard heatmap · all time</h2>
 				${heatControls(false)}
 			</div>
-			${keyboardSvg(d.keys)} ${keyTable(d.keys)}
+			${keyboardSvg(d.keys, { layout })} ${keyTable(d.keys, layout)}
 		</section>
 
 		<section class="panel" aria-labelledby="h-time">
@@ -254,25 +266,70 @@ const band = (level: number) =>
 				: "high usage";
 const GAP = 4;
 
+/** One key outline, inset by `inset` px: a rounded rect, or an L for ISO Enter. */
+function capShape(cls: string, cap: KeyCap, inset: number, extra: Raw | string = ""): Raw {
+	const x0 = cap.x * U + GAP / 2 + inset;
+	const y0 = cap.y * U + GAP / 2 + inset;
+	const x1 = (cap.x + cap.w) * U - GAP / 2 - inset;
+	const y1 = (cap.y + cap.h) * U - GAP / 2 - inset;
+	const r = 6 - inset;
+	if (!cap.notch) {
+		return html`<rect
+			class="${cls}"
+			x="${x0}"
+			y="${y0}"
+			width="${x1 - x0}"
+			height="${y1 - y0}"
+			rx="${r}"
+			${extra}
+		/>`;
+	}
+	// Lower-left corner cut away: the top row is full width, the row below starts `notch` units in.
+	const xn = (cap.x + cap.notch) * U + GAP / 2 + inset;
+	const ym = (cap.y + 1) * U - GAP / 2 - inset;
+	const pts: Array<[number, number]> = [
+		[x0, y0],
+		[x1, y0],
+		[x1, y1],
+		[xn, y1],
+		[xn, ym],
+		[x0, ym],
+	];
+	let d = "";
+	pts.forEach(([cx, cy], i) => {
+		const [px, py] = pts[(i + pts.length - 1) % pts.length];
+		const [nx, ny] = pts[(i + 1) % pts.length];
+		const toward = (tx: number, ty: number) => {
+			const len = Math.hypot(tx - cx, ty - cy);
+			const k = Math.min(r, len / 2) / len;
+			return `${+(cx + (tx - cx) * k).toFixed(2)} ${+(cy + (ty - cy) * k).toFixed(2)}`;
+		};
+		d += `${i ? "L" : "M"}${toward(px, py)} Q${cx} ${cy} ${toward(nx, ny)} `;
+	});
+	return html`<path class="${cls}" d="${d.trim()}Z" ${extra} />`;
+}
+
 export function keyboardSvg(
 	counts: Map<string, number>,
 	// live: keys light up as they are pressed in this page (nothing is recorded or sent).
 	// public: shading only, quantised to a few steps, with no counts anywhere in the markup.
-	opts: { decorative?: boolean; live?: boolean; public?: boolean } = {},
+	opts: { decorative?: boolean; live?: boolean; public?: boolean; layout?: KeyboardLayout } = {},
 ): Raw {
+	const kb = board(opts.layout);
 	let max = 0;
-	for (const cap of KEYBOARD) max = Math.max(max, counts.get(cap.code) ?? 0);
+	for (const cap of kb.caps) max = Math.max(max, counts.get(cap.code) ?? 0);
 	const total = [...counts.values()].reduce((a, b) => a + b, 0);
-	const ranked = [...counts.entries()].filter(([c]) => c !== "Other").sort((a, b) => b[1] - a[1]);
+	const drawn = new Set(kb.caps.map((c) => c.code));
+	const ranked = [...counts.entries()].filter(([c]) => drawn.has(c)).sort((a, b) => b[1] - a[1]);
+	const labelled = new Set<string>(); // split boards draw Space twice; only the first is announced
 	const top = new Set(ranked.slice(0, 3).map(([c]) => c));
 
-	const keys = KEYBOARD.map((cap) => {
+	const keys = kb.caps.map((cap) => {
 		const n = counts.get(cap.code) ?? 0;
 		const t = max > 0 ? Math.sqrt(n / max) : 0;
-		const x = cap.x * U + GAP / 2;
-		const y = cap.y * U + GAP / 2;
-		const w = cap.w * U - GAP;
-		const h = cap.h * U - GAP;
+		// Label centre: ISO Enter's label is centred over its narrower lower part, on the row line.
+		const lx = (cap.x + (cap.notch ?? 0) + (cap.w - (cap.notch ?? 0)) / 2) * U;
+		const ly = (cap.y + cap.h / 2) * U;
 		// Public heatmaps snap to PUBLIC_STEPS bands so before/after comparisons can't recover counts.
 		// Rounding down also hides rarely used keys, so a single press never flips a key on.
 		const level = opts.public ? Math.min(PUBLIC_STEPS, Math.floor(t * PUBLIC_STEPS)) : 0;
@@ -286,20 +343,27 @@ export function keyboardSvg(
 			!opts.public && top.has(cap.code) ? "top" : "",
 		].join(" ");
 		const name = cap.label || cap.code;
+		const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
+		const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
 		let a11y: Raw | string = "";
-		if (opts.public) {
+		if (labelled.has(cap.code)) {
+			// A repeat (the right half of a split Space): hidden from screen readers, same tooltip.
+			a11y =
+				opts.public || opts.decorative
+					? raw('aria-hidden="true"')
+					: html`aria-hidden="true" data-tip="${tip}"`;
+		} else if (opts.public) {
 			a11y = html`role="img" aria-label="${name}: ${band(level)}"`;
 		} else if (!opts.decorative) {
-			const pct = total > 0 ? ((n / total) * 100).toFixed(n / total < 0.001 ? 3 : 1) : "0";
-			const tip = `${name}|${full(n)}|${pct}% of keys · ${cap.code}`;
 			a11y = html`tabindex="0" role="img" aria-label="${name}: ${full(n)}" data-tip="${tip}"`;
 		}
+		labelled.add(cap.code);
+		const p = opts.public ? 2 : 3;
 		return html`<g class="${cls}" data-code="${cap.code}" ${a11y}>
-			<rect class="base" x="${x}" y="${y}" width="${w}" height="${h}" rx="6" />
-			${opts.live ? html`<rect class="glow" x="${x + 0.5}" y="${y + 0.5}" width="${w - 1}" height="${h - 1}" rx="5.5" />` : ""}
-			${heat > 0 ? html`<rect class="heat" x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill-opacity="${heat.toFixed(opts.public ? 2 : 3)}" data-v="${opts.public ? shade : n}" />` : ""}
-			${heat > 0 ? html`<rect class="rim" x="${x + 0.5}" y="${y + 0.5}" width="${w - 1}" height="${h - 1}" rx="5.5" stroke-opacity="${(0.15 + 0.6 * shade).toFixed(opts.public ? 2 : 3)}" />` : ""}
-			<text x="${x + w / 2}" y="${y + h / 2}">${cap.label}</text>
+			${capShape("base", cap, 0)} ${opts.live ? capShape("glow", cap, 0.5) : ""}
+			${heat > 0 ? capShape("heat", cap, 0, html`fill-opacity="${heat.toFixed(p)}" data-v="${opts.public ? shade : n}"`) : ""}
+			${heat > 0 ? capShape("rim", cap, 0.5, html`stroke-opacity="${(0.15 + 0.6 * shade).toFixed(p)}"`) : ""}
+			<text x="${lx}" y="${ly}">${cap.label}</text>
 		</g>`;
 	});
 
@@ -307,7 +371,7 @@ export function keyboardSvg(
 		class="kb"
 		${opts.live ? raw("data-live") : ""}
 		${opts.decorative ? "" : html`data-heat="${opts.public ? "levels" : "counts"}" data-max="${opts.public ? 1 : max}"`}
-		viewBox="0 0 ${KEYBOARD_WIDTH * U} ${KEYBOARD_HEIGHT * U}"
+		viewBox="0 0 ${kb.width * U} ${kb.height * U}"
 		${
 			opts.decorative
 				? raw('aria-hidden="true"')
@@ -350,10 +414,10 @@ function heatControls(publicPage: boolean): Raw {
 	</div>`;
 }
 
-function keyTable(counts: Map<string, number>): Raw {
+function keyTable(counts: Map<string, number>, layout?: KeyboardLayout): Raw {
 	const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
 	if (!rows.length) return html``;
-	const label = new Map(KEYBOARD.map((k) => [k.code, k.label || k.code]));
+	const label = new Map(board(layout).caps.map((k) => [k.code, k.label || k.code]));
 	return html`<details class="table-view">
 		<summary>Show as table</summary>
 		<div class="table-scroll">
@@ -793,6 +857,47 @@ function profilePanel(
 						</label>`,
 				)}
 			</fieldset>
+			<fieldset class="keyboard">
+				<legend class="muted">Your keyboard</legend>
+				<div class="row kb-pickers">
+					<label class="field"
+						><span class="muted">Shape</span>
+						<select name="keyboard_shape">
+							${Object.entries(SHAPES).map(
+								([value, label]) =>
+									html`<option
+										value="${value}"
+										${profile.layout.shape === value ? raw("selected") : ""}
+									>
+										${label}
+									</option>`,
+							)}
+						</select></label
+					>
+					<label class="field"
+						><span class="muted">Key labels</span>
+						<select name="keyboard_legend">
+							${Object.entries(LEGENDS).map(
+								([value, { name }]) =>
+									html`<option
+										value="${value}"
+										${profile.layout.legend === value ? raw("selected") : ""}
+									>
+										${name}
+									</option>`,
+							)}
+						</select></label
+					>
+				</div>
+				<div class="kb-preview">
+					${keyboardSvg(new Map(), { decorative: true, layout: profile.layout })}
+				</div>
+				<span class="hint"
+					>How your heatmap is drawn, on your dashboard and your public page. The preview shows the
+					saved layout. keypulse counts physical keys, so this redraws your existing data without
+					changing what's recorded.</span
+				>
+			</fieldset>
 			<p class="hint">
 				Never shown publicly: your name, email, picture, devices, a per-day breakdown or your
 				timeline. Anything you share can be copied while it’s public; switching back to private
@@ -806,7 +911,12 @@ function profilePanel(
 const HEATMAP_FLOOR = 2_000;
 
 /** The public /@handle page. Rendered without a session so every viewer gets the same page. */
-export function publicProfile(handle: string, level: "counts" | "heatmap", p: PublicProfile): Raw {
+export function publicProfile(
+	handle: string,
+	level: "counts" | "heatmap",
+	p: PublicProfile,
+	layout: KeyboardLayout = DEFAULT_LAYOUT,
+): Raw {
 	const t = p.totals;
 	const pub = (label: string, value: string, note = "") =>
 		html`<div class="tile">
@@ -832,7 +942,7 @@ export function publicProfile(handle: string, level: "counts" | "heatmap", p: Pu
 						</div>
 						${
 							p.keys && p.keysTotal >= HEATMAP_FLOOR
-								? keyboardSvg(p.keys, { public: true })
+								? keyboardSvg(p.keys, { public: true, layout })
 								: html`<p class="empty">Not enough data yet.</p>`
 						}
 					</section>`

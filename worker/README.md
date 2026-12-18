@@ -32,7 +32,7 @@ The body is one batch:
 | 413                                 | body > 256 KB                           | don't retry                |
 | 5xx / network                       | transient                               | retry with backoff         |
 
-Key codes outside the full-size ANSI `KeyboardEvent.code` set are folded into `"Other"`.
+`KeyboardEvent.code` values that aren't on a full-size ANSI or ISO keyboard are folded into `"Other"`.
 Daily totals are bucketed by the UTC day the batch ended.
 
 ## `GET /v1/me`
@@ -96,6 +96,7 @@ Rules:
 
 - **Handles:** must match `^[a-z0-9_]{3,30}$` and are stored lowercase. They are unique and looked up case-insensitively, and the page has `rel=canonical`. Some names are reserved. A handle can be renamed once per 24 h, and the old handle frees up straight away with no redirect.
 - **Going private** always succeeds, even if the handle field holds something invalid.
+- **Keyboard layout:** the same form sets how the user's heatmaps are drawn, on the dashboard and the public page. Shape is `ansi`, `iso`, `ansi_split` or `iso_split`; key labels are `qwerty`, `dvorak`, `colemak`, `azerty` or `qwertz` (`users.keyboard_shape` / `keyboard_legend`, migration 0005). It's display only: counts stay keyed by physical `KeyboardEvent.code`. A form post without these fields keeps the saved layout.
 - **Identical 404s:** private, unknown, invalid and not-in-good-standing handles all get the same 404, with `X-Robots-Tag: noindex, nofollow`. Good standing comes from `IDENTITY.getUser`, cached on the `users` row for 10 minutes. If that lookup fails, the page is a 404.
 - **The public heatmap** quantises keys into 8 shading steps, rounded down so rarely used keys stay blank. It hides itself below 2,000 keys. There are no counts, tooltips or tables in the markup.
 - **Never public:** name, email, picture, device names, today's figures on their own (they're only in the all-time total), the timeline, and anything else on the dashboard.

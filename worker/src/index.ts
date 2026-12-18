@@ -22,6 +22,7 @@ import {
 	PUBLIC_PATH,
 	handleProfilePost,
 	handlePublicProfile,
+	loadKeyboardLayout,
 	loadProfileSettings,
 } from "./profile.ts";
 import { ASSET_VERSION, CSS, FAVICON_SVG, JS } from "./static.ts";
@@ -112,9 +113,12 @@ async function route(request: Request, url: URL): Promise<Response> {
 			? Number(url.searchParams.get("days"))
 			: 30;
 		const device = url.searchParams.get("device");
-		const data = await loadDashboard(session.user.sub, device || null, days);
+		const [data, layout] = await Promise.all([
+			loadDashboard(session.user.sub, device || null, days),
+			loadKeyboardLayout(session.user.sub),
+		]);
 		if (device && !data.devices.some((d) => d.device_id === device)) return redirect("/");
-		return views.page(views.dashboard(data, days, session), { session, nav: "/" });
+		return views.page(views.dashboard(data, days, session, layout), { session, nav: "/" });
 	}
 
 	if (!session) {
