@@ -1,0 +1,72 @@
+<!doctype html>
+<!--
+  Source for readme-banner.png, the banner at the top of README.md. To regenerate, from the repo root:
+  chrome --headless --disable-gpu --hide-scrollbars --force-device-scale-factor=2 --default-background-color=00000000
+         --window-size=1280,320 --screenshot=assets/readme-banner.png file:///<repo>/assets/readme-banner.html
+  Colours are the app's dark theme (Mono in src/view.rs); the icon is assets/icon.svg.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; background: transparent; }
+  body { width: 1280px; height: 320px; font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+
+  .banner {
+    position: relative; width: 1280px; height: 320px; border-radius: 24px; overflow: hidden;
+    box-sizing: border-box; border: 2px solid #1c1c1c;
+    background: #0a0a0a;
+    background-image:
+      radial-gradient(ellipse 520px 300px at 960px 170px, rgba(255,255,255,.07), transparent 70%),
+      linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-size: auto, 32px 32px, 32px 32px;
+  }
+
+  /* A slice of the on-screen keyboard, fading out towards the wordmark. */
+  .keys {
+    position: absolute; left: 760px; top: 28px;
+    display: flex; flex-direction: column; gap: 8px;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 260px);
+  }
+  .row { display: flex; gap: 8px; }
+  .k {
+    width: 58px; height: 58px; flex: none; box-sizing: border-box; border-radius: 10px;
+    background: #171717; border: 1px solid rgba(255,255,255,.07);
+    display: flex; align-items: flex-start; justify-content: flex-start; padding: 8px 10px;
+    font-size: 15px; font-weight: 500; color: #6e6e6e;
+  }
+  .w15 { width: 88px; } .w175 { width: 103px; } .w225 { width: 132px; } .space { width: 380px; }
+  /* Pressed keys, and keys still fading out after release. */
+  .on  { background: rgba(255,255,255,.20); border-color: rgba(255,255,255,.70); color: #fff; box-shadow: 0 0 28px rgba(255,255,255,.16); }
+  .mid { background: rgba(255,255,255,.11); border-color: rgba(255,255,255,.36); color: #d0d0d0; }
+  .low { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.16); color: #9a9a9a; }
+
+  .lockup { position: absolute; left: 92px; top: 0; bottom: 0; display: flex; align-items: center; gap: 34px; }
+  .lockup svg { width: 108px; height: 108px; flex: none; }
+  .word { font-size: 104px; font-weight: 700; letter-spacing: -3.5px; color: #f0f0f0; line-height: 1; margin: -12px 0 14px -3px; }
+  .tag { font-size: 26px; font-weight: 600; color: #f0f0f0; }
+  .tag span { color: #8a8a8a; font-weight: 400; }
+</style>
+</head>
+<body>
+<div class="banner">
+  <div class="keys">
+    <div class="row"><div class="k">Q</div><div class="k">W</div><div class="k">E</div><div class="k">R</div><div class="k mid">T</div><div class="k">Y</div><div class="k">U</div><div class="k">I</div><div class="k">O</div><div class="k">P</div></div>
+    <div class="row" style="margin-left: 16px"><div class="k">A</div><div class="k">S</div><div class="k">D</div><div class="k">F</div><div class="k">G</div><div class="k on">H</div><div class="k">J</div><div class="k">K</div><div class="k">L</div><div class="k">;</div></div>
+    <div class="row" style="margin-left: 46px"><div class="k">Z</div><div class="k">X</div><div class="k">C</div><div class="k">V</div><div class="k">B</div><div class="k low">N</div><div class="k">M</div><div class="k">,</div><div class="k">.</div><div class="k">/</div></div>
+    <div class="row" style="margin-left: 150px"><div class="k"></div><div class="k space mid"></div><div class="k"></div><div class="k"></div></div>
+  </div>
+  <div class="lockup">
+    <svg viewBox="0 0 512 512" fill="#f0f0f0">
+      <path d="M32 256 H112 A16 16 0 0 0 128 240 V208 A80 80 0 0 1 208 128 H304 A80 80 0 0 1 384 208 V240 A16 16 0 0 0 400 256 H480 V128 A96 96 0 0 0 384 32 H128 A96 96 0 0 0 32 128 Z"/>
+      <path d="M32 320 H112 A80 80 0 0 0 192 240 V208 A16 16 0 0 1 208 192 H304 A16 16 0 0 1 320 208 V240 A80 80 0 0 0 400 320 H480 V384 A96 96 0 0 1 384 480 H128 A96 96 0 0 1 32 384 Z"/>
+    </svg>
+    <div>
+      <div class="word">keypulse</div>
+      <div class="tag">Every key, click and scroll. <span>Counted, not recorded.</span></div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
