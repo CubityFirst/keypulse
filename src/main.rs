@@ -48,8 +48,8 @@ pub struct State {
     pub page: Page,
     /// What Advanced Tracking has counted.
     pub words: WordView,
-    /// Which of the top words the word map follows, by rank.
-    pub word_pick: usize,
+    /// The top word the word map follows; the most-typed one when unset or no longer listed.
+    pub word_pick: Option<String>,
     pub settings_open: bool,
     /// The first-run offer to install, while it shows.
     pub setup: Option<install::Prompt>,
@@ -77,7 +77,7 @@ impl State {
             has_token: false,
             page: Page::default(),
             words: WordView::default(),
-            word_pick: 0,
+            word_pick: None,
             settings_open: false,
             setup: None,
             installed: false,
@@ -119,7 +119,11 @@ impl State {
     /// Turns Advanced Tracking on or off straight away, and saves that setting alone.
     pub fn set_advanced(&mut self, on: bool) {
         self.config.advanced_tracking = on;
-        self.shared.advanced.store(on, Relaxed);
+        {
+            let _switch = self.shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shared.advanced.store(on, Relaxed);
+            self.shared.advanced_toggles.fetch_add(1, Relaxed);
+        }
         self.send(Command::SaveSettings { config: self.config.clone(), token: None });
     }
 }

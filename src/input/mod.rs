@@ -51,6 +51,8 @@ pub struct Stroke {
     pub focus: usize,
     /// The hook's millisecond clock (wraps).
     pub time_ms: u32,
+    /// [`Shared::advanced_toggles`] when captured; set by [`Input::text`].
+    pub generation: u64,
 }
 
 /// What the hook sends the words thread.
@@ -58,13 +60,24 @@ pub struct Stroke {
 pub enum TextEvent {
     Key(Stroke),
     /// A mouse button went down, which may move the text cursor.
-    Click,
+    Click { generation: u64 },
+}
+
+impl TextEvent {
+    /// Which switching of Advanced Tracking this was captured under. The words thread drops
+    /// events from before the latest switch.
+    pub fn generation(&self) -> u64 {
+        match self {
+            TextEvent::Key(s) => s.generation,
+            TextEvent::Click { generation } => *generation,
+        }
+    }
 }
 
 /// Reads an event as an edit to the text being typed, with the key press behind it.
 pub fn interpret(event: &TextEvent) -> Option<(Edit, Option<Stroke>)> {
     match event {
-        TextEvent::Click => Some((Edit::Break, None)),
+        TextEvent::Click { .. } => Some((Edit::Break, None)),
         #[cfg(windows)]
         TextEvent::Key(s) => text_windows::interpret(s).map(|edit| (edit, Some(*s))),
         #[cfg(not(windows))]
@@ -140,8 +153,14 @@ impl Input {
         self.text.is_some() && self.shared.advanced.load(Relaxed)
     }
 
-    /// Hands an event to the words thread. Call only when [`Self::wants_text`].
-    pub fn text(&self, event: TextEvent) {
+    /// Stamps an event with the current switch generation and hands it to the words thread.
+    /// Call only when [`Self::wants_text`].
+    pub fn text(&self, mut event: TextEvent) {
+        let now = self.shared.advanced_toggles.load(Relaxed);
+        match &mut event {
+            TextEvent::Key(s) => s.generation = now,
+            TextEvent::Click { generation } => *generation = now,
+        }
         if let Some(tx) = &self.text {
             let _ = tx.send(event);
         }
@@ -175,7 +194,7 @@ impl Input {
         let glow = glow_for_button(button);
         if down {
             if self.wants_text() {
-                self.text(TextEvent::Click);
+                self.text(TextEvent::Click { generation: 0 });
             }
             self.shared.counters.button(button);
             self.shared.press(glow);
@@ -265,7 +284,10 @@ mod tests {
         assert!(rx.try_recv().is_err());
         input.shared.advanced.store(true, Relaxed);
         input.button(MouseButton::Left, true);
-        assert_eq!(rx.try_recv(), Ok(TextEvent::Click));
+        assert_eq!(rx.try_recv(), Ok(TextEvent::Click { generation: 0 }));
+        input.shared.advanced_toggles.store(7, Relaxed);
+        input.button(MouseButton::Left, true);
+        assert_eq!(rx.try_recv(), Ok(TextEvent::Click { generation: 7 }), "stamped when captured");
     }
 
     #[test]

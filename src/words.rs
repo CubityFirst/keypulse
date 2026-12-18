@@ -41,6 +41,11 @@ pub const EXCLUDED_APPS: &[&str] = &[
     "roboform.exe",
 ];
 
+/// Punctuation that may open or close a word in prose. Any other symbol (`@alice`,
+/// `secret$`, `/admin`) keeps the token from being a word.
+const PROSE_OPEN: &[char] = &['"', '\'', '(', '[', '{', '“', '‘', '¿', '¡'];
+const PROSE_CLOSE: &[char] = &['"', '\'', ')', ']', '}', '”', '’', '.', ',', '!', '?', ';', ':', '…'];
+
 /// Words longer than this aren't words (hashes, keyboard mashing).
 const MAX_WORD_CHARS: usize = 32;
 /// Phrases are runs of this many words.
@@ -128,7 +133,7 @@ impl WordStats {
         let mut sentence: Vec<String> = Vec::new();
         let mut clean = true;
         for raw in text.split_whitespace() {
-            let core = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            let core = raw.trim_start_matches(PROSE_OPEN).trim_end_matches(PROSE_CLOSE);
             match word(core) {
                 Some(w) => {
                     self.words_total += 1;
@@ -139,7 +144,9 @@ impl WordStats {
                 None => {
                     // Digits, symbols, emails, URLs: never counted, and phrases don't span them.
                     self.flush_run(&mut run);
-                    if !core.is_empty() {
+                    // A lone dash or ellipsis is punctuation; anything with letters or digits
+                    // in it isn't prose.
+                    if core.chars().any(char::is_alphanumeric) {
                         clean = false;
                     }
                 }
@@ -403,11 +410,13 @@ pub struct Collector {
     pub dirty: bool,
     /// Bumped whenever the counts change, so the view is only rebuilt when it might differ.
     pub version: u64,
+    /// Dropping the rest of an over-long token, up to the next space.
+    skipping: bool,
 }
 
 impl Collector {
     pub fn new(stats: WordStats) -> Self {
-        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0 }
+        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false }
     }
 
     pub fn feed(&mut self, typed: Typed) {
@@ -415,6 +424,7 @@ impl Collector {
             self.commit();
             self.context = Some(typed.context);
             self.last_ms = None;
+            self.skipping = false;
         }
         if typed.private {
             // Whatever was typed here belongs to the private field too; let it all go.
@@ -431,15 +441,31 @@ impl Collector {
         self.last_ms = Some(typed.time_ms);
         self.dirty = true;
         match typed.edit {
-            Edit::Text(text) => {
+            Edit::Text(mut text) => {
                 self.stats.chars += text.chars().count() as u64;
+                if self.skipping {
+                    let Some(at) = text.find(char::is_whitespace) else { return };
+                    text.drain(..at);
+                    self.skipping = false;
+                }
                 let ends_sentence = self.buffer.trim_end_matches(['"', '\'', ')', '’', '”']).ends_with(['.', '!', '?', '…']);
                 if ends_sentence && text.starts_with(char::is_whitespace) {
                     self.commit();
                 } else {
                     self.buffer.push_str(&text);
                     if self.buffer.len() > MAX_BUFFER_CHARS {
+                        // Count up to the last space and keep the word being typed. A run
+                        // this long with no space isn't prose: drop it.
+                        let rest = match self.buffer.rfind(char::is_whitespace) {
+                            Some(at) => self.buffer.split_off(at),
+                            None => String::new(),
+                        };
+                        if rest.is_empty() {
+                            self.buffer.clear();
+                            self.skipping = true;
+                        }
                         self.commit();
+                        self.buffer = rest.trim_start().to_owned();
                     }
                 }
             }
@@ -452,7 +478,10 @@ impl Collector {
                 let kept = self.buffer.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
                 self.buffer.truncate(kept);
             }
-            Edit::Break | Edit::End => self.commit(),
+            Edit::Break | Edit::End => {
+                self.skipping = false;
+                self.commit();
+            }
         }
     }
 
@@ -471,6 +500,7 @@ impl Collector {
     /// Forgets the sentence in progress without counting it.
     pub fn discard(&mut self) {
         self.buffer.clear();
+        self.skipping = false;
         self.context = None;
         self.last_ms = None;
     }
@@ -513,13 +543,26 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     let own_pid = std::process::id();
     let mut apps: HashMap<u32, Option<String>> = HashMap::new();
     let mut last_event = Instant::now();
+    let mut seen_toggles = shared.advanced_toggles.load(Relaxed);
     let mut last_save = Instant::now();
     let mut last_publish: Option<Instant> = None;
     let mut published: Option<u64> = None;
     loop {
-        match events.recv_timeout(TICK) {
+        let received = events.recv_timeout(TICK);
+        // Turned off, even briefly: whatever was being typed goes unrecorded. Checked before
+        // anything below can commit, and on every tick, because the hook stops sending as soon
+        // as the switch flips. The switch waits for this lock, so it can't flip between this
+        // check and a commit below.
+        let switch = shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let toggles = shared.advanced_toggles.load(Relaxed);
+        if !shared.advanced.load(Relaxed) || toggles != seen_toggles {
+            seen_toggles = toggles;
+            collector.discard();
+        }
+        match received {
             Ok(event) => {
-                if !shared.advanced.load(Relaxed) {
+                if !shared.advanced.load(Relaxed) || event.generation() != seen_toggles {
+                    // Off, or typed before tracking was last switched: never counted.
                     collector.discard();
                 } else if let Some((edit, stroke)) = input::interpret(&event) {
                     let private = match stroke {
@@ -542,7 +585,9 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                collector.commit();
+                if shared.advanced.load(Relaxed) {
+                    collector.commit();
+                }
                 store.save_words(&collector.stats);
                 return;
             }
@@ -550,6 +595,8 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         while let Ok(command) = commands.try_recv() {
             match command {
                 Command::Clear => {
+                    // Keys typed before the clear mustn't count after it.
+                    while events.try_recv().is_ok() {}
                     collector.clear();
                     store.save_words(&collector.stats);
                     collector.dirty = false;
@@ -565,6 +612,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         if last_event.elapsed() >= IDLE_COMMIT {
             collector.commit();
         }
+        drop(switch);
         if collector.dirty && last_save.elapsed() >= SAVE_EVERY {
             store.save_words(&collector.stats);
             collector.dirty = false;
@@ -635,6 +683,12 @@ mod tests {
         s.record("hello, world");
         assert_eq!(s.pairs["hello world"], 1, "commas don't break pairs");
         assert_eq!(s.sentences["hello world"], 1);
+        s.record("ping @alice with secret$ at /admin or #general");
+        for symbolic in ["alice", "secret", "admin", "general"] {
+            assert!(!s.words.contains_key(symbolic), "{symbolic} came from a token with a symbol");
+        }
+        s.record("(quoted) \"words\" - fine...");
+        assert_eq!(s.sentences["quoted words fine"], 1, "prose punctuation is trimmed");
     }
 
     #[test]
@@ -662,6 +716,24 @@ mod tests {
         assert!(!c.stats.words.contains_key("is"), "a dot inside a token doesn't end it");
         c.feed(typed(Edit::Break));
         assert_eq!(c.stats.words["is"], 1);
+    }
+
+    #[test]
+    fn long_runs_split_at_a_space() {
+        let mut c = Collector::new(WordStats::new(0));
+        let filler = "word ".repeat(MAX_BUFFER_CHARS / 5);
+        type_text(&mut c, &filler);
+        type_text(&mut c, "elephant");
+        c.feed(typed(Edit::End));
+        assert_eq!(c.stats.words["elephant"], 1, "the word crossing the cap stays whole");
+        assert!(!c.stats.words.keys().any(|w| w != "word" && w != "elephant"), "{:?}", c.stats.words.keys());
+
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, &"x".repeat(MAX_BUFFER_CHARS + 3));
+        c.feed(typed(Edit::Text("xx ok".into())));
+        type_text(&mut c, " then");
+        c.feed(typed(Edit::End));
+        assert_eq!(c.stats.words.keys().collect::<Vec<_>>(), ["ok", "then"], "a run with no space isn't prose");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! they drain into.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use rune::Live;
@@ -227,6 +228,12 @@ pub struct Shared {
     pub visible: AtomicBool,
     /// Advanced Tracking is on: key presses also go to the words thread ([`crate::words`]).
     pub advanced: AtomicBool,
+    /// Bumped each time Advanced Tracking is switched, so the words thread drops the sentence
+    /// in progress even if it's switched off and back on between its ticks.
+    pub advanced_toggles: AtomicU64,
+    /// Held while switching Advanced Tracking and while the words thread decides whether to
+    /// count what's been typed, so text is never counted after the switch is turned off.
+    pub advanced_switch: Mutex<()>,
 }
 
 impl Default for Shared {
@@ -236,6 +243,8 @@ impl Default for Shared {
             glows: (0..GLOW_COUNT).map(|_| Live::new(0.0)).collect(),
             visible: AtomicBool::new(false),
             advanced: AtomicBool::new(false),
+            advanced_toggles: AtomicU64::new(0),
+            advanced_switch: Mutex::new(()),
         }
     }
 }

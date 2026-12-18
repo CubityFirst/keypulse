@@ -542,7 +542,7 @@ fn clear_words(s: &mut State) {
     s.confirm_clear_words = false;
     s.send_words(words::Command::Clear);
     s.words = WordView::default();
-    s.word_pick = 0;
+    s.word_pick = None;
     s.settings_message = Some("Word data cleared.".into());
 }
 
@@ -596,7 +596,7 @@ fn words_page(s: &State, m: &Mono) -> El {
                     .color(m.dim),
             );
     }
-    let pick = s.word_pick.min(w.maps.len() - 1);
+    let pick = s.word_pick.as_ref().and_then(|word| w.maps.iter().position(|m| &m.word == word)).unwrap_or(0);
     col()
         .key("words")
         .w_full()
@@ -643,7 +643,10 @@ fn top_words(w: &WordView, pick: usize, m: &Mono) -> El {
             .items_center()
             .radius(5.0)
             .hover_fill(m.key_hover)
-            .on_press(move |s: &mut State| s.word_pick = i)
+            .on_press({
+                let word = map.word.clone();
+                move |s: &mut State| s.word_pick = Some(word.clone())
+            })
             .child(text(map.word.clone()).font(LABEL).color(if on { m.text } else { m.dim }).w(92.0).truncate())
             .child(bar(110.0, map.count as f32 / most as f32, m))
             .child(el().grow(1.0))
@@ -959,9 +962,15 @@ mod tests {
 
         rt.update(|s, _| s.words = WordView::demo());
         rt.frame(2.0 / 60.0);
-        assert_eq!(rt.state.word_pick, 0);
+        assert_eq!(rt.state.word_pick, None);
+        let third = rt.state.words.maps[2].word.clone();
         press(&mut rt, "words/top/2");
-        assert_eq!(rt.state.word_pick, 2);
+        assert_eq!(rt.state.word_pick.as_ref(), Some(&third));
+        // A refresh that reorders the list keeps following the same word.
+        rt.update(|s, _| s.words.maps.swap(0, 2));
+        rt.frame(3.0 / 60.0);
+        assert!(rt.find("words/top/0").is_some());
+        assert_eq!(rt.state.word_pick.as_ref(), Some(&third));
         assert!(rt.find("words/next/0").is_some());
         assert!(rt.find("words/sentences/0").is_some());
     }
