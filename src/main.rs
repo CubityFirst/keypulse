@@ -63,6 +63,8 @@ pub struct State {
     pub avatar: Option<rune::Pixels>,
     /// The pointer is over the account badge, so Privacy Mode shows the name and email.
     pub identity_hovered: bool,
+    /// The pointer is over "Signed in as …" on the Account tab, so Privacy Mode shows it.
+    pub signed_in_hovered: bool,
     pub settings_open: bool,
     /// Which settings tab shows in the header: Account, Pulse or General.
     pub settings_tab: SettingsTab,
@@ -101,6 +103,7 @@ impl State {
             account: None,
             avatar: None,
             identity_hovered: false,
+            signed_in_hovered: false,
             settings_open: false,
             settings_tab: SettingsTab::default(),
             advanced_setup: false,
@@ -240,6 +243,7 @@ fn main() {
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
             ("settings-advanced", view::scene_settings_advanced),
+            ("settings-privacy", view::scene_settings_privacy),
             ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
             ("settings-danger", view::scene_settings_danger),

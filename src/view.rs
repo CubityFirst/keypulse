@@ -112,7 +112,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(m.text);
     let body = match s.page {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
-        _ if s.settings_open => settings(s, &m),
+        _ if s.settings_open => settings(s, &m, cx.system_reduced_transparency()),
         Page::Keys => row()
             .key("devices")
             .gap(32.0)
@@ -504,9 +504,10 @@ pub enum SettingsTab {
     Danger,
 }
 
-fn settings(s: &State, m: &Mono) -> El {
+/// `solid`: as for [`footer`].
+fn settings(s: &State, m: &Mono, solid: bool) -> El {
     let panel = match s.settings_tab {
-        SettingsTab::Account => account_tab(s, m),
+        SettingsTab::Account => account_tab(s, m, solid),
         SettingsTab::Pulse => pulse_tab(s, m),
         SettingsTab::General => general_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
@@ -515,7 +516,7 @@ fn settings(s: &State, m: &Mono) -> El {
 }
 
 /// Where counts go and who they belong to. Saves only these fields.
-fn account_tab(s: &State, m: &Mono) -> El {
+fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
     } else {
@@ -534,7 +535,7 @@ fn account_tab(s: &State, m: &Mono) -> El {
     };
     let mut tab = panel("settings/account", "Account")
         .gap(12.0)
-        .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m).grow(1.0)).child(account_button))
+        .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m, solid).grow(1.0)).child(account_button))
         .child(
             field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, commit_account)
                 .w(320.0),
@@ -563,7 +564,8 @@ fn account_tab(s: &State, m: &Mono) -> El {
 }
 
 /// Who the token belongs to, as one line: "Signed in as Ada Lovelace · ada@example.com".
-fn signed_in_as(s: &State, m: &Mono) -> El {
+/// Privacy Mode blurs the name and email until the pointer is over them, like the footer's.
+fn signed_in_as(s: &State, m: &Mono, solid: bool) -> El {
     let line = row().key("settings/signed-in").gap(6.0).items_center().min_w(0.0);
     let Some(account) = s.account.as_ref().filter(|_| s.has_token) else {
         let words = if s.has_token { "Connected with an upload token" } else { "Not signed in" };
@@ -572,18 +574,23 @@ fn signed_in_as(s: &State, m: &Mono) -> El {
     let Some(name) = account.display_name() else {
         return line.child(text("Signed in").font(BODY).color(m.dim));
     };
-    // Who, apart from the words around it, so it can be covered on its own.
+    // Who, apart from the words around it, so it can be covered on its own. The hover is
+    // tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
     let mut who = row()
         .key("settings/signed-in/who")
         .gap(6.0)
         .items_center()
         .min_w(0.0)
+        .on_hover_change(|s: &mut State, inside, _| s.signed_in_hovered = inside)
         .child(text(name.to_owned()).key("settings/signed-in/name").font(LABEL).color(m.text).truncate());
     // The email only when it isn't already the name shown.
     if let Some(email) = account.email.as_deref().filter(|e| *e != name) {
         who = who
             .child(text("·").font(BODY).color(m.dim))
             .child(text(email.to_owned()).key("settings/signed-in/email").font(BODY).color(m.dim).shrink().truncate());
+    }
+    if s.config.privacy_mode && !s.signed_in_hovered {
+        who = who.child(privacy_veil("settings/signed-in/veil", m, solid));
     }
     line.child(text("Signed in as").font(BODY).color(m.dim)).child(who.shrink())
 }
@@ -951,7 +958,7 @@ fn privacy_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Privacy mode").font(LABEL).color(m.text))
                 .child(
-                    text("Blurs your name and email at the bottom left until you point at them, for screenshots and streams.")
+                    text("Blurs your name and email until you point at them, for screenshots and streams.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -1328,7 +1335,7 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
         .child(text(name).key("account/name").font(LABEL).color(m.text).truncate())
         .child(text(subtitle).key("account/detail").font(SMALL).color(m.dim).truncate());
     if s.config.privacy_mode && !s.identity_hovered {
-        words = words.child(privacy_veil(m, solid));
+        words = words.child(privacy_veil("account/veil", m, solid));
     }
     // Tracked even with Privacy Mode off, so turning it on never starts from a stale hover.
     let badge = row()
@@ -1349,12 +1356,12 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
     Some(badge)
 }
 
-/// Laid over the name and email in Privacy Mode: frosted glass, or a plain cover when the system
+/// Laid over a name and email in Privacy Mode: frosted glass, or a plain cover when the system
 /// asks for no transparency (the blur would be skipped and leave the text showing). It appears
 /// at once, so the name never shows while it fades in, and fades out when the pointer reveals it.
-fn privacy_veil(m: &Mono, solid: bool) -> El {
+fn privacy_veil(key: &'static str, m: &Mono, solid: bool) -> El {
     let veil = el()
-        .key("account/veil")
+        .key(key)
         .pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0))
         .radius(8.0)
         .transition(Transition::asymmetric(Transition::none(), Transition::opacity()));
@@ -1484,6 +1491,11 @@ pub fn scene_privacy(s: &mut State) {
 pub fn scene_settings(s: &mut State) {
     scene_lit(s);
     s.settings_open = true;
+}
+
+pub fn scene_settings_privacy(s: &mut State) {
+    scene_settings(s);
+    s.config.privacy_mode = true;
 }
 
 pub fn scene_settings_advanced(s: &mut State) {
@@ -1772,6 +1784,30 @@ mod tests {
         press(&mut rt, "settings/privacy/switch");
         assert!(!rt.state.config.privacy_mode);
         assert!(rt.find("account/veil").is_none());
+    }
+
+    #[test]
+    fn privacy_mode_blurs_the_account_tab_until_hovered() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.config.privacy_mode = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        assert!(rt.find("settings/signed-in/veil").is_some());
+
+        let (x, y) = rt.find("settings/signed-in/name").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.signed_in_hovered);
+        assert!(!rt.state.identity_hovered, "the footer stays covered");
+        rt.frame(1.0); // past the fade
+        assert!(rt.find("settings/signed-in/veil").is_none(), "pointing at it shows who it is");
+        assert!(rt.find("account/veil").is_some());
+        let (x, y) = rt.find("settings/device").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(1.0 + 1.0 / 60.0);
+        assert!(rt.find("settings/signed-in/veil").is_some(), "and moving away hides it again");
     }
 
     #[test]

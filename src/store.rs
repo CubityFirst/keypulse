@@ -35,7 +35,7 @@ pub struct Config {
     pub advanced_tracking: bool,
     /// Upload how many keys were pressed in each app (by executable name). Off by default.
     pub track_apps: bool,
-    /// Privacy Mode: blur the name and email in the footer until the pointer is over them.
+    /// Privacy Mode: blur the name and email (footer and Account tab) until the pointer is over them.
     pub privacy_mode: bool,
 }
 
