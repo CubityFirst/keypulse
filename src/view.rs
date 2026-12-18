@@ -384,27 +384,28 @@ fn settings(s: &State, m: &Mono) -> El {
     };
     col()
         .key("settings")
-        .w(640.0)
+        .w(800.0)
         .gap(14.0)
         .child(
             row()
                 .w_full()
-                .gap(12.0)
+                .gap(16.0)
                 .items_end()
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(1.0))
+                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token).grow(2.0))
+                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(1.0))
                 .child(account_button),
         )
-        .child(field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint))
         .child(
             row()
                 .w_full()
                 .gap(16.0)
-                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.0))
-                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0))
-                .child(field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name).grow(2.0)),
+                .child(field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint).grow(3.0))
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys).grow(1.2))
+                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours).grow(1.0)),
         )
         .child(install_row(s, m))
         .child(advanced_row(s, m))
+        .child(apps_row(s, m))
         .child(
             row()
                 .gap(12.0)
@@ -558,6 +559,32 @@ fn advanced_row(s: &State, m: &Mono) -> El {
             m,
             clear_words,
         ))
+}
+
+/// The app-tracking switch, which applies straight away and leaves the rest of the form as typed.
+fn apps_row(s: &State, m: &Mono) -> El {
+    let on = s.config.track_apps;
+    row()
+        .key("settings/apps")
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(switch("settings/apps/switch", "Track which apps you type in", on, m, |s: &mut State| {
+            let on = !s.config.track_apps;
+            s.set_track_apps(on);
+        }))
+        .child(
+            col()
+                .gap(3.0)
+                .shrink()
+                .child(text("Track which apps you type in").font(LABEL).color(m.text))
+                .child(
+                    text("Uploads how many keys you press in each app, by program name (code.exe). Only you see it on the site.")
+                        .font(SMALL)
+                        .color(m.dim)
+                        .truncate(),
+                ),
+        )
 }
 
 /// Clears Advanced Tracking's counts on the second press.
@@ -844,6 +871,7 @@ fn save_settings(s: &mut State) {
         push_every_keys,
         push_every_hours,
         advanced_tracking: s.config.advanced_tracking,
+        track_apps: s.config.track_apps,
     };
     if !config.endpoint.is_empty() && config.endpoint_url().is_none() {
         s.settings_message = Some("The URL must start with https:// (http:// only for localhost).".into());
@@ -1114,6 +1142,19 @@ mod tests {
         assert!(rt.state.settings_open);
         assert!(rt.find("settings/endpoint").is_some());
         assert!(rt.find("key/KeyA").is_none());
+    }
+
+    #[test]
+    fn app_tracking_switch_applies_at_once() {
+        let mut rt = runtime();
+        rt.state.settings_open = true;
+        rt.frame(0.0);
+        assert!(!rt.state.config.track_apps, "off by default");
+        press(&mut rt, "settings/apps/switch");
+        assert!(rt.state.config.track_apps);
+        assert!(rt.state.shared.track_apps.load(Ordering::Relaxed));
+        press(&mut rt, "settings/apps/switch");
+        assert!(!rt.state.shared.track_apps.load(Ordering::Relaxed));
     }
 
     fn press(rt: &mut Runtime<State>, key: &str) {

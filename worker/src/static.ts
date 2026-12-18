@@ -199,6 +199,15 @@ fieldset.keyboard legend { padding: 0; margin-bottom: 8px; }
 .heat-pickers select { font: 500 12.5px var(--sans); color: var(--text); background: var(--key-hover); border: 1px solid var(--edge-strong); border-radius: 7px; padding: 4px 8px; cursor: pointer; }
 .heat-pickers select:hover, .heat-pickers select:focus-visible { border-color: var(--glow-edge); outline: none; box-shadow: 0 0 12px var(--glow); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.apps { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.apps li { display: grid; grid-template-columns: minmax(110px, 200px) 1fr 72px; align-items: center; gap: 16px; padding: 6px 8px; margin: 0 -8px; border-radius: 6px; outline: none; }
+.apps li:hover, .apps li:focus-visible { background: var(--track); }
+.apps .app-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.apps svg { width: 100%; height: 10px; display: block; overflow: visible; }
+.apps .bar { fill: var(--bar); }
+.apps li:hover .bar, .apps li:focus-visible .bar { fill: var(--glow-text); }
+.apps .r { text-align: right; }
+.note-top { margin: 0; font-size: 13px; max-width: 620px; }
 footer { padding: 18px 28px; border-top: 1px solid var(--edge); color: var(--label); font-size: 12px; display: flex; justify-content: space-between; }
 `;
 

@@ -16,6 +16,9 @@ const MOUSE_FIELDS = [
 	"distance_px",
 ] as const;
 const REASONS = new Set(["threshold", "interval", "manual"]);
+const MAX_APPS = 100; // per batch; smaller apps fold into OTHER_APPS
+const MAX_APP_NAME = 64;
+export const OTHER_APPS = "(other)";
 
 export const TOKEN_PREFIX = "kp_";
 
@@ -30,6 +33,8 @@ export interface Batch {
 	keys_total: number;
 	keys: Record<string, number>;
 	mouse: Record<(typeof MOUSE_FIELDS)[number], number>;
+	/** Keypresses per app; empty unless the user turned on app tracking in the desktop app. */
+	apps: Record<string, number>;
 }
 
 class Invalid extends Error {}
@@ -40,6 +45,32 @@ const isCount = (v: unknown): v is number =>
 function shortString(v: unknown, field: string, max: number): string {
 	if (typeof v !== "string" || !v.trim()) throw new Invalid(`${field} must be a non-empty string`);
 	return v.trim().slice(0, max);
+}
+
+/** Lowercase file name with no path or control characters: `C:\Apps\Code.exe` becomes `code.exe`. */
+export function normalizeApp(name: string): string {
+	let printable = "";
+	for (const c of name) if (c >= " " && c !== "\x7f") printable += c;
+	const base = (printable.split(/[\\/]/).pop() ?? "").trim();
+	return base.toLowerCase().slice(0, MAX_APP_NAME).trim() || "unknown";
+}
+
+function parseApps(raw: unknown): Record<string, number> {
+	if (raw === undefined || raw === null) return {};
+	if (typeof raw !== "object" || Array.isArray(raw)) throw new Invalid("apps must be an object");
+	const merged = new Map<string, number>();
+	for (const [name, count] of Object.entries(raw as Record<string, unknown>)) {
+		if (!isCount(count))
+			throw new Invalid(`apps.${name.slice(0, 40)} must be a non-negative integer`);
+		if (count === 0) continue;
+		const app = normalizeApp(name);
+		merged.set(app, (merged.get(app) ?? 0) + count);
+	}
+	const ranked = [...merged].sort((a, b) => b[1] - a[1]);
+	const apps = Object.fromEntries(ranked.slice(0, MAX_APPS));
+	const rest = ranked.slice(MAX_APPS).reduce((sum, [, n]) => sum + n, 0);
+	if (rest) apps[OTHER_APPS] = (apps[OTHER_APPS] ?? 0) + rest;
+	return apps;
 }
 
 export function parseBatch(raw: unknown, now = Date.now()): Batch {
@@ -99,6 +130,7 @@ export function parseBatch(raw: unknown, now = Date.now()): Batch {
 		keys_total: b.keys_total,
 		keys,
 		mouse,
+		apps: parseApps(b.apps),
 	};
 }
 
@@ -159,6 +191,8 @@ export async function storeBatch(
 	const clicks = m.left + m.right + m.middle + m.back + m.forward;
 	const scroll = m.wheel + m.hwheel;
 	const day = new Date(batch.ended_at).toISOString().slice(0, 10);
+	const apps = JSON.stringify(batch.apps);
+	const hasApps = Object.keys(batch.apps).length > 0;
 	// Aggregate statements only take effect if the first statement inserted the row in this request.
 	const mine =
 		"EXISTS (SELECT 1 FROM batches WHERE user_sub = ?1 AND id = ?2 AND ingest_nonce = ?3)";
@@ -167,8 +201,8 @@ export async function storeBatch(
 		db
 			.prepare(
 				`INSERT INTO batches (user_sub, id, device_id, token_id, app_version, reason, started_at, ended_at, received_at,
-					ingest_nonce, keys_total, keys, m_left, m_right, m_middle, m_back, m_forward, m_wheel, m_hwheel, m_distance_px)
-				 VALUES (?1, ?2, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?3, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+					ingest_nonce, keys_total, keys, m_left, m_right, m_middle, m_back, m_forward, m_wheel, m_hwheel, m_distance_px, apps)
+				 VALUES (?1, ?2, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?3, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
 				 ON CONFLICT (user_sub, id) DO NOTHING`,
 			)
 			.bind(
@@ -192,6 +226,7 @@ export async function storeBatch(
 				m.wheel,
 				m.hwheel,
 				m.distance_px,
+				hasApps ? apps : null,
 			),
 		db
 			.prepare(
@@ -238,6 +273,13 @@ export async function storeBatch(
 				scroll,
 				m.distance_px,
 			),
+		db
+			.prepare(
+				`INSERT INTO app_daily (user_sub, device_id, day, app, keys)
+				 SELECT ?1, ?4, ?5, j.key, j.value FROM json_each(?6) AS j WHERE ${mine}
+				 ON CONFLICT (user_sub, device_id, day, app) DO UPDATE SET keys = keys + excluded.keys`,
+			)
+			.bind(userSub, batch.id, nonce, batch.device_id, day, apps),
 		db.prepare("UPDATE upload_tokens SET last_used_at = ?1 WHERE id = ?2").bind(now, tokenId),
 	]);
 	return (results[0]?.meta.changes ?? 0) > 0;

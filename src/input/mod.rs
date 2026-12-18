@@ -5,6 +5,9 @@
 //! is Advanced Tracking, which is off unless turned on in Settings: while it's on, each key
 //! press and its context goes to [`crate::words`] as a [`TextEvent`], to be counted as words
 //! on this computer.
+//!
+//! With app tracking on (also off by default), each counted press also notes the foreground
+//! window, which the sync thread later resolves to an app name with [`window_app`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -111,6 +114,20 @@ pub fn is_password_field(focus: usize) -> bool {
     }
 }
 
+/// The executable name (lower case, e.g. `code.exe`) of the app that owns `window`, a window
+/// handle from [`Input::typed_in`]. Store apps report the app itself, not their frame host.
+pub fn window_app(window: usize) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::window_app(window)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// Number of key-state slots: 9-bit scan ids, plus 256 virtual-key ids for scan-less events.
 const KEY_SLOTS: usize = 0x300;
 /// One wheel notch in Windows delta units.
@@ -172,7 +189,8 @@ impl Input {
     }
 
     /// A key went down or up. Auto-repeat (repeated downs without an up) counts once.
-    pub fn key(&self, down: bool, scan: u16, extended: bool, vk: u16) {
+    /// Returns whether this was a counted press.
+    pub fn key(&self, down: bool, scan: u16, extended: bool, vk: u16) -> bool {
         let slot = if scan != 0 && scan <= 0xFF {
             scan as usize | if extended { 0x100 } else { 0 }
         } else {
@@ -181,17 +199,31 @@ impl Input {
         let index = keyboard::lookup(scan, extended, vk);
         if down {
             if self.down[slot].swap(true, Relaxed) {
-                return; // auto-repeat
+                return false; // auto-repeat
             }
             self.shared.counters.key(index);
             if let Some(i) = index {
                 self.shared.press(i);
             }
+            true
         } else {
             self.down[slot].store(false, Relaxed);
             if let Some(i) = index {
                 self.shared.release(i);
             }
+            false
+        }
+    }
+
+    /// Whether counted presses should be attributed to the foreground app.
+    pub fn tracks_apps(&self) -> bool {
+        self.shared.track_apps.load(Relaxed)
+    }
+
+    /// A counted press landed in `window` (the foreground window handle; 0 for none).
+    pub fn typed_in(&self, window: usize) {
+        if window != 0 && self.tracks_apps() {
+            self.shared.windows.add(window);
         }
     }
 
@@ -268,6 +300,24 @@ mod tests {
         input.key(true, 0x1C, false, 0x0D); // Enter held…
         input.key(true, 0x1C, true, 0x0D); // …NumpadEnter still counts.
         assert_eq!(input.shared.counters.keys_total(), 2);
+    }
+
+    #[test]
+    fn app_attribution_only_while_tracking() {
+        let input = input();
+        assert!(input.key(true, 0x1E, false, 0x41));
+        assert!(!input.key(true, 0x1E, false, 0x41)); // auto-repeat
+        assert!(!input.key(false, 0x1E, false, 0x41));
+        input.typed_in(7);
+        assert!(input.shared.windows.drain().is_empty());
+
+        input.shared.track_apps.store(true, Relaxed);
+        input.typed_in(7);
+        input.typed_in(7);
+        input.typed_in(9);
+        input.typed_in(0); // no foreground window
+        let counts = input.shared.windows.drain();
+        assert_eq!((counts[&7], counts[&9], counts.len()), (2, 1, 2));
     }
 
     #[test]

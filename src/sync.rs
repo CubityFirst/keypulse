@@ -1,6 +1,7 @@
 //! The sync thread: seals pending counts into batches when the keypress threshold or the time
 //! interval is reached, uploads them to the Worker with retries, saves state, and feeds the
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
+//! With app tracking on, it also resolves the hook's per-window counts to app names.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +13,7 @@ use rune::AppHandle;
 use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::connect::{self, Outcome};
+use crate::input;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store};
 
@@ -208,6 +210,7 @@ impl Engine {
         let visible = self.handle.is_visible() && self.handle.is_minimized() != Some(true);
         self.shared.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
 
+        self.collect_apps();
         let now = now_ms();
         let pending = self.shared.counters.keys_total();
         if let Some(reason) = seal_reason(pending, now - self.saved.batch_started_at, &self.config) {
@@ -238,6 +241,20 @@ impl Engine {
         }
     }
 
+    /// Turns the hook's per-window counts into per-app counts on the pending batch. Runs every
+    /// tick, so the windows are almost always still open when they're resolved.
+    fn collect_apps(&mut self) {
+        let windows = self.shared.windows.drain();
+        if windows.is_empty() || !self.config.track_apps {
+            return;
+        }
+        for (window, n) in windows {
+            let app = input::window_app(window).unwrap_or_else(|| "unknown".into());
+            *self.saved.pending_apps.entry(app).or_default() += n;
+        }
+        self.dirty = true;
+    }
+
     /// Moves the pending counts into a batch on the outbox. With nothing counted it just
     /// restarts the clock.
     fn seal(&mut self, reason: SealReason) {
@@ -247,6 +264,7 @@ impl Engine {
         if tally.is_empty() {
             return;
         }
+        let apps = std::mem::take(&mut self.saved.pending_apps);
         self.saved.lifetime.add(&tally);
         self.saved.outbox.push(Batch {
             id: uuid::Uuid::new_v4().to_string(),
@@ -257,6 +275,7 @@ impl Engine {
             ended_at: now,
             reason,
             tally,
+            apps,
         });
         self.save();
     }
@@ -407,6 +426,17 @@ impl Engine {
         if identity_changed {
             self.credentials_changed();
             self.reset_account(None);
+        }
+        self.shared.track_apps.store(config.track_apps, std::sync::atomic::Ordering::Relaxed);
+        if self.config.track_apps && !config.track_apps {
+            // Turning it off means no more app names leave this computer, including ones
+            // already counted or sealed into batches that haven't uploaded yet.
+            self.shared.windows.drain();
+            self.saved.pending_apps.clear();
+            for batch in &mut self.saved.outbox {
+                batch.apps.clear();
+            }
+            self.save();
         }
         self.store.save_config(&config);
         self.config = config;

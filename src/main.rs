@@ -139,6 +139,14 @@ impl State {
         }
         self.send(Command::SaveSettings { config: self.config.clone(), token: None });
     }
+
+    /// Turns app tracking on or off straight away, and saves that setting alone. The hook reads
+    /// the flag, so presses stop being credited to apps before the sync thread hears of it.
+    pub fn set_track_apps(&mut self, on: bool) {
+        self.config.track_apps = on;
+        self.shared.track_apps.store(on, Relaxed);
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None });
+    }
 }
 
 fn trim_float(v: f64) -> String {
@@ -174,6 +182,7 @@ fn main() {
     let shared = Arc::new(Shared::default());
     shared.counters.restore(&saved.pending);
     shared.advanced.store(config.advanced_tracking, Relaxed);
+    shared.track_apps.store(config.track_apps, Relaxed);
 
     let mut lifetime = saved.lifetime.clone();
     lifetime.add(&saved.pending);

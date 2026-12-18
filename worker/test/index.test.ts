@@ -122,7 +122,7 @@ describe("ingest", () => {
 	it("keeps users' data apart, even with the same batch id", async () => {
 		const b = batch();
 		await ingest(tokenA, b);
-		const res = await ingest(tokenB, b);
+		const res = await ingest(tokenB, { ...b, apps: { "code.exe": 3 } });
 		expect(await res.json()).toEqual({ ok: true, duplicate: false });
 		const rows = await env.DB.prepare("SELECT user_sub FROM batches WHERE id = ? ORDER BY user_sub")
 			.bind(b.id)
@@ -191,8 +191,21 @@ describe("account standing", () => {
 				.bind(OTHER)
 				.first("n"),
 		).toBeGreaterThan(0);
+		expect(
+			await env.DB.prepare("SELECT count(*) n FROM app_daily WHERE user_sub = ?")
+				.bind(OTHER)
+				.first("n"),
+		).toBe(1);
 		expect(await syncDeletedUsers()).toBe(1);
-		for (const t of ["batches", "upload_tokens", "devices", "key_totals", "daily", "sessions"]) {
+		for (const t of [
+			"batches",
+			"upload_tokens",
+			"devices",
+			"key_totals",
+			"daily",
+			"app_daily",
+			"sessions",
+		]) {
 			expect(
 				await env.DB.prepare(`SELECT count(*) n FROM ${t} WHERE user_sub = ?`)
 					.bind(OTHER)
@@ -794,6 +807,147 @@ describe("public profiles", () => {
 		expect(body).toContain('value="panel_user"');
 		expect(body).toContain('href="https://keypulse.cubityfir.st/@panel_user"');
 		expect(body).toContain("Profile settings saved.");
+	});
+});
+
+describe("app tracking", () => {
+	async function appUser(sub: string) {
+		const token = await seedUser(sub);
+		const cookie = `sess-${crypto.randomUUID()}`;
+		await env.DB.prepare(
+			"INSERT INTO sessions (id_hash, user_sub, id_token, created_at, expires_at) VALUES (?, ?, 'x', ?, ?)",
+		)
+			.bind(await sha256(cookie), sub, Date.now(), Date.now() + 600_000)
+			.run();
+		const get = (path: string) =>
+			exports.default.fetch(`${ORIGIN}${path}`, {
+				headers: { Cookie: `__Host-kp_session=${cookie}` },
+				redirect: "manual",
+			});
+		const post = (path: string, origin = ORIGIN) =>
+			exports.default.fetch(`${ORIGIN}${path}`, {
+				method: "POST",
+				headers: {
+					Cookie: `__Host-kp_session=${cookie}`,
+					Origin: origin,
+					"Content-Type": "application/x-www-form-urlencoded",
+				},
+				body: "",
+				redirect: "manual",
+			});
+		return { token, get, post };
+	}
+	const recent = (apps: unknown) =>
+		batch({ started_at: Date.now() - 3600_000, ended_at: Date.now() - 60_000, apps });
+	const appRows = (sub: string) =>
+		env.DB.prepare(
+			"SELECT app, sum(keys) keys FROM app_daily WHERE user_sub = ? GROUP BY app ORDER BY app",
+		)
+			.bind(sub)
+			.all()
+			.then((r) => r.results);
+
+	it("stores normalised per-app counts once, and nothing for batches without them", async () => {
+		const u = await appUser("pub-apps-store");
+		const plain = batch();
+		expect((await ingest(u.token, plain)).status).toBe(200);
+		expect(
+			await env.DB.prepare("SELECT apps FROM batches WHERE id = ?").bind(plain.id).first("apps"),
+		).toBeNull();
+		expect(await appRows("pub-apps-store")).toEqual([]);
+
+		const b = recent({
+			"C:\\Program Files\\Microsoft VS Code\\Code.exe": 5,
+			"code.exe": 2,
+			"Slack.exe\n": 1,
+			"": 1,
+			"zero.exe": 0,
+		});
+		expect((await ingest(u.token, b)).status).toBe(200);
+		expect(await (await ingest(u.token, b)).json()).toEqual({ ok: true, duplicate: true });
+		expect(await appRows("pub-apps-store")).toEqual([
+			{ app: "code.exe", keys: 7 },
+			{ app: "slack.exe", keys: 1 },
+			{ app: "unknown", keys: 1 },
+		]);
+		const stored = await env.DB.prepare("SELECT apps FROM batches WHERE id = ?")
+			.bind(b.id)
+			.first<string>("apps");
+		expect(JSON.parse(stored ?? "null")).toEqual({ "code.exe": 7, "slack.exe": 1, unknown: 1 });
+	});
+
+	it("validates apps and folds anything past 100 apps into (other)", async () => {
+		const u = await appUser("pub-apps-many");
+		expect((await ingest(u.token, recent([]))).status).toBe(400);
+		expect((await ingest(u.token, recent("code.exe"))).status).toBe(400);
+		expect((await ingest(u.token, recent({ "a.exe": -1 }))).status).toBe(400);
+		expect((await ingest(u.token, recent(null))).status).toBe(200);
+
+		const many = Object.fromEntries(Array.from({ length: 105 }, (_, i) => [`app${i}.exe`, i + 1]));
+		expect((await ingest(u.token, recent(many))).status).toBe(200);
+		const rows = (await appRows("pub-apps-many")) as Array<{ app: string; keys: number }>;
+		expect(rows).toHaveLength(101);
+		expect(rows.find((r) => r.app === "(other)")?.keys).toBe(1 + 2 + 3 + 4 + 5);
+		expect(rows.some((r) => r.app === "app0.exe")).toBe(false);
+	});
+
+	it("shows apps on the owner's dashboard, and explains the setting when there are none", async () => {
+		const u = await appUser("pub-apps-dash");
+		await ingest(u.token, recent(null));
+		const before = await (await u.get("/")).text();
+		expect(before).toContain("Apps you type in");
+		expect(before).toContain("Track which apps you type in");
+		expect(before).not.toContain('class="apps"');
+
+		await ingest(u.token, recent({ "code.exe": 300, "chrome.exe": 100, "mystery.exe": 1 }));
+		const after = await (await u.get("/")).text();
+		expect(after).toContain('class="apps"');
+		expect(after).toContain("VS Code");
+		expect(after).toContain('data-tip="VS Code|300 keys|74.8% of tracked keys · code.exe"');
+		expect(after).toContain("mystery");
+		// Another user's apps never show up.
+		expect(after).not.toContain("slack");
+	});
+
+	it("never shows apps on the public profile", async () => {
+		const u = await appUser("pub-apps-public");
+		await ingest(u.token, recent({ "code.exe": 9 }));
+		await env.DB.prepare(
+			"UPDATE users SET handle = 'app_typist', profile_visibility = 'heatmap' WHERE sub = ?",
+		)
+			.bind("pub-apps-public")
+			.run();
+		const res = await exports.default.fetch(`${ORIGIN}/@app_typist`);
+		expect(res.status).toBe(200);
+		const body = await res.text();
+		for (const s of ["code.exe", "VS Code", "Apps you type in"]) expect(body).not.toContain(s);
+	});
+
+	it("deletes app history on request, keeping every other count", async () => {
+		const u = await appUser("pub-apps-delete");
+		await ingest(u.token, recent({ "code.exe": 9 }));
+		expect(await (await u.get("/account")).text()).toContain("Delete app history");
+
+		expect((await u.post("/account/apps/delete", "https://evil.example")).status).toBe(403);
+		expect(await appRows("pub-apps-delete")).toHaveLength(1);
+
+		const res = await u.post("/account/apps/delete");
+		expect(res.status).toBe(303);
+		expect(res.headers.get("Location")).toBe("/account?apps=deleted#apps");
+		expect(await appRows("pub-apps-delete")).toEqual([]);
+		expect(
+			await env.DB.prepare("SELECT count(*) n FROM batches WHERE user_sub = ? AND apps IS NOT NULL")
+				.bind("pub-apps-delete")
+				.first("n"),
+		).toBe(0);
+		expect(
+			await env.DB.prepare("SELECT sum(keys) n FROM daily WHERE user_sub = ?")
+				.bind("pub-apps-delete")
+				.first("n"),
+		).toBe(15);
+		const page = await (await u.get("/account?apps=deleted")).text();
+		expect(page).toContain("App history deleted.");
+		expect(page).toContain("No app data stored.");
 	});
 });
 

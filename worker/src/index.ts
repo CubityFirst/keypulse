@@ -26,7 +26,7 @@ import {
 	loadProfileSettings,
 } from "./profile.ts";
 import { ASSET_VERSION, CSS, FAVICON_SVG, JS } from "./static.ts";
-import { listDevices, listTokens, loadDashboard } from "./stats.ts";
+import { deleteAppData, hasAppData, listDevices, listTokens, loadDashboard } from "./stats.ts";
 import { mintUploadToken } from "./tokens.ts";
 import { isSameOrigin, json, redirect } from "./util.ts";
 import * as views from "./views.ts";
@@ -151,7 +151,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (pathname === "/app/connect" && method === "POST") return handleConnectPost(request, session);
 
 	if (pathname === "/account" && method === "GET") {
-		const profile = await loadProfileSettings(session.user.sub);
+		const [profile, hasApps] = await Promise.all([
+			loadProfileSettings(session.user.sub),
+			hasAppData(session.user.sub),
+		]);
 		const key = url.searchParams.get("profile");
 		let flash: { message: string; ok: boolean } | null = null;
 		if (key && key in PROFILE_MESSAGES) {
@@ -162,7 +165,8 @@ async function route(request: Request, url: URL): Promise<Response> {
 					: "";
 			flash = { message: PROFILE_MESSAGES[key] + extra, ok: key === "saved" };
 		}
-		return views.page(views.accountPage(session, profile, url.origin, flash), {
+		const apps = { hasData: hasApps, deleted: url.searchParams.get("apps") === "deleted" };
+		return views.page(views.accountPage(session, profile, url.origin, flash, apps), {
 			title: "Account",
 			session,
 			nav: "/account",
@@ -170,6 +174,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 	}
 	if (pathname === "/account/profile" && method === "POST") {
 		return handleProfilePost(request, session.user.sub);
+	}
+	if (pathname === "/account/apps/delete" && method === "POST") {
+		await deleteAppData(session.user.sub);
+		return redirect("/account?apps=deleted#apps");
 	}
 
 	return views.page(views.notFound(), { title: "Not found", session, status: 404 });

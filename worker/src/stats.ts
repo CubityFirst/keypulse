@@ -29,6 +29,11 @@ export interface UploadToken {
 	last_used_at: number | null;
 }
 
+export interface AppRow {
+	app: string;
+	keys: number;
+}
+
 export interface Dashboard {
 	allTime: Totals;
 	today: Totals;
@@ -37,6 +42,10 @@ export interface Dashboard {
 	devices: Device[];
 	deviceFilter: string | null;
 	hasToken: boolean;
+	/** Keys per app in the range, most first. */
+	apps: AppRow[];
+	/** Whether the user has any app data at all (any device, any day). */
+	hasApps: boolean;
 }
 
 const zero = (): Totals => ({ keys: 0, clicks: 0, scroll: 0, distance_px: 0 });
@@ -55,7 +64,7 @@ export async function loadDashboard(
 	const dev = deviceFilter ?? "";
 	const devClause = "(?2 = '' OR device_id = ?2)";
 
-	const [totalsRes, daysRes, keysRes, devicesRes, tokenRes] = await db.batch([
+	const [totalsRes, daysRes, keysRes, devicesRes, tokenRes, appsRes, hasAppsRes] = await db.batch([
 		db
 			.prepare(
 				`SELECT coalesce(sum(keys),0) keys, coalesce(sum(clicks),0) clicks, coalesce(sum(scroll),0) scroll,
@@ -84,6 +93,13 @@ export async function loadDashboard(
 				`SELECT EXISTS(SELECT 1 FROM upload_tokens WHERE user_sub = ?1 AND revoked_at IS NULL) has_token`,
 			)
 			.bind(sub),
+		db
+			.prepare(
+				`SELECT app, sum(keys) keys FROM app_daily WHERE user_sub = ?1 AND ${devClause} AND day >= ?3
+				 GROUP BY app ORDER BY keys DESC, app`,
+			)
+			.bind(sub, dev, firstDay),
+		hasAppsStmt(sub),
 	]);
 
 	const byDay = new Map((daysRes.results as unknown as DayRow[]).map((r) => [r.day, r]));
@@ -103,7 +119,29 @@ export async function loadDashboard(
 		devices: devicesRes.results as unknown as Device[],
 		deviceFilter,
 		hasToken: (tokenRes.results[0] as { has_token: number } | undefined)?.has_token === 1,
+		apps: appsRes.results as unknown as AppRow[],
+		hasApps: (hasAppsRes.results[0] as { has_apps: number } | undefined)?.has_apps === 1,
 	};
+}
+
+function hasAppsStmt(sub: string) {
+	return env.DB.prepare("SELECT EXISTS(SELECT 1 FROM app_daily WHERE user_sub = ?) has_apps").bind(
+		sub,
+	);
+}
+
+export async function hasAppData(sub: string): Promise<boolean> {
+	return (await hasAppsStmt(sub).first<{ has_apps: number }>())?.has_apps === 1;
+}
+
+/** Deletes the user's per-app counts, keeping every other count. */
+export async function deleteAppData(sub: string): Promise<void> {
+	await env.DB.batch([
+		env.DB.prepare("DELETE FROM app_daily WHERE user_sub = ?").bind(sub),
+		env.DB.prepare("UPDATE batches SET apps = NULL WHERE user_sub = ? AND apps IS NOT NULL").bind(
+			sub,
+		),
+	]);
 }
 
 export async function listTokens(sub: string): Promise<UploadToken[]> {
