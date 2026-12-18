@@ -46,6 +46,14 @@ It returns `200 {"name","email","picture","token_label"}` with `Cache-Control: n
 
 `/app/token` returns `picture` under the same rule.
 
+## `POST /v1/token/revoke`
+
+Signs the app out. It revokes the token in `Authorization: Bearer kp_…`, the same way the Devices page does. There is no request body and no CORS.
+
+- `204`, no body: the token is now revoked.
+- `401`: the token was unknown or already revoked, same as ingest. The app treats `2xx` and `401` alike as "signed out".
+- Every response has `Cache-Control: no-store`.
+
 ## Desktop app sign-in (loopback redirect + PKCE)
 
 The app gets its `kp_` token from a browser sign-in instead of a pasted token, in the style of RFC 8252.
