@@ -47,9 +47,6 @@ pub struct Updater {
     /// The version Restart to update last failed to start, and why; shown while it stays ready.
     #[cfg(windows)]
     restart_error: Option<(String, String)>,
-    /// The version Restart to update was pressed for, until the updater answers.
-    #[cfg(windows)]
-    restarting: Option<String>,
     /// Checks and installs asked for from the button, until the updater answers them.
     #[cfg(windows)]
     pending: Vec<rune_update::service::Ticket>,
@@ -163,7 +160,13 @@ impl Updater {
         let mut waiting = Vec::new();
         for ticket in self.pending.drain(..) {
             match service.take_answer(ticket) {
-                Some(Answer::Installed(Err(err))) => self.restart_error = self.restarting.take().map(|version| (version, err)),
+                Some(Answer::Installed(Err(err))) => {
+                    // A failed restart goes back to Ready for the version it tried, which may be
+                    // newer than the one shown when Restart was pressed.
+                    if let rune_update::machine::View::Ready(version) = &service.snapshot().state {
+                        self.restart_error = Some((version.clone(), err));
+                    }
+                }
                 Some(_) => {} // A failed check shows as the updater's own error state.
                 None => waiting.push(ticket),
             }
@@ -186,9 +189,6 @@ impl Updater {
     pub fn restart(&mut self, tx: &mut Tx) {
         let Some(service) = &mut self.service else { return };
         self.restart_error = None;
-        if let rune_update::machine::View::Ready(version) = &service.snapshot().state {
-            self.restarting = Some(version.clone());
-        }
         let ticket = service.install();
         self.pending.push(ticket);
         self.poll(tx);

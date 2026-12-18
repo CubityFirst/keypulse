@@ -47,7 +47,7 @@ jobs:
           $metadata = cargo metadata --no-deps --format-version 1 --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = ($metadata | ConvertFrom-Json).packages[0].version
-          if ($env:TAG -ne "v$version") {
+          if ($env:TAG -cne "v$version") {
             Write-Error "Tag $env:TAG doesn't match Cargo.toml's version $version; tag v$version, or bump the version first."
             exit 1
           }
