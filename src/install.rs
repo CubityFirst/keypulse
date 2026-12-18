@@ -2,8 +2,8 @@
 //!
 //! The first time a release build runs from anywhere else (Downloads, an unzipped folder), the
 //! window offers to install it: copy the exe to `%LOCALAPPDATA%\Programs\keypulse`, add a Start
-//! menu shortcut (optional), register it under Settings › Apps for uninstalling, and start it with
-//! Windows (optional). Nothing needs admin rights. Rune's `win_install` does the registration and
+//! menu shortcut and a Desktop one (both optional), register it under Settings › Apps for
+//! uninstalling, and start it with Windows (optional). Nothing needs admin rights. Rune's `win_install` does the registration and
 //! the uninstall; this module copies the exe, asks the questions, and hands a running copy over.
 //!
 //! Choosing "Keep portable" is remembered (`keep-portable` in the data folder); Settings can still
@@ -31,14 +31,24 @@ const KEEP_PORTABLE: &str = "keep-portable";
 /// The first-run offer, while it's showing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
+    pub step: Step,
+    pub desktop_shortcut: bool,
     pub start_menu: bool,
     pub start_with_windows: bool,
     pub error: Option<String>,
 }
 
+/// The offer's two pages: whether to install at all, then shortcuts and startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Step {
+    #[default]
+    Install,
+    Options,
+}
+
 impl Default for Prompt {
     fn default() -> Self {
-        Self { start_menu: true, start_with_windows: false, error: None }
+        Self { step: Step::Install, desktop_shortcut: false, start_menu: true, start_with_windows: true, error: None }
     }
 }
 
@@ -203,11 +213,18 @@ pub fn install(prompt: &Prompt) -> Result<(), String> {
             })?;
     }
     wi::write_receipt(&spec, &root)?;
-    wi::register(&spec, &root, false)?;
+    wi::register(&spec, &root, prompt.desktop_shortcut)?;
+    let link = |dir: Option<PathBuf>| dir.zip(spec.shortcut_file_name().ok()).map(|(dir, name)| dir.join(name));
     if !prompt.start_menu
-        && let Some(link) = wi::folders::programs().zip(spec.shortcut_file_name().ok()).map(|(dir, name)| dir.join(name))
+        && let Some(link) = link(wi::folders::programs())
     {
         // Rune always adds the shortcut; take it away again when it wasn't wanted.
+        let _ = std::fs::remove_file(link);
+    }
+    if !prompt.desktop_shortcut
+        && let Some(link) = link(wi::folders::desktop())
+    {
+        // One left by an earlier install, when it's not wanted this time.
         let _ = std::fs::remove_file(link);
     }
     if !prompt.start_with_windows

@@ -14,7 +14,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Keyboard heatmap** that shades each key and mouse button by how much you used it **today**, **yesterday**, in the last **week** (7 days) or **month** (30 days), over **all** time, or between two **custom** dates. Counts per day are kept in `days.json` from the first time this version runs; All uses the lifetime totals, which go back further. Hover a key to see its count.
 - **Click and hover heatmaps** for every display, laid out the way your monitors are arranged. They're saved in `heatmap.json` and never uploaded; **Clear heatmaps** on the heatmap page resets them.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
-- **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
+- **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an optional Desktop shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
 - **App tracking** (opt-in): keypresses per program (`code.exe`, …), shown only to you on the site.
@@ -32,7 +32,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, custom-range, privacy, settings, settings-advanced, settings-privacy, error, words, words-off, clicks, hover; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, custom-range, privacy, settings, settings-advanced, settings-privacy, error, words, words-off, clicks, hover, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).

@@ -263,6 +263,8 @@ fn main() {
             ("words-off", view::scene_words_off),
             ("clicks", view::scene_clicks),
             ("hover", view::scene_hover),
+            ("setup", view::scene_setup),
+            ("setup-options", view::scene_setup_options),
         ],
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
