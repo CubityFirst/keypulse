@@ -1698,7 +1698,7 @@ fn privacy_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Privacy mode").font(LABEL).color(m.text))
                 .child(
-                    text("Blurs your name and email until you point at them, for streams.")
+                    text("Blurs your name and email.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
