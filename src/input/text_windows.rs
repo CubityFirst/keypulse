@@ -44,8 +44,8 @@ fn down(vk: u16) -> bool {
 }
 
 /// Called on the hook thread for each key press, so it must stay quick: a handful of
-/// non-blocking user32 calls.
-pub fn capture(info: &KBDLLHOOKSTRUCT) -> TextEvent {
+/// non-blocking user32 calls. `repeat`: the key was already down (auto-repeat).
+pub fn capture(info: &KBDLLHOOKSTRUCT, repeat: bool) -> TextEvent {
     // SAFETY: plain Win32 queries. `pid` and `gui` are live locals of the sizes the calls
     // expect, and `gui.cbSize` is set as GetGUIThreadInfo requires.
     let (pid, layout, focus) = unsafe {
@@ -73,6 +73,7 @@ pub fn capture(info: &KBDLLHOOKSTRUCT) -> TextEvent {
         pid,
         focus,
         time_ms: info.time,
+        repeat,
         generation: 0,
     })
 }
@@ -168,7 +169,7 @@ mod tests {
     use super::*;
 
     fn stroke(vk: u16) -> Stroke {
-        Stroke { vk, scan: 0, extended: false, shift: false, ctrl: false, alt: false, win: false, layout: 0, pid: 1, focus: 1, time_ms: 0, generation: 0 }
+        Stroke { vk, scan: 0, extended: false, shift: false, ctrl: false, alt: false, win: false, layout: 0, pid: 1, focus: 1, time_ms: 0, repeat: false, generation: 0 }
     }
 
     #[test]

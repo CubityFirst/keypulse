@@ -70,6 +70,8 @@ pub struct Stroke {
     pub focus: usize,
     /// The hook's millisecond clock (wraps).
     pub time_ms: u32,
+    /// An auto-repeat: the key was already down and has been held past the repeat delay.
+    pub repeat: bool,
     /// [`Shared::advanced_toggles`] when captured; set by [`Input::text`].
     pub generation: u64,
 }
