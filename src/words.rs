@@ -196,11 +196,12 @@ impl WordStats {
         *clean = true;
     }
 
-    /// Forgets anything counted before [`word`] would have turned it down (lone letters, from
-    /// before they stopped counting), along with the pairs, phrases and sentences holding it.
-    /// Whether anything was dropped.
+    /// Forgets lone letters counted before they stopped being words, along with the pairs,
+    /// phrases and sentences holding them. Whether anything was dropped.
     pub fn drop_non_words(&mut self) -> bool {
-        let is_word = |w: &str| word(w).is_some_and(|k| k == w);
+        // Only single characters: some saved words wouldn't pass [`word`] again once lower-cased
+        // ("i̇stanbul" carries a combining dot).
+        let is_word = |w: &str| w.chars().nth(1).is_some() || word(w).is_some();
         let before: u64 = self.words.values().sum();
         self.words.retain(|w, _| is_word(w));
         self.words_total = self.words_total.saturating_sub(before - self.words.values().sum::<u64>());
@@ -717,6 +718,8 @@ mod tests {
         old.pairs.insert("w a".into(), 2);
         old.phrases.insert("s jw qq".into(), 2);
         old.sentences.insert("e e".into(), 3);
+        s.record("İstanbul");
+        old.record("İstanbul");
         assert!(old.drop_non_words());
         assert_eq!(old, s);
         assert!(!old.drop_non_words());
