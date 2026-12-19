@@ -55,8 +55,9 @@ impl Monitor {
 }
 
 /// One of the two heatmaps: where buttons were pressed, or where the pointer rested.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Layer {
+    #[default]
     Clicks,
     Hover,
 }

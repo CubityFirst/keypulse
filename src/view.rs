@@ -52,10 +52,8 @@ pub enum Page {
     /// The keyboard and mouse, shaded by use over a range of days and lighting up as you press them.
     #[default]
     Keys,
-    /// Where buttons were pressed, on every display.
-    Clicks,
-    /// Where the pointer rested, on every display.
-    Hover,
+    /// Every display, with where buttons were pressed or where the pointer rested drawn over it.
+    Screen,
     /// Advanced Tracking: the words, phrases and sentences you type most.
     Words,
     /// How many keys were pressed in each app, over a range of days (app tracking).
@@ -147,7 +145,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
         _ if s.settings_open => settings(s, &m, cx.system_reduced_transparency()),
         Page::Keys => keys_page(s, &m),
-        Page::Clicks | Page::Hover => heatmap(s, &m),
+        Page::Screen => heatmap(s, &m),
         Page::Words => words_page(s, &m),
         Page::Apps => apps_page(s, &m),
     };
@@ -191,7 +189,7 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard, the two heatmaps and the Words page, after a gear that opens
+/// Switches the body between the keyboard, the Screen heatmaps and the Words and Apps pages, after a gear that opens
 /// settings. While settings is open it switches between the settings tabs, and the gear becomes a back
 /// arrow in the same spot.
 fn tabs(s: &State, m: &Mono) -> El {
@@ -221,8 +219,7 @@ fn tabs(s: &State, m: &Mono) -> El {
         }))
         .child(el().w(6.0))
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
-        .child(page_tab(Page::Clicks, "tab/clicks", "Clicks"))
-        .child(page_tab(Page::Hover, "tab/hover", "Hover"))
+        .child(page_tab(Page::Screen, "tab/screen", "Screen"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
         .child(page_tab(Page::Apps, "tab/apps", "Apps"))
 }
@@ -642,10 +639,11 @@ fn date_input(key: &'static str, label: &'static str, edit: &TextEdit, m: &Mono,
         .on_edit(bind)
 }
 
-/// Every display, laid out as they're arranged, with the click or hover heatmap drawn over it.
+/// The Screen page: every display, laid out as they're arranged, with the click or hover heatmap
+/// drawn over it and a picker under them to switch between the two.
 fn heatmap(s: &State, m: &Mono) -> El {
     let heat = &s.heat;
-    let clicks = s.page == Page::Clicks;
+    let clicks = s.heat_layer == heatmap::Layer::Clicks;
     let Some(bounds) = desktop_bounds(heat) else {
         return text("Looking for displays…").key("heatmap/empty").font(BODY).color(m.dim);
     };
@@ -707,6 +705,21 @@ fn heatmap(s: &State, m: &Mono) -> El {
         .items_center()
         .child(desktop)
         .child(text(caption).key("heatmap/caption").font(SMALL).color(m.dim))
+        .child(layer_bar(s, m))
+}
+
+/// Switches the Screen page between the click and hover heatmaps.
+fn layer_bar(s: &State, m: &Mono) -> El {
+    let layer = |layer: heatmap::Layer, key: &'static str, label: &'static str| {
+        tab(key, label, s.heat_layer == layer, m, move |s: &mut State| s.heat_layer = layer)
+    };
+    row()
+        .key("heatmap/layers")
+        .role("tablist")
+        .label("Heatmap")
+        .gap(2.0)
+        .child(layer(heatmap::Layer::Clicks, "heatmap/layer/clicks", "Clicks"))
+        .child(layer(heatmap::Layer::Hover, "heatmap/layer/hover", "Hover"))
 }
 
 /// The rectangle around every display, `[x, y, w, h]` in physical pixels.
@@ -2119,13 +2132,14 @@ pub fn scene_words_off(s: &mut State) {
 
 pub fn scene_clicks(s: &mut State) {
     scene_lit(s);
-    s.page = Page::Clicks;
+    s.page = Page::Screen;
+    s.heat_layer = heatmap::Layer::Clicks;
     s.heat = heatmap::demo();
 }
 
 pub fn scene_hover(s: &mut State) {
     scene_clicks(s);
-    s.page = Page::Hover;
+    s.heat_layer = heatmap::Layer::Hover;
 }
 
 pub fn scene_setup(s: &mut State) {
@@ -2332,20 +2346,24 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_tabs_show_every_display() {
+    fn screen_tab_shows_every_display_and_switches_layers() {
         let mut rt = runtime();
         rt.state.heat = heatmap::demo();
         rt.frame(0.0);
-        press(&mut rt, "tab/clicks");
-        assert_eq!(rt.state.page, Page::Clicks);
+        press(&mut rt, "tab/screen");
+        assert_eq!(rt.state.page, Page::Screen);
+        assert_eq!(rt.state.heat_layer, heatmap::Layer::Clicks);
         assert!(rt.find("display/1").is_some());
         assert!(rt.find("display/2").is_some());
         assert!(rt.find("key/KeyA").is_none());
-        press(&mut rt, "tab/hover");
-        assert_eq!(rt.state.page, Page::Hover);
+        press(&mut rt, "heatmap/layer/hover");
+        assert_eq!(rt.state.page, Page::Screen);
+        assert_eq!(rt.state.heat_layer, heatmap::Layer::Hover);
         assert!(rt.find("display/1").is_some());
         press(&mut rt, "tab/keys");
         assert!(rt.find("key/KeyA").is_some());
+        press(&mut rt, "tab/screen");
+        assert_eq!(rt.state.heat_layer, heatmap::Layer::Hover, "the Screen page keeps the last layer picked");
     }
 
     #[test]
