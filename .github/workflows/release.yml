@@ -30,6 +30,33 @@ jobs:
       # The updater offers a release only when it's newer than the version keypulse was built as.
       SIGN: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
     steps:
+      # GitHub makes a release "latest" as soon as it's published, but its latest.json is uploaded
+      # last, so until then installed copies checking for updates get a 404 (and keep getting it if
+      # the build fails). Points "latest" back at the newest release that has one; "Mark as latest"
+      # moves it here once this one is signed. Unticking "Set as the latest release" when publishing
+      # closes the gap before this step runs too.
+      - name: Keep "latest" on a signed release for now
+        if: env.SIGN == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't find the latest release."; exit 1 }
+          if ($latest -ne $env:TAG) { exit 0 }
+          $tags = gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list releases."; exit 1 }
+          foreach ($tag in $tags) {
+            if ($tag -eq $env:TAG) { continue }
+            $assets = gh release view $tag --json assets --jq '.assets[].name'
+            if ($assets -contains 'latest.json') {
+              gh release edit $tag --latest
+              exit $LASTEXITCODE
+            }
+          }
+          Write-Host "No earlier release has a latest.json; leaving $env:TAG as latest."
+
       - uses: actions/checkout@v4
 
       # rustup reads rust-toolchain.toml (Rune needs its pinned version) and installs it.
@@ -128,6 +155,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$env:TAG" latest.json
+
+      - name: Mark as latest
+        if: env.SIGN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$env:TAG" --latest
 
       - name: Keep as artifact
         if: github.event_name == 'workflow_dispatch'
