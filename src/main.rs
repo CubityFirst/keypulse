@@ -20,6 +20,7 @@ mod history;
 mod input;
 mod install;
 mod keyboard;
+mod palette;
 mod stats;
 mod store;
 mod sync;
@@ -68,6 +69,8 @@ pub struct State {
     pub key_app: Option<String>,
     /// The app picker on the Keys page, while it's open.
     pub app_menu: Option<view::AppMenu>,
+    /// The open heatmap colours and scale menu, on the Keys page.
+    pub heat_menu: Option<view::HeatMenu>,
     /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
     pub range_from: TextEdit,
     pub range_to: TextEdit,
@@ -124,6 +127,7 @@ impl State {
             range: Range::default(),
             key_app: None,
             app_menu: None,
+            heat_menu: None,
             range_from: TextEdit::new(""),
             range_to: TextEdit::new(""),
             words: WordView::default(),
@@ -225,6 +229,13 @@ impl State {
             self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
         }
     }
+
+    /// Sets the keyboard heatmap's colours and scale, and saves them alone.
+    pub fn set_heat(&mut self, palette: palette::Palette, scale: palette::Scale) {
+        self.config.heat_palette = palette;
+        self.config.heat_scale = scale;
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
+    }
 }
 
 
@@ -280,6 +291,8 @@ fn main() {
             ("keys-wide", view::scene_keys_wide),
             ("keys-app-menu", view::scene_keys_app_menu),
             ("keys-app-search", view::scene_keys_app_search),
+            ("keys-heat-menu", view::scene_keys_heat_menu),
+            ("keys-magma", view::scene_keys_magma),
             ("custom-range", view::scene_custom_range),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),

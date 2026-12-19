@@ -20,6 +20,7 @@ use crate::connect;
 use crate::heatmap::{self, HeatView};
 use crate::history::{self, Day, DaysView, Range};
 use crate::install;
+use crate::palette::{self, Palette, Scale};
 use crate::keyboard::{self, Board, Cap, GLOW_WHEEL, KEYS, Layout, Legend, MouseButton, Shape, Size, glow_for_button, index_of};
 use crate::stats::Tally;
 use crate::store::{Account, Config};
@@ -71,6 +72,8 @@ pub const TITLEBAR_H: f32 = 36.0;
 #[derive(Clone, Copy)]
 struct Mono {
     dark: bool,
+    /// The keyboard heatmap's colours.
+    palette: Palette,
     bg: Color,
     key: Color,
     key_hover: Color,
@@ -89,6 +92,7 @@ impl Mono {
         if dark {
             Self {
                 dark,
+                palette: Palette::Grayscale,
                 bg: oklch(0.145, 0.0, 0.0),
                 key: oklch(0.19, 0.0, 0.0),
                 key_hover: oklch(0.22, 0.0, 0.0),
@@ -104,6 +108,7 @@ impl Mono {
         } else {
             Self {
                 dark,
+                palette: Palette::Grayscale,
                 bg: oklch(0.975, 0.0, 0.0),
                 key: oklch(1.0, 0.0, 0.0),
                 key_hover: oklch(0.96, 0.0, 0.0),
@@ -122,9 +127,19 @@ impl Mono {
     /// Strongest heat, as the opacity of the shade laid over a key.
     const HEAT_MAX: f32 = 0.6;
 
-    /// The shade laid over a key used `level` (0–1) as much as the busiest one: lighter in dark
-    /// mode, darker in light mode.
+    /// What's laid over a key used `level` (0–1) as much as the busiest one.
     fn heat(&self, level: f32) -> Color {
+        self.heat_in(self.palette, level)
+    }
+
+    /// [`Mono::heat`] in `palette`. A colour ramp fills a used key; Grayscale lays a shade over
+    /// it, lighter in dark mode and darker in light mode.
+    fn heat_in(&self, palette: Palette, level: f32) -> Color {
+        if level > 0.0
+            && let Some(fill) = palette.fill(level)
+        {
+            return fill;
+        }
         let a = Self::HEAT_MAX * level.clamp(0.0, 1.0);
         if self.dark { oklcha(1.0, 0.0, 0.0, a) } else { oklcha(0.0, 0.0, 0.0, a) }
     }
@@ -134,10 +149,18 @@ impl Mono {
         over(self.key, self.heat(level))
     }
 
+    /// Whether a key at `level` looks unshaded, so it keeps the usual label and glow ink.
+    fn unshaded(&self, level: f32) -> bool {
+        if self.palette == Palette::Grayscale { level < 0.12 } else { level <= 0.0 }
+    }
+
     /// Label ink that stays legible on a key shaded to `level`.
     fn heat_ink(&self, level: f32) -> Color {
-        if level < 0.12 {
+        if self.unshaded(level) {
             return self.label;
+        }
+        if let Some(fill) = self.palette.fill(level) {
+            return palette::ink_on(fill);
         }
         let a = Self::HEAT_MAX * level.min(1.0);
         // Roughly how light the shaded key looks.
@@ -147,7 +170,7 @@ impl Mono {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let m = Mono::new(cx.system_dark());
+    let m = Mono { palette: s.config.heat_palette, ..Mono::new(cx.system_dark()) };
     cx.caption_color(m.text);
     let body = match s.page {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
@@ -174,9 +197,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         content.child(header(s, &m)).child(body).child(footer(s, &m, cx.system_reduced_transparency()))
     };
     let root = col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content);
-    match &s.app_menu {
-        // Over everything else, so nothing clips it.
-        Some(menu) if s.page == Page::Keys && s.setup.is_none() && !s.settings_open && shows_app_picker(s) => root.child(app_menu(s, menu, &m)),
+    let on_keys = s.page == Page::Keys && s.setup.is_none() && !s.settings_open;
+    // Over everything else, so nothing clips them.
+    match (&s.app_menu, &s.heat_menu) {
+        (Some(menu), _) if on_keys && shows_app_picker(s) => root.child(app_menu(s, menu, &m)),
+        (_, Some(menu)) if on_keys => root.child(heat_menu(s, menu, &m)),
         _ => root,
     }
 }
@@ -293,6 +318,7 @@ fn keys_page(s: &State, m: &Mono) -> El {
     if shows_app_picker(s) {
         bar = bar.child(app_picker(s, m));
     }
+    bar = bar.child(heat_picker(s, m));
     col()
         .key("keys-page")
         .gap(18.0)
@@ -343,6 +369,7 @@ fn app_picker(s: &State, m: &Mono) -> El {
         .on_press(|s: &mut State, tx: &mut Tx| {
             if s.app_menu.take().is_none() {
                 s.app_menu = Some(AppMenu::default());
+                s.heat_menu = None;
                 tx.focus("keys/app/search", false);
             }
         })
@@ -505,6 +532,144 @@ fn app_menu(s: &State, menu: &AppMenu, m: &Mono) -> El {
         .child(list)
 }
 
+/// Opens [`heat_menu`], to pick the keyboard heatmap's colours and scale. Shows the picked
+/// colours as a small ramp.
+fn heat_picker(s: &State, m: &Mono) -> El {
+    let (palette, scale) = (s.config.heat_palette, s.config.heat_scale);
+    row()
+        .key("keys/heat")
+        .role("button")
+        .label(format!("Heatmap colours: {}, {} scale", palette.label(), scale.label().to_lowercase()))
+        .expanded(s.heat_menu.is_some())
+        .focusable(true)
+        .h(26.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .hover_fill(m.key_hover)
+        .on_press(|s: &mut State| {
+            if s.heat_menu.take().is_none() {
+                s.heat_menu = Some(HeatMenu::default());
+                s.app_menu = None;
+            }
+        })
+        .child(ramp(palette, m))
+        .child(text(palette.label()).font(LABEL).color(m.text))
+        .child(icon(&CHEVRON_DOWN, 14.0).color(m.dim))
+}
+
+/// `palette` from quiet to busy, as a strip of shaded cells.
+fn ramp(palette: Palette, m: &Mono) -> El {
+    const CELLS: usize = 8;
+    let mut strip = row().w(CELLS as f32 * 4.0).h(10.0).border(1.0, m.edge);
+    for i in 0..CELLS {
+        let level = (i + 1) as f32 / CELLS as f32;
+        strip = strip.child(el().w(4.0).h_full().fill(m.key).child(el().absolute(0.0, 0.0).w(4.0).h_full().fill(m.heat_in(palette, level))));
+    }
+    strip
+}
+
+/// The open colours and scale menu: which row the arrow keys are on, counting the palettes
+/// first, then the scales.
+#[derive(Clone, Default)]
+pub struct HeatMenu {
+    pub active: Option<usize>,
+}
+
+const HEAT_OPTIONS: usize = Palette::EVERY.len() + Scale::EVERY.len();
+
+/// The row the menu's picks are on: the picked palette, unless the arrow keys moved.
+fn heat_active(s: &State, menu: &HeatMenu) -> usize {
+    menu.active.unwrap_or_else(|| Palette::EVERY.iter().position(|&p| p == s.config.heat_palette).unwrap_or(0))
+}
+
+/// Picks option `i` (a palette, then the scales) and closes the menu.
+fn pick_heat(s: &mut State, i: usize) {
+    let (mut palette, mut scale) = (s.config.heat_palette, s.config.heat_scale);
+    match Palette::EVERY.get(i) {
+        Some(&p) => palette = p,
+        None => scale = Scale::EVERY[i - Palette::EVERY.len()],
+    }
+    s.set_heat(palette, scale);
+    s.heat_menu = None;
+}
+
+/// The colours and scale menu, open over the Keys page above its button: the website's
+/// palettes, then its scales. Up and Down move through them, Enter picks one, and Escape or a
+/// press outside closes it.
+fn heat_menu(s: &State, menu: &HeatMenu, m: &Mono) -> El {
+    let active = heat_active(s, menu);
+    let option = |i: usize, label: &'static str, on: bool| {
+        let mut option = row()
+            .key(format!("keys/heat/option/{i}"))
+            .role("option")
+            .label(label)
+            .checked(on)
+            .w_full()
+            .h(APP_MENU_ROW_H)
+            .pl(8.0)
+            .pr(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(5.0)
+            .hover_fill(m.key_hover)
+            .on_press(move |s: &mut State| pick_heat(s, i))
+            .child(if on { icon(&CHECK, 14.0).color(m.text) } else { el().size(14.0, 14.0) })
+            .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }).grow(1.0));
+        if i == active {
+            option = option.fill(m.key_hover);
+        }
+        option
+    };
+    let mut colours = col().key("keys/heat/colours").role("listbox").label("Colours").w_full().gap(1.0);
+    for (i, p) in Palette::EVERY.into_iter().enumerate() {
+        colours = colours.child(option(i, p.label(), p == s.config.heat_palette).child(ramp(p, m)));
+    }
+    let mut scales = col().key("keys/heat/scales").role("listbox").label("Scale").w_full().gap(1.0);
+    for (j, scale) in Scale::EVERY.into_iter().enumerate() {
+        scales = scales.child(option(Palette::EVERY.len() + j, scale.label(), scale == s.config.heat_scale));
+    }
+    let section = |label: &'static str| heading(label, m).px(8.0).pt(4.0).pb(2.0);
+    col()
+        .key("keys/heat/menu")
+        .role("dialog")
+        .label("Heatmap colours and scale")
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .shadow(8.0, 28.0, oklcha(0.0, 0.0, 0.0, if m.dark { 0.5 } else { 0.16 }))
+        .anchored("keys/heat", Side::Top, rune::Align::End, 6.0)
+        .modal(true, |s: &mut State| s.heat_menu = None)
+        .focus_return("keys/heat")
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let Some(menu) = &s.heat_menu else { return false };
+            let active = heat_active(s, menu);
+            let to = match ev.key {
+                rune::Key::Down => (active + 1).min(HEAT_OPTIONS - 1),
+                rune::Key::Up => active.saturating_sub(1),
+                rune::Key::Enter => {
+                    pick_heat(s, active);
+                    return true;
+                }
+                _ => return false,
+            };
+            s.heat_menu = Some(HeatMenu { active: Some(to) });
+            tx.scroll_into_view(format!("keys/heat/option/{to}"));
+            true
+        })
+        .child(section("COLOURS"))
+        .child(colours)
+        .child(section("SCALE"))
+        .child(scales)
+}
+
 /// The picked range's first and last day (`None`: all time), or `Err` while a custom date
 /// isn't a real date.
 fn picked_span(s: &State) -> Result<Option<(Day, Day)>, ()> {
@@ -518,11 +683,10 @@ fn picked_span(s: &State) -> Result<Option<(Day, Day)>, ()> {
     Ok(s.range.span(s.days.today, custom))
 }
 
-/// How busy each of `counts` is next to the busiest, from 0 to 1, on a square-root curve so
-/// quieter keys still show (the site's default scale).
-fn heat_levels(counts: &[u64]) -> Vec<f32> {
+/// How busy each of `counts` is next to the busiest, from 0 to 1, on `scale`'s curve.
+fn heat_levels(counts: &[u64], scale: Scale) -> Vec<f32> {
     let most = counts.iter().copied().max().unwrap_or(0);
-    counts.iter().map(|&n| if most == 0 { 0.0 } else { (n as f32 / most as f32).sqrt() }).collect()
+    counts.iter().map(|&n| scale.level(n, most)).collect()
 }
 
 fn presses(n: u64, one: &str, many: &str) -> String {
@@ -533,7 +697,7 @@ fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
     let board = keyboard::board(s.config.keyboard);
     let u = U.min(KEYBOARD_MAX_W / board.width);
     let counts: Vec<u64> = KEYS.iter().map(|key| used.keys.get(key.code).copied().unwrap_or(0)).collect();
-    let levels = heat_levels(&counts);
+    let levels = heat_levels(&counts, s.config.heat_scale);
     let mut el = el().key("keyboard").role("group").label("Keyboard").size(board.width * u - key_gap(u), board.height * u - key_gap(u));
     let mut seen = vec![false; KEYS.len()];
     for cap in &board.caps {
@@ -613,7 +777,7 @@ fn notched(id: String, at: (f32, f32), size: (f32, f32), (top, notch): (f32, f32
     };
     let under = m.heat_solid(level);
     let rim = over(under, m.edge);
-    let ink = if level < 0.12 { m.glow_text } else { m.heat_ink(level) };
+    let ink = if m.unshaded(level) { m.glow_text } else { m.heat_ink(level) };
     let caption = |ink: Color| el().absolute(0.0, 0.0).size(w, top).center().child(text(label).font(KEY_FONT).color(ink));
     let mut glow_group = el()
         .absolute(0.0, 0.0)
@@ -638,7 +802,7 @@ fn mouse(s: &State, used: &Tally, caption: &'static str, m: &Mono) -> El {
     let u = &used.mouse;
     // The buttons share a scale of their own: clicks are far fewer than keypresses.
     let counts = [u.left, u.right, u.middle, u.back, u.forward];
-    let levels = heat_levels(&counts);
+    let levels = heat_levels(&counts, s.config.heat_scale);
     let heat = |b: MouseButton, name: &str| (levels[b as usize], format!("{name}: {}", presses(counts[b as usize], "click", "clicks")));
     // As wide as the mouse whatever the caption says, so the keyboard stays put as it changes.
     col()
@@ -837,7 +1001,7 @@ fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'
         .center()
         .child(el().absolute(0.0, 0.0).size(size.0, size.1).radius(radius).fill(m.heat(level)))
         .child(text(label).font(KEY_FONT).color(m.heat_ink(level)))
-        .child(glow_layer(size, radius, label, glow, if level < 0.12 { m.glow_text } else { m.heat_ink(level) }, m))
+        .child(glow_layer(size, radius, label, glow, if m.unshaded(level) { m.glow_text } else { m.heat_ink(level) }, m))
 }
 
 /// `ink` is the label's colour while lit: brighter than at rest, unless the key is shaded.
@@ -2231,6 +2395,18 @@ pub fn scene_keys_app_search(s: &mut State) {
     s.app_menu = Some(AppMenu { search: TextEdit::new("o"), active: None });
 }
 
+pub fn scene_keys_heat_menu(s: &mut State) {
+    scene_lit(s);
+    s.config.heat_palette = Palette::Viridis;
+    s.heat_menu = Some(HeatMenu::default());
+}
+
+pub fn scene_keys_magma(s: &mut State) {
+    scene_keys_layout(s);
+    s.config.heat_palette = Palette::Magma;
+    s.config.heat_scale = Scale::Log;
+}
+
 pub fn scene_custom_range(s: &mut State) {
     scene_lit(s);
     pick_range(s, Range::Custom);
@@ -2993,6 +3169,32 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_colours_and_scale_can_be_picked() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        assert_eq!((rt.state.config.heat_palette, rt.state.config.heat_scale), (Palette::Grayscale, Scale::Sqrt), "the defaults");
+
+        press(&mut rt, "keys/heat");
+        assert!(rt.find("keys/heat/menu").is_some());
+        press(&mut rt, "keys/heat/option/2");
+        assert_eq!(rt.state.config.heat_palette, Palette::Magma);
+        assert!(rt.state.heat_menu.is_none(), "picking closes the menu");
+
+        // The arrow keys start on the picked palette and run on into the scales.
+        press(&mut rt, "keys/heat");
+        for _ in 0..6 {
+            key(&mut rt, rune::Key::Down);
+        }
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!((rt.state.config.heat_palette, rt.state.config.heat_scale), (Palette::Magma, Scale::Log));
+        assert!(rt.state.heat_menu.is_none());
+
+        press(&mut rt, "keys/heat");
+        key(&mut rt, rune::Key::Escape);
+        assert!(rt.state.heat_menu.is_none(), "Escape closes it");
+    }
+
+    #[test]
     fn keyboard_can_show_one_apps_keys() {
         let mut rt = runtime();
         let today = history::from_civil(2026, 12, 18);
@@ -3002,7 +3204,7 @@ mod tests {
 
         // Tracking on, nothing typed yet: the picker opens on its search box.
         rt.update(|s, _| s.set_track_apps(true));
-        rt.frame(1.0 / 60.0);
+        rt.frame(1.0); // Long enough for the colours button to slide over and make room.
         press(&mut rt, "keys/app");
         assert!(rt.find("keys/app/menu").is_some());
         assert_eq!(rt.presented_focus_key(), Some("keys/app/search"));
@@ -3121,8 +3323,9 @@ mod tests {
 
     #[test]
     fn heat_levels_scale_to_the_busiest_key() {
-        assert_eq!(heat_levels(&[0, 0]), [0.0, 0.0]);
-        assert_eq!(heat_levels(&[100, 25, 0]), [1.0, 0.5, 0.0]);
+        assert_eq!(heat_levels(&[0, 0], Scale::Sqrt), [0.0, 0.0]);
+        assert_eq!(heat_levels(&[100, 25, 0], Scale::Sqrt), [1.0, 0.5, 0.0]);
+        assert_eq!(heat_levels(&[100, 25, 0], Scale::Linear), [1.0, 0.25, 0.0]);
     }
 
     #[test]

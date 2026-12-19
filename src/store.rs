@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::heatmap::HeatSaved;
 use crate::history::DaysSaved;
 use crate::keyboard::Layout;
+use crate::palette::{Palette, Scale};
 use crate::stats::{Batch, Tally};
 use crate::words::WordStats;
 
@@ -42,6 +43,10 @@ pub struct Config {
     /// How the on-screen keyboard is drawn (size, shape, split and labels). Kept on this computer.
     #[serde(deserialize_with = "crate::keyboard::or_default")]
     pub keyboard: Layout,
+    /// The keyboard heatmap's colours. Display only.
+    pub heat_palette: Palette,
+    /// The keyboard heatmap's curve from count to shade. Display only.
+    pub heat_scale: Scale,
 }
 
 impl Default for Config {
@@ -58,6 +63,8 @@ impl Default for Config {
             track_apps: false,
             privacy_mode: false,
             keyboard: Layout::default(),
+            heat_palette: Palette::Grayscale,
+            heat_scale: Scale::Sqrt,
         }
     }
 }
