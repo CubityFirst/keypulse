@@ -81,7 +81,7 @@ pub struct State {
     /// The pointer is over "Signed in as …" on the Account tab, so Privacy Mode shows it.
     pub signed_in_hovered: bool,
     pub settings_open: bool,
-    /// Which settings tab shows in the header: Account, Pulse or General.
+    /// Which settings tab shows in the header: Account, General or Danger zone.
     pub settings_tab: SettingsTab,
     /// Whether the Account tab shows the upload token and ingest URL.
     pub advanced_setup: bool,
@@ -164,7 +164,7 @@ impl State {
         self.device_name = TextEdit::new(config.device_name.as_str());
     }
 
-    /// Refills the Pulse tab: how many keys, or how many hours, between pushes.
+    /// Refills the push cadence under Advanced setup: how many keys, or how many hours, between pushes.
     pub fn reset_pulse_form(&mut self, config: &Config) {
         self.every_keys = TextEdit::new(config.push_every_keys.to_string());
         self.every_hours = TextEdit::new(config.push_every_hours.to_string());
@@ -272,7 +272,6 @@ fn main() {
             ("settings", view::scene_settings),
             ("settings-advanced", view::scene_settings_advanced),
             ("settings-privacy", view::scene_settings_privacy),
-            ("settings-pulse", view::scene_settings_pulse),
             ("settings-general", view::scene_settings_general),
             ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),

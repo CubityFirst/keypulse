@@ -210,7 +210,6 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(icon_tab("settings/back", "Back", &ARROW_LEFT, m, close_settings))
             .child(el().w(6.0))
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
-            .child(settings_tab(SettingsTab::Pulse, "settings/tab/pulse", "Pulse"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
             .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
@@ -806,15 +805,13 @@ fn close_settings(s: &mut State) {
     }
     // Quietly, so a "Saved." never hides why settings stayed open. Account goes second, so its
     // problem is the one shown when both have one.
-    let pulse_ok = commit_pulse(s, false);
+    // Signed out, the cadence is hidden, so a bad value typed before signing out can't hold it open.
+    let pulse_ok = !s.has_token || commit_pulse(s, false);
     let account_ok = commit_account(s, false);
-    if !account_ok {
+    if !(pulse_ok && account_ok) {
+        // The ingest URL and the push cadence are both under Advanced setup.
         s.settings_tab = SettingsTab::Account;
-        s.advanced_setup = true; // the ingest URL is in there
-        return;
-    }
-    if !pulse_ok {
-        s.settings_tab = SettingsTab::Pulse;
+        s.advanced_setup = true;
         return;
     }
     s.settings_open = false;
@@ -851,12 +848,10 @@ fn status_line(snap: &Snapshot, m: &Mono) -> (String, Color) {
 /// The settings tabs, picked in the header while settings is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
-    /// Who you're signed in as and the device name; the upload token and ingest URL under
-    /// "Advanced setup".
+    /// Who you're signed in as and the device name; the upload token, ingest URL and how often
+    /// counts are pushed under "Advanced setup".
     #[default]
     Account,
-    /// How often counts are pushed.
-    Pulse,
     /// Installing, starting with Windows, and what gets tracked.
     General,
     /// Clearing what's been counted on this computer.
@@ -867,14 +862,13 @@ pub enum SettingsTab {
 fn settings(s: &State, m: &Mono, solid: bool) -> El {
     let panel = match s.settings_tab {
         SettingsTab::Account => account_tab(s, m, solid),
-        SettingsTab::Pulse => pulse_tab(s, m),
         SettingsTab::General => general_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
     };
     col().key("settings").w(800.0).child(panel)
 }
 
-/// Where counts go and who they belong to. Saves only these fields.
+/// Where counts go, who they belong to, and how often they're pushed.
 fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
@@ -901,18 +895,24 @@ fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
         )
         .child(advanced_setup_toggle(s.advanced_setup, m));
     if s.advanced_setup {
-        tab = tab.child(
-            row()
-                .key("settings/advanced-setup")
-                .w_full()
-                .gap(16.0)
-                .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token, |s: &mut State| commit_account(s, true)).grow(1.0).flex_basis(0.0))
-                .child(
-                    field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint, |s: &mut State| commit_account(s, true))
-                        .grow(1.0)
-                        .flex_basis(0.0),
-                ),
-        );
+        let mut advanced = row()
+            .key("settings/advanced-setup")
+            .w_full()
+            .gap(16.0)
+            .child(field("settings/token", "Upload token", &s.token, token_hint, true, m, |s: &mut State| &mut s.token, |s: &mut State| commit_account(s, true)).grow(1.0).flex_basis(0.0))
+            .child(
+                field("settings/endpoint", "Ingest URL", &s.endpoint, crate::store::DEFAULT_ENDPOINT, false, m, |s: &mut State| &mut s.endpoint, |s: &mut State| commit_account(s, true))
+                    .grow(1.0)
+                    .flex_basis(0.0),
+            );
+        // How often to push: whichever comes first. Only once there's somewhere to push to; the
+        // footer says when the next one is.
+        if s.has_token {
+            advanced = advanced
+                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys, |s: &mut State| commit_pulse(s, true)).w(128.0))
+                .child(field("settings/every-hours", "or … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours, |s: &mut State| commit_pulse(s, true)).w(88.0));
+        }
+        tab = tab.child(advanced);
     }
     // Open, the fields fill the panel; closed, the message line sits at the bottom like the
     // other tabs'.
@@ -968,27 +968,6 @@ fn advanced_setup_toggle(open: bool, m: &Mono) -> El {
         .on_press(|s: &mut State| s.advanced_setup = !s.advanced_setup)
         .child(icon(if open { &CHEVRON_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(m.dim))
         .child(text("Advanced setup").font(LABEL).color(m.dim))
-}
-
-/// How often keypulse pushes: after so many keys, or so many hours, whichever comes first.
-fn pulse_tab(s: &State, m: &Mono) -> El {
-    let snap = &s.snapshot;
-    let next = format!(
-        "Whichever comes first. The next push is after {} more keys, or {}.",
-        group(snap.threshold.max(1).saturating_sub(snap.pending_keys)),
-        in_minutes(snap.next_push_min),
-    );
-    panel("settings/pulse", "Pulse")
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .child(field("settings/every-keys", "Push every … keys", &s.every_keys, "50000", false, m, |s: &mut State| &mut s.every_keys, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0))
-                .child(field("settings/every-hours", "… or every … hours", &s.every_hours, "6", false, m, |s: &mut State| &mut s.every_hours, |s: &mut State| commit_pulse(s, true)).grow(1.0).flex_basis(0.0)),
-        )
-        .child(text(next).key("settings/pulse/next").font(SMALL).color(m.dim))
-        .child(el().grow(1.0))
-        .child(message_row(s, m))
 }
 
 /// Switches that apply as soon as they're flipped.
@@ -1766,9 +1745,9 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
     });
 }
 
-/// Saves the Account tab if it changed, on Enter, on leaving a field, or on closing settings.
-/// `loud` says "Saving…" and then "Saved."; problems are always said.
-/// Leaves the Pulse tab's edits as typed.
+/// Saves the device name, token and ingest URL if they changed, on Enter, on leaving a field, or
+/// on closing settings. `loud` says "Saving…" and then "Saved."; problems are always said.
+/// Leaves the push cadence as typed.
 fn commit_account(s: &mut State, loud: bool) -> bool {
     let device_name = s.device_name.text.trim().to_owned();
     let endpoint = s.endpoint.text.trim().to_owned();
@@ -1801,8 +1780,8 @@ fn commit_account(s: &mut State, loud: bool) -> bool {
     url_ok
 }
 
-/// Saves the Pulse tab if it changed, like [`commit_account`]: each value on its own, so a bad
-/// one stays as typed without holding back the other. Leaves the Account tab's edits as typed.
+/// Saves the push cadence if it changed, like [`commit_account`]: each value on its own, so a bad
+/// one stays as typed without holding back the other. Leaves the other Account fields as typed.
 fn commit_pulse(s: &mut State, loud: bool) -> bool {
     let keys = s.every_keys.text.trim().replace([',', '_', ' '], "").parse::<u64>().ok().filter(|&n| n > 0);
     let hours = s.every_hours.text.trim().parse::<f64>().ok().filter(|h| (0.05..=24.0 * 30.0).contains(h));
@@ -2032,7 +2011,7 @@ fn in_minutes(min: i64) -> String {
     if min <= 1 { "within a minute".into() } else { format!("in {}", duration(min)) }
 }
 
-// Scenes for headless renders (`--scene lit`, `--scene settings`, `--scene settings-pulse`, …).
+// Scenes for headless renders (`--scene lit`, `--scene settings`, `--scene settings-advanced`, …).
 
 pub fn scene_lit(s: &mut State) {
     for code in ["KeyH", "KeyI", "ShiftLeft", "Space", "Digit1"] {
@@ -2100,11 +2079,6 @@ pub fn scene_settings_privacy(s: &mut State) {
 pub fn scene_settings_advanced(s: &mut State) {
     scene_settings(s);
     s.advanced_setup = true;
-}
-
-pub fn scene_settings_pulse(s: &mut State) {
-    scene_settings(s);
-    s.settings_tab = SettingsTab::Pulse;
 }
 
 pub fn scene_settings_general(s: &mut State) {
@@ -2538,13 +2512,26 @@ mod tests {
         assert!(rt.find("settings/device").is_some(), "device name stays out front");
         assert!(rt.find("settings/token").is_none(), "token is under Advanced setup");
         assert!(rt.find("settings/endpoint").is_none(), "ingest URL is under Advanced setup");
+        assert!(rt.find("settings/every-keys").is_none(), "push cadence is under Advanced setup");
 
         press(&mut rt, "settings/advanced-setup/toggle");
         assert!(rt.state.advanced_setup);
         assert!(rt.find("settings/token").is_some());
         assert!(rt.find("settings/endpoint").is_some());
+        assert!(rt.find("settings/every-keys").is_some());
+        assert!(rt.find("settings/every-hours").is_some());
         press(&mut rt, "settings/advanced-setup/toggle");
         assert!(rt.find("settings/token").is_none());
+        assert!(rt.find("settings/every-keys").is_none());
+
+        // Signed out there's nowhere to push to, so Advanced setup offers only the token and URL.
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Account);
+        rt.state.advanced_setup = true;
+        rt.frame(0.0);
+        assert!(rt.find("settings/token").is_some());
+        assert!(rt.find("settings/every-keys").is_none());
+        assert!(rt.find("settings/every-hours").is_none());
 
         // The email alone isn't repeated after itself.
         let mut rt = runtime();
@@ -2570,10 +2557,9 @@ mod tests {
         assert!(rt.find("tab/settings").is_none());
         assert_eq!(rt.find("settings/back"), Some(gear), "back sits where the gear was");
         assert!(rt.find("settings/device").is_some(), "Account is the first tab");
-        press(&mut rt, "settings/tab/pulse");
-        assert!(rt.find("settings/device").is_none());
-        assert!(rt.find("settings/every-keys").is_some());
+        assert!(rt.find("settings/tab/pulse").is_none(), "push cadence is under Account's Advanced setup");
         press(&mut rt, "settings/tab/general");
+        assert!(rt.find("settings/device").is_none());
         assert!(rt.find("settings/apps/switch").is_some());
 
         // The back arrow brings the pages back, where you left off.
@@ -2592,6 +2578,7 @@ mod tests {
     #[test]
     fn fields_save_on_enter_or_leaving_them() {
         let mut rt = runtime();
+        rt.state.has_token = true;
         rt.frame(0.0);
         press(&mut rt, "tab/settings");
         assert!(rt.find("settings/account/save").is_none(), "no Save button");
@@ -2602,9 +2589,9 @@ mod tests {
         key(&mut rt, rune::Key::Enter);
         assert_eq!(rt.state.config.device_name, "Desk");
 
-        // Tabbing out of a field saves it, and leaves the other tab's edits as typed.
+        // Tabbing out of a field saves it, and leaves the other fields' edits as typed.
         rt.state.every_hours = TextEdit::new("2");
-        press(&mut rt, "settings/tab/pulse");
+        press(&mut rt, "settings/advanced-setup/toggle");
         press(&mut rt, "settings/every-keys/input");
         rt.state.every_keys = TextEdit::new("1,000");
         key(&mut rt, rune::Key::Tab);
@@ -2633,6 +2620,7 @@ mod tests {
     #[test]
     fn a_bad_value_holds_back_only_itself() {
         let mut rt = runtime();
+        rt.state.has_token = true;
         rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
         let endpoint = rt.state.config.endpoint.clone();
@@ -2651,21 +2639,44 @@ mod tests {
         assert!(rt.state.advanced_setup);
         assert_eq!(rt.state.endpoint.text, "http://example.com");
 
-        // With the URL fixed (a change that saves), the bad hours keep it open on Pulse, saying why.
+        // With the URL fixed (a change that saves), the bad hours keep it open on Advanced setup,
+        // even from another tab, saying why.
         rt.state.endpoint = TextEdit::new(endpoint.as_str());
         rt.state.device_name = TextEdit::new("Desk");
-        close_settings(&mut rt.state);
+        rt.state.settings_tab = SettingsTab::General;
+        rt.state.advanced_setup = false;
+        rt.update(|s, _| close_settings(s));
         assert_eq!(rt.state.config.device_name, "Desk");
         assert!(rt.state.settings_open);
-        assert_eq!(rt.state.settings_tab, SettingsTab::Pulse);
+        assert_eq!(rt.state.settings_tab, SettingsTab::Account);
+        assert!(rt.state.advanced_setup);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings/every-hours").is_some());
         assert_eq!(rt.state.every_hours.text, "nope");
         assert_eq!(rt.state.settings_message.as_deref(), Some("Hours must be between 0.05 and 720."));
     }
 
     #[test]
+    fn signing_out_never_leaves_a_hidden_bad_cadence_holding_settings_open() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.open_settings(SettingsTab::Account);
+        rt.state.advanced_setup = true;
+        rt.frame(0.0);
+        rt.state.every_keys = TextEdit::new("0");
+        rt.update(|s, _| s.has_token = false); // signed out
+        rt.update(|s, _| close_settings(s));
+        assert!(!rt.state.settings_open);
+        assert_eq!(rt.state.config.push_every_keys, Config::default().push_every_keys);
+        assert_eq!(rt.state.every_keys.text, Config::default().push_every_keys.to_string());
+    }
+
+    #[test]
     fn leaving_an_unchanged_field_says_nothing() {
         let mut rt = runtime();
-        rt.state.open_settings(SettingsTab::Pulse);
+        rt.state.has_token = true;
+        rt.state.open_settings(SettingsTab::Account);
+        rt.state.advanced_setup = true;
         rt.frame(0.0);
         press(&mut rt, "settings/every-keys/input");
         key(&mut rt, rune::Key::Tab);
