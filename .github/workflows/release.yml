@@ -45,11 +45,16 @@ jobs:
           $latest = gh release view --json tagName --jq .tagName
           if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't find the latest release."; exit 1 }
           if ($latest -ne $env:TAG) { exit 0 }
+          # Already signed (a re-run, which a later step refuses): it can stay latest.
+          $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
+          if ($assets -contains 'latest.json') { exit 0 }
           $tags = gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName --jq '.[].tagName'
           if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list releases."; exit 1 }
           foreach ($tag in $tags) {
             if ($tag -eq $env:TAG) { continue }
             $assets = gh release view $tag --json assets --jq '.assets[].name'
+            if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $tag's assets."; exit 1 }
             if ($assets -contains 'latest.json') {
               gh release edit $tag --latest
               exit $LASTEXITCODE
