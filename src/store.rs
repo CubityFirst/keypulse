@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::heatmap::HeatSaved;
 use crate::history::DaysSaved;
+use crate::keyboard::Layout;
 use crate::stats::{Batch, Tally};
 use crate::words::WordStats;
 
@@ -38,6 +39,9 @@ pub struct Config {
     pub track_apps: bool,
     /// Privacy Mode: blur the name and email (footer and Account tab) until the pointer is over them.
     pub privacy_mode: bool,
+    /// How the on-screen keyboard is drawn (size, shape, split and labels). Kept on this computer.
+    #[serde(deserialize_with = "crate::keyboard::or_default")]
+    pub keyboard: Layout,
 }
 
 impl Default for Config {
@@ -53,6 +57,7 @@ impl Default for Config {
             advanced_tracking: false,
             track_apps: false,
             privacy_mode: false,
+            keyboard: Layout::default(),
         }
     }
 }

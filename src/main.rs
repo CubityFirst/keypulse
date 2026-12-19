@@ -217,6 +217,14 @@ impl State {
         self.config.privacy_mode = on;
         self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
+
+    /// Redraws the keyboard in `layout` straight away, and saves that setting alone.
+    pub fn set_keyboard(&mut self, layout: keyboard::Layout) {
+        if self.config.keyboard != layout {
+            self.config.keyboard = layout;
+            self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
+        }
+    }
 }
 
 
@@ -268,6 +276,8 @@ fn main() {
         scenes: &[
             ("lit", view::scene_lit),
             ("keys-app", view::scene_keys_app),
+            ("keys-layout", view::scene_keys_layout),
+            ("keys-wide", view::scene_keys_wide),
             ("keys-app-menu", view::scene_keys_app_menu),
             ("keys-app-search", view::scene_keys_app_search),
             ("custom-range", view::scene_custom_range),
@@ -276,6 +286,7 @@ fn main() {
             ("settings-advanced", view::scene_settings_advanced),
             ("settings-privacy", view::scene_settings_privacy),
             ("settings-general", view::scene_settings_general),
+            ("settings-keyboard", view::scene_settings_keyboard),
             ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),
             ("words", view::scene_words),
