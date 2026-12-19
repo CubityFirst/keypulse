@@ -1,7 +1,8 @@
-// Full-size keyboards keyed by KeyboardEvent.code. Units are key widths (1u).
+// Keyboards keyed by KeyboardEvent.code. Units are key widths (1u).
 //
 // The app records physical keys, so a layout only changes how the board is drawn: its shape
-// (ANSI or ISO, joined or split) and the labels printed on the keys (QWERTY, Dvorak, …).
+// (ANSI or ISO, joined or split), its size (full-size or tenkeyless) and the labels printed on the
+// keys (QWERTY, Dvorak, …).
 
 export interface KeyCap {
 	code: string;
@@ -296,18 +297,30 @@ export const SHAPES = {
 	iso_split: "Split ISO",
 } as const;
 
+/** Tenkeyless drops the numpad cluster; every other key stays where it is. */
+export const SIZES = {
+	full: "Full-size",
+	tkl: "Tenkeyless (no numpad)",
+} as const;
+
 export type Legend = keyof typeof LEGENDS;
 export type Shape = keyof typeof SHAPES;
+export type Size = keyof typeof SIZES;
 export interface KeyboardLayout {
 	shape: Shape;
+	size: Size;
 	legend: Legend;
 }
-export const DEFAULT_LAYOUT: KeyboardLayout = { shape: "ansi", legend: "qwerty" };
+export const DEFAULT_LAYOUT: KeyboardLayout = { shape: "ansi", size: "full", legend: "qwerty" };
 
 export const isShape = (v: unknown): v is Shape =>
 	typeof v === "string" && Object.hasOwn(SHAPES, v);
+export const isSize = (v: unknown): v is Size => typeof v === "string" && Object.hasOwn(SIZES, v);
 export const isLegend = (v: unknown): v is Legend =>
 	typeof v === "string" && Object.hasOwn(LEGENDS, v);
+
+/** The numpad cluster, which a tenkeyless board leaves out. */
+export const isNumpad = (code: string) => code === "NumLock" || code.startsWith("Numpad");
 
 export interface Board {
 	caps: readonly KeyCap[];
@@ -319,17 +332,21 @@ const boards = new Map<string, Board>();
 
 /** The keys to draw for a layout. Cached; callers must not mutate the result. */
 export function board(layout: KeyboardLayout = DEFAULT_LAYOUT): Board {
-	const id = `${layout.shape}/${layout.legend}`;
+	const id = `${layout.shape}/${layout.size}/${layout.legend}`;
 	const hit = boards.get(id);
 	if (hit) return hit;
 	const iso = layout.shape.startsWith("iso");
 	const isSplit = layout.shape.endsWith("_split");
 	const labels: Labels = LEGENDS[layout.legend].labels;
-	let caps = build(iso).map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
+	const tkl = layout.size === "tkl";
+	let caps = build(iso)
+		.filter((c) => !(tkl && isNumpad(c.code)))
+		.map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
 	if (isSplit) caps = split(caps);
 	const b: Board = {
 		caps,
-		width: PAD + 4 + (isSplit ? SPLIT_GAP : 0),
+		// TKL ends after the navigation cluster (three keys wide); full-size after the 4u numpad.
+		width: (tkl ? NAV + 3 : PAD + 4) + (isSplit ? SPLIT_GAP : 0),
 		height: 6.25,
 	};
 	boards.set(id, b);

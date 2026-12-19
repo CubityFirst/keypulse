@@ -4,10 +4,12 @@ import {
 	DEFAULT_LAYOUT,
 	LEGENDS,
 	SHAPES,
+	SIZES,
 	type KeyCap,
 	type KeyboardLayout,
 	type Legend,
 	type Shape,
+	type Size,
 	board,
 } from "./keyboard.ts";
 import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
@@ -421,7 +423,9 @@ function heatControls(publicPage: boolean): Raw {
 function keyTable(counts: Map<string, number>, layout?: KeyboardLayout): Raw {
 	const rows = [...counts.entries()].sort((a, b) => b[1] - a[1]);
 	if (!rows.length) return html``;
-	const label = new Map(board(layout).caps.map((k) => [k.code, k.label || k.code]));
+	// Labels from the full-size board, so numpad counts still read as keys on a TKL layout.
+	const fullBoard = board({ ...(layout ?? DEFAULT_LAYOUT), size: "full" });
+	const label = new Map(fullBoard.caps.map((k) => [k.code, k.label || k.code]));
 	return html`<details class="table-view">
 		<summary>Show as table</summary>
 		<div class="table-scroll">
@@ -990,6 +994,20 @@ function profilePanel(
 						</select></label
 					>
 					<label class="field"
+						><span class="muted">Size</span>
+						<select name="keyboard_size">
+							${Object.entries(SIZES).map(
+								([value, label]) =>
+									html`<option
+										value="${value}"
+										${profile.layout.size === value ? raw("selected") : ""}
+									>
+										${label}
+									</option>`,
+							)}
+						</select></label
+					>
+					<label class="field"
 						><span class="muted">Key labels</span>
 						<select name="keyboard_legend">
 							${Object.entries(LEGENDS).map(
@@ -1005,17 +1023,24 @@ function profilePanel(
 					>
 				</div>
 				<div class="kb-preview" data-kb-preview data-legends="${JSON.stringify(legendLabels())}">
-					${Object.keys(SHAPES).map(
-						(shape) =>
-							html`<div
-								data-shape="${shape}"
-								${shape === profile.layout.shape ? "" : raw("hidden")}
-							>
-								${keyboardSvg(new Map(), {
-									decorative: true,
-									layout: { shape: shape as Shape, legend: profile.layout.legend },
-								})}
-							</div>`,
+					${(Object.keys(SHAPES) as Shape[]).flatMap((shape) =>
+						(Object.keys(SIZES) as Size[]).map(
+							(size) =>
+								html`<div
+									data-shape="${shape}"
+									data-size="${size}"
+									${
+										shape === profile.layout.shape && size === profile.layout.size
+											? ""
+											: raw("hidden")
+									}
+								>
+									${keyboardSvg(new Map(), {
+										decorative: true,
+										layout: { shape, size, legend: profile.layout.legend },
+									})}
+								</div>`,
+						),
 					)}
 				</div>
 				<span class="hint"
@@ -1042,7 +1067,7 @@ function legendLabels(): Record<string, Record<string, Record<string, string>>> 
 		// Some codes differ by shape: Backslash is "\" on ANSI but "#" on ISO.
 		for (const shape of ["ansi", "iso"] as const)
 			out[legend][shape] = Object.fromEntries(
-				board({ shape, legend }).caps.map((cap) => [cap.code, cap.label]),
+				board({ shape, size: "full", legend }).caps.map((cap) => [cap.code, cap.label]),
 			);
 	}
 	return out;
