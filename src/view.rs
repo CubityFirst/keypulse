@@ -881,7 +881,7 @@ fn settings(s: &State, m: &Mono, solid: bool) -> El {
     col().key("settings").w(800.0).child(panel)
 }
 
-/// Where counts go, who they belong to, and how often they're pushed.
+/// Where counts go, who they belong to, how often they're pushed, and Privacy Mode.
 fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
     let token_hint = if s.has_token {
         "Saved — leave blank to keep it"
@@ -902,9 +902,19 @@ fn account_tab(s: &State, m: &Mono, solid: bool) -> El {
     let mut tab = panel("settings/account", "Account")
         .gap(12.0)
         .child(row().w_full().gap(16.0).items_center().child(signed_in_as(s, m, solid).grow(1.0)).child(account_button))
+        // Privacy Mode beside the device name, under the line it blurs (a row of its own would push
+        // the message line out of the panel with Advanced setup open). There signed out too, so it
+        // can be on before a name ever shows.
         .child(
-            field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, |s: &mut State| commit_account(s, true))
-                .w(320.0),
+            row()
+                .w_full()
+                .gap(32.0)
+                .items_end()
+                .child(
+                    field("settings/device", "Device name", &s.device_name, "This computer", false, m, |s: &mut State| &mut s.device_name, |s: &mut State| commit_account(s, true))
+                        .w(320.0),
+                )
+                .child(privacy_row(s, m).grow(1.0).min_w(0.0)),
         )
         .child(advanced_setup_toggle(s.advanced_setup, m));
     if s.advanced_setup {
@@ -989,7 +999,6 @@ fn general_tab(s: &State, m: &Mono) -> El {
         .child(install_row(s, m))
         .child(advanced_row(s, m))
         .child(apps_row(s, m))
-        .child(privacy_row(s, m))
         .child(el().grow(1.0))
         .child(update_row(s, m))
 }
@@ -1350,7 +1359,6 @@ fn privacy_row(s: &State, m: &Mono) -> El {
     let on = s.config.privacy_mode;
     row()
         .key("settings/privacy")
-        .w_full()
         .gap(12.0)
         .items_center()
         .child(switch("settings/privacy/switch", "Privacy mode", on, m, |s: &mut State| {
@@ -1363,7 +1371,7 @@ fn privacy_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Privacy mode").font(LABEL).color(m.text))
                 .child(
-                    text("Blurs your name and email until you point at them, for screenshots and streams.")
+                    text("Blurs your name and email until you point at them, for streams.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -2425,9 +2433,10 @@ mod tests {
         let mut rt = runtime();
         rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
-        let (_, privacy) = rt.find("settings/privacy").unwrap();
+        assert!(rt.find("settings/privacy").is_none(), "Privacy Mode is on the Account tab");
+        let (_, apps) = rt.find("settings/apps").unwrap();
         let (_, update) = rt.find("settings/update").expect("the update line shows");
-        assert!(update > privacy && update < crate::WINDOW_SIZE.1, "below the switches, inside the window");
+        assert!(update > apps && update < crate::WINDOW_SIZE.1, "below the switches, inside the window");
         assert!(rt.find("settings/update/button").is_none(), "no updater runs in tests, so no button");
     }
 
@@ -2459,7 +2468,7 @@ mod tests {
         let mut rt = runtime();
         rt.state.has_token = true;
         rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
-        rt.state.open_settings(SettingsTab::General);
+        rt.state.open_settings(SettingsTab::Account);
         rt.frame(0.0);
         assert!(rt.find("account/veil").is_none(), "off by default");
         press(&mut rt, "settings/privacy/switch");
@@ -2513,6 +2522,45 @@ mod tests {
         rt.frame(1.0 / 60.0);
         rt.frame(1.0);
         assert_eq!(veil_opacity(&rt, "settings/signed-in/veil"), 1.0, "and moving away hides it again");
+    }
+
+    #[test]
+    fn privacy_mode_sits_on_the_account_tab_and_fits() {
+        // Signed out too, so it can be on before a name ever shows.
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Account);
+        rt.frame(0.0);
+        press(&mut rt, "settings/privacy/switch");
+        assert!(rt.state.config.privacy_mode);
+
+        // Beside the device name, its switch level with the input; open, with the push cadence
+        // too, every row still fits in the panel without overlapping the next.
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.account = Some(Account { name: Some("Ada Lovelace".into()), email: Some("ada@example.com".into()), ..Account::default() });
+        rt.state.open_settings(SettingsTab::Account);
+        rt.state.advanced_setup = true;
+        rt.frame(0.0);
+        let rect = |key: &str| {
+            let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+            e.unwrap_or_else(|| panic!("{key} missing")).rect
+        };
+        let (device, privacy) = (rect("settings/device"), rect("settings/privacy"));
+        assert!(privacy[0] >= device[0] + device[2], "beside the device name");
+        assert!(privacy[1] >= device[1] && privacy[1] + privacy[3] <= device[1] + device[3] + 0.5, "within its row");
+        let (_, input) = rt.find("settings/device/input").unwrap();
+        let (_, switch) = rt.find("settings/privacy/switch").unwrap();
+        assert!((input - switch).abs() < 4.0, "the switch lines up with the input: {switch} vs {input}");
+        let panel = rect("settings/account");
+        let rows = ["settings/signed-in", "settings/device", "settings/advanced-setup/toggle", "settings/advanced-setup", "settings/message"];
+        let mut above = panel[1];
+        for key in rows {
+            let [_, y, _, h] = rect(key);
+            assert!(y >= above - 0.5, "{key} overlaps the row above it");
+            above = y + h;
+        }
+        assert!(above <= panel[1] + panel[3] + 0.5, "the message line fits in the panel: {above} > {}", panel[1] + panel[3]);
+        assert!(privacy[0] + privacy[2] <= panel[0] + panel[2] + 0.5, "and fits across");
     }
 
     /// How opaque a Privacy Mode veil is drawn; it panics if the veil isn't there at all.
