@@ -796,7 +796,7 @@ fn update_row(s: &State, m: &Mono) -> El {
             s.settings_message = None; // So the update's progress shows.
             match action {
                 update::Action::Check => s.updater.check(),
-                update::Action::Restart => s.updater.restart(tx),
+                update::Action::Restart => s.updater.restart(s.placement, tx),
             }
         }));
     }

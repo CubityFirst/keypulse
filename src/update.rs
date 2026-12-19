@@ -50,6 +50,9 @@ pub struct Updater {
     /// Checks and installs asked for from the button, until the updater answers them.
     #[cfg(windows)]
     pending: Vec<rune_update::service::Ticket>,
+    /// Where the window was when Restart to update was pressed, saved for the new version.
+    #[cfg(windows)]
+    placement: Option<rune::WindowPlacement>,
 }
 
 /// Runs Rune's `--apply-update` helper and exits, when this launch is one. Must come before
@@ -173,6 +176,10 @@ impl Updater {
         }
         self.pending = waiting;
         if service.take_handoff_quit() {
+            // Rune's helper starts the new version once this one has exited.
+            if let Some(placement) = &self.placement {
+                crate::store::Store::open(false).save_window(placement);
+            }
             tx.quit();
         }
     }
@@ -185,10 +192,12 @@ impl Updater {
         self.pending.push(ticket);
     }
 
-    /// Quits into the downloaded update, from the button.
-    pub fn restart(&mut self, tx: &mut Tx) {
+    /// Quits into the downloaded update, from the button. The new version opens its window where
+    /// `placement` says this one is.
+    pub fn restart(&mut self, placement: Option<rune::WindowPlacement>, tx: &mut Tx) {
         let Some(service) = &mut self.service else { return };
         self.restart_error = None;
+        self.placement = placement;
         let ticket = service.install();
         self.pending.push(ticket);
         self.poll(tx);
@@ -235,7 +244,7 @@ impl Updater {
 impl Updater {
     pub fn poll(&mut self, _: &mut Tx) {}
     pub fn check(&mut self) {}
-    pub fn restart(&mut self, _: &mut Tx) {}
+    pub fn restart(&mut self, _: Option<rune::WindowPlacement>, _: &mut Tx) {}
     pub fn quitting(&mut self) {}
     pub fn status(&self) -> Option<Status> {
         None

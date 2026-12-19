@@ -113,6 +113,29 @@ pub struct Saved {
     pub rejected: Vec<Batch>,
 }
 
+/// `rune::WindowPlacement` as saved in `window.json`: the frame in physical desktop pixels.
+#[derive(Serialize, Deserialize)]
+struct WindowSpot {
+    position: (i32, i32),
+    content_size: (u32, u32),
+    scale: f64,
+    maximized: bool,
+    /// While maximized, the frame restoring it returns to.
+    restore: Option<((i32, i32), (u32, u32))>,
+}
+
+impl From<&rune::WindowPlacement> for WindowSpot {
+    fn from(p: &rune::WindowPlacement) -> Self {
+        Self { position: p.position, content_size: p.content_size, scale: p.scale, maximized: p.maximized, restore: p.restore }
+    }
+}
+
+impl From<WindowSpot> for rune::WindowPlacement {
+    fn from(s: WindowSpot) -> Self {
+        Self { position: s.position, content_size: s.content_size, scale: s.scale, maximized: s.maximized, restore: s.restore, ..Self::default() }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     dir: Option<PathBuf>,
@@ -193,6 +216,24 @@ impl Store {
 
     pub fn save_days(&self, days: &DaysSaved) {
         self.write_with("days.json", days, false);
+    }
+
+    /// Where the window was when Restart to update was pressed, so the new version opens there.
+    /// Read once: the file goes as soon as it's taken, so later launches open where they would.
+    pub fn take_window(&self) -> Option<rune::WindowPlacement> {
+        let spot: WindowSpot = self.read("window.json")?;
+        self.clear_window();
+        Some(spot.into())
+    }
+
+    pub fn save_window(&self, placement: &rune::WindowPlacement) {
+        self.write("window.json", &WindowSpot::from(placement));
+    }
+
+    pub fn clear_window(&self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join("window.json"));
+        }
     }
 
     pub fn load_account(&self) -> Option<Account> {
@@ -339,6 +380,26 @@ mod tests {
         std::fs::write(dir.join("state.json"), b"{not json").unwrap();
         assert_eq!(store.load_saved().batch_started_at, 0);
         assert!(dir.join("state.json.bad").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn window_spot_is_taken_once() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let placement = rune::WindowPlacement {
+            position: (-1500, 40),
+            content_size: (1650, 690),
+            scale: 1.5,
+            maximized: true,
+            restore: Some(((-1400, 80), (1650, 690))),
+            ..rune::WindowPlacement::default()
+        };
+        store.save_window(&placement);
+        let back = store.take_window().unwrap();
+        assert_eq!((back.position, back.content_size, back.scale), (placement.position, placement.content_size, placement.scale));
+        assert_eq!((back.maximized, back.restore), (true, placement.restore));
+        assert!(store.take_window().is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
