@@ -218,20 +218,22 @@ impl Tally {
     }
 }
 
-/// Keypresses per foreground window handle while app tracking is on, until the sync thread
-/// drains them and resolves each window to an app name. The hook thread holds the lock only
-/// to bump one entry, and the sync thread only to swap the map out.
+/// Keypresses per foreground window handle and key while app tracking is on, until the sync
+/// thread drains them and resolves each window to an app name. The hook thread holds the lock
+/// only to bump one entry, and the sync thread only to swap the map out.
 #[derive(Default)]
-pub struct WindowCounts(Mutex<HashMap<usize, u64>>);
+pub struct WindowCounts(Mutex<HashMap<(usize, Option<usize>), u64>>);
 
 impl WindowCounts {
-    pub fn add(&self, window: usize) {
+    /// One press of `key` (an index into [`crate::keyboard::KEYS`], `None` for keys it doesn't
+    /// draw) in `window`.
+    pub fn add(&self, window: usize, key: Option<usize>) {
         if let Ok(mut map) = self.0.lock() {
-            *map.entry(window).or_default() += 1;
+            *map.entry((window, key)).or_default() += 1;
         }
     }
 
-    pub fn drain(&self) -> HashMap<usize, u64> {
+    pub fn drain(&self) -> HashMap<(usize, Option<usize>), u64> {
         self.0.lock().map(|mut map| std::mem::take(&mut *map)).unwrap_or_default()
     }
 }

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{
-    Color, Curve, Cx, El, Easing, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, icon, oklch,
-    oklcha, row, text, text_input,
+    Color, Curve, Cx, El, Easing, Icon, IntoPressHandler, Live, LoginItemStatus, Pixels, ScrollSpec, Side, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx,
+    col, el, icon, oklch, oklcha, row, text, text_input,
 };
 
 use crate::State;
@@ -167,7 +167,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         content.child(header(s, &m)).child(body).child(footer(s, &m, cx.system_reduced_transparency()))
     };
-    col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content)
+    let root = col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content);
+    match &s.app_menu {
+        // Over everything else, so nothing clips it.
+        Some(menu) if s.page == Page::Keys && s.setup.is_none() && !s.settings_open && shows_app_picker(s) => root.child(app_menu(s, menu, &m)),
+        _ => root,
+    }
 }
 
 fn header(s: &State, m: &Mono) -> El {
@@ -268,9 +273,21 @@ fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
 }
 
 /// The Keys page: the keyboard and mouse shaded by use over the picked range of days, and the
-/// range picker centred under them. A custom date that isn't a real date shades nothing.
+/// range picker centred under them. A custom date that isn't a real date shades nothing. With
+/// app tracking, the keyboard can show one app's keys instead; clicks aren't kept per app, so
+/// the mouse still shows every app's.
 fn keys_page(s: &State, m: &Mono) -> El {
-    let used = picked_span(s).map(|span| s.days.tally(span)).unwrap_or_default();
+    let span = picked_span(s);
+    let used = span.map(|span| s.days.tally(span)).unwrap_or_default();
+    let app = key_app(s);
+    let keys = match app {
+        Some(app) => span.map(|span| s.days.app_tally(app, span)).unwrap_or_default(),
+        None => used.clone(),
+    };
+    let mut bar = range_bar(s, m);
+    if shows_app_picker(s) {
+        bar = bar.child(app_picker(s, m));
+    }
     col()
         .key("keys-page")
         .gap(18.0)
@@ -280,10 +297,207 @@ fn keys_page(s: &State, m: &Mono) -> El {
                 .key("devices")
                 .gap(DEVICES_GAP)
                 .items_center()
-                .child(keyboard(s, &used, m))
-                .child(mouse(s, &used, m)),
+                .child(keyboard(s, &keys, m))
+                .child(mouse(s, &used, if app.is_some() { "MOUSE · ALL APPS" } else { "MOUSE" }, m)),
         )
-        .child(range_bar(s, m))
+        .child(bar)
+}
+
+/// The "All apps" entry in the app picker. Program names can't contain a colon.
+const ALL_APPS: &str = ":all";
+
+/// Whether the Keys page offers to show one app's keys: while app tracking is on, or once some
+/// were kept.
+fn shows_app_picker(s: &State) -> bool {
+    s.config.track_apps || s.days.has_app_keys()
+}
+
+/// The app the keyboard shows, or `None` for every app.
+fn key_app(s: &State) -> Option<&str> {
+    s.key_app.as_deref().filter(|_| shows_app_picker(s))
+}
+
+/// Picks which app's keys the keyboard shows. Pressing it opens [`app_menu`].
+fn app_picker(s: &State, m: &Mono) -> El {
+    let label = key_app(s).map_or_else(|| "All apps".to_owned(), app_label);
+    row()
+        .key("keys/app")
+        .role("button")
+        .label(format!("App: {label}"))
+        .expanded(s.app_menu.is_some())
+        .focusable(true)
+        .h(26.0)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(4.0)
+        .items_center()
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .hover_fill(m.key_hover)
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if s.app_menu.take().is_none() {
+                s.app_menu = Some(AppMenu::default());
+                tx.focus("keys/app/search", false);
+            }
+        })
+        .child(text(label).font(LABEL).color(m.text).max_w(180.0).truncate())
+        .child(icon(&CHEVRON_DOWN, 14.0).color(m.dim))
+}
+
+/// The open app picker: a search box over the apps to pick from.
+#[derive(Clone, Default)]
+pub struct AppMenu {
+    /// What's typed in the search box.
+    pub search: TextEdit,
+    /// The option the arrow keys moved to (an app, or [`ALL_APPS`]); while unset or searched
+    /// away, the picked app, else the first option.
+    pub active: Option<String>,
+}
+
+/// The app picker's list stops growing at this height and scrolls.
+const APP_MENU_LIST_H: f32 = 270.0;
+const APP_MENU_ROW_H: f32 = 26.0;
+
+/// What the app picker offers for `search`: "All apps" (unless searched away), then every app
+/// with keys over the picked range, busiest first, with the picked app last even when it has
+/// none there. Each is its id, its name and its keys over the range.
+fn app_options(s: &State, search: &str) -> Vec<(String, String, u64)> {
+    let search = search.trim().to_lowercase();
+    let matches = |id: &str, label: &str| search.is_empty() || label.to_lowercase().contains(&search) || id.contains(&search);
+    let mut options = Vec::new();
+    if matches("", "all apps") {
+        options.push((ALL_APPS.to_owned(), "All apps".to_owned(), 0));
+    }
+    let mut apps = picked_span(s).map(|span| s.days.apps_with_keys(span)).unwrap_or_default();
+    if let Some(picked) = key_app(s)
+        && !apps.iter().any(|(app, _)| app == picked)
+    {
+        apps.push((picked.to_owned(), 0));
+    }
+    for (app, n) in apps {
+        let label = app_label(&app);
+        if matches(&app, &label) {
+            options.push((app, label, n));
+        }
+    }
+    options
+}
+
+/// Which of `options` the arrow keys are on.
+fn active_option(s: &State, menu: &AppMenu, options: &[(String, String, u64)]) -> usize {
+    let at = |id: &str| options.iter().position(|(option, _, _)| option == id);
+    menu.active.as_deref().and_then(at).or_else(|| at(key_app(s).unwrap_or(ALL_APPS))).unwrap_or(0)
+}
+
+/// Shows `id`'s keys (or every app's for [`ALL_APPS`]) and closes the picker.
+fn pick_app(s: &mut State, id: &str) {
+    s.key_app = (id != ALL_APPS).then(|| id.to_owned());
+    s.app_menu = None;
+}
+
+/// The app picker, open over the Keys page above its button: a search box, and the apps that
+/// match it. Up and Down move through them, Enter picks one, and Escape or a press outside
+/// closes it.
+fn app_menu(s: &State, menu: &AppMenu, m: &Mono) -> El {
+    let options = app_options(s, &menu.search.text);
+    let active = active_option(s, menu, &options);
+    let picked = key_app(s).unwrap_or(ALL_APPS);
+    let search = text_input(&menu.search, BODY)
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key("keys/app/search")
+        .label("Search apps")
+        .placeholder("Search apps", m.label)
+        .color(m.text)
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(m.bg)
+        .border(1.0, m.edge)
+        .on_edit(|s: &mut State| &mut s.app_menu.get_or_insert_default().search);
+    let mut list = col()
+        .key("keys/app/list")
+        .role("listbox")
+        .label("Apps")
+        .w_full()
+        .max_h(APP_MENU_LIST_H)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .gap(1.0);
+    // Searched away, or nothing but "All apps" to offer yet.
+    let hint = match options.len() {
+        0 => Some("No apps match."),
+        1 if menu.search.text.trim().is_empty() => Some("Apps show up here as you type in them."),
+        _ => None,
+    };
+    for (i, (id, label, n)) in options.into_iter().enumerate() {
+        let on = id == picked;
+        let mut option = row()
+            .key(format!("keys/app/option/{i}"))
+            .role("option")
+            .label(label.clone())
+            .checked(on)
+            .w_full()
+            .h(APP_MENU_ROW_H)
+            .pl(8.0)
+            .pr(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(5.0)
+            .hover_fill(m.key_hover)
+            .child(if on { icon(&CHECK, 14.0).color(m.text) } else { el().size(14.0, 14.0) })
+            .child(text(label).font(LABEL).color(if on { m.text } else { m.dim }).grow(1.0).truncate());
+        if n > 0 {
+            option = option.child(text(group(n)).font(SMALL.mono()).color(m.label));
+        }
+        if i == active {
+            option = option.fill(m.key_hover);
+        }
+        list = list.child(option.on_press(move |s: &mut State| pick_app(s, &id)));
+    }
+    if let Some(hint) = hint {
+        list = list.child(text(hint).key("keys/app/hint").font(BODY).color(m.dim).px(10.0).py(6.0));
+    }
+    col()
+        .key("keys/app/menu")
+        .role("dialog")
+        .label("Show the keys of")
+        .w(300.0)
+        .padding(6.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .shadow(8.0, 28.0, oklcha(0.0, 0.0, 0.0, if m.dark { 0.5 } else { 0.16 }))
+        .anchored("keys/app", Side::Top, rune::Align::Start, 6.0)
+        .modal(true, |s: &mut State| s.app_menu = None)
+        .focus_return("keys/app")
+        .on_key_preview(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let Some(menu) = &s.app_menu else { return false };
+            let options = app_options(s, &menu.search.text);
+            let active = active_option(s, menu, &options);
+            let to = match ev.key {
+                rune::Key::Down => (active + 1).min(options.len().saturating_sub(1)),
+                rune::Key::Up => active.saturating_sub(1),
+                rune::Key::Enter => {
+                    if let Some((id, _, _)) = options.get(active) {
+                        let id = id.clone();
+                        pick_app(s, &id);
+                    }
+                    return true;
+                }
+                _ => return false,
+            };
+            if let Some((id, _, _)) = options.get(to) {
+                let id = id.clone();
+                s.app_menu.get_or_insert_default().active = Some(id);
+                tx.scroll_into_view(format!("keys/app/option/{to}"));
+            }
+            true
+        })
+        .child(search)
+        .child(list)
 }
 
 /// The picked range's first and last day (`None`: all time), or `Err` while a custom date
@@ -334,15 +548,17 @@ fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
     board
 }
 
-fn mouse(s: &State, used: &Tally, m: &Mono) -> El {
+fn mouse(s: &State, used: &Tally, caption: &'static str, m: &Mono) -> El {
     let glow = |b: MouseButton| &s.shared.glows[glow_for_button(b)];
     let u = &used.mouse;
     // The buttons share a scale of their own: clicks are far fewer than keypresses.
     let counts = [u.left, u.right, u.middle, u.back, u.forward];
     let levels = heat_levels(&counts);
     let heat = |b: MouseButton, name: &str| (levels[b as usize], format!("{name}: {}", presses(counts[b as usize], "click", "clicks")));
+    // As wide as the mouse whatever the caption says, so the keyboard stays put as it changes.
     col()
         .key("mouse-panel")
+        .w(MOUSE_W)
         .gap(12.0)
         .items_center()
         .child(
@@ -370,7 +586,7 @@ fn mouse(s: &State, used: &Tally, m: &Mono) -> El {
                         .child(glow_layer((16.0, 38.0), 8.0, "", &s.shared.glows[GLOW_WHEEL], m.glow_text, m)),
                 ),
         )
-        .child(text("MOUSE").font(SMALL).color(m.dim))
+        .child(text(caption).font(SMALL).color(m.dim))
 }
 
 /// Picks the days the keyboard heatmap covers.
@@ -934,6 +1150,9 @@ fn clear(s: &mut State, danger: Danger) {
             s.send(Command::ClearAppHistory);
             s.days.apps_past = Arc::default();
             s.days.apps_current = Default::default();
+            s.days.app_keys_past = Arc::default();
+            s.days.app_keys_current = Default::default();
+            s.key_app = None;
         }
     }
     s.settings_message = Some(danger.done().into());
@@ -1126,7 +1345,7 @@ fn apps_row(s: &State, m: &Mono) -> El {
                 .shrink()
                 .child(text("Track which apps you type in").font(LABEL).color(m.text))
                 .child(
-                    text("Counts the keys you press in each app (code.exe) for the Apps page, and uploads them. Only you see them on the site.")
+                    text("Counts the keys you press in each app (code.exe) and uploads how many; only you see them. Which keys stays here.")
                         .font(SMALL)
                         .color(m.dim)
                         .truncate(),
@@ -1239,8 +1458,9 @@ fn apps_page(s: &State, m: &Mono) -> El {
             .child(text("App tracking is off").font(STAT).color(m.text))
             .child(
                 text(
-                    "Turn it on to see which programs you type in most. keypulse counts the keys you press in each app, by \
-                     program name, never which keys. The counts also upload, and only you can see them on the site.",
+                    "Turn it on to see which programs you type in most, and each one's keys on the Keys page. keypulse counts \
+                     the keys you press in each app, by program name. How many uploads, and only you can see it on the site; \
+                     which keys stays on this computer.",
                 )
                 .font(BODY)
                 .color(m.dim)
@@ -1769,6 +1989,12 @@ static CHEVRON_RIGHT: Icon = Icon {
     body: r#"<path d="M9 18l6-6-6-6" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static CHECK: Icon = Icon {
+    name: "keypulse-check",
+    view: 24.0,
+    body: r#"<path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 static CHEVRON_DOWN: Icon = Icon {
     name: "keypulse-chevron-down",
     view: 24.0,
@@ -1833,6 +2059,23 @@ pub fn scene_lit(s: &mut State) {
     s.range = Range::Week;
 }
 
+pub fn scene_keys_app(s: &mut State) {
+    scene_lit(s);
+    s.config.track_apps = true;
+    s.key_app = Some("code.exe".into());
+}
+
+pub fn scene_keys_app_menu(s: &mut State) {
+    scene_keys_app(s);
+    s.range = Range::Month;
+    s.app_menu = Some(AppMenu::default());
+}
+
+pub fn scene_keys_app_search(s: &mut State) {
+    scene_keys_app_menu(s);
+    s.app_menu = Some(AppMenu { search: TextEdit::new("o"), active: None });
+}
+
 pub fn scene_custom_range(s: &mut State) {
     scene_lit(s);
     pick_range(s, Range::Custom);
@@ -1891,7 +2134,7 @@ pub fn scene_apps(s: &mut State) {
 
 pub fn scene_apps_off(s: &mut State) {
     scene_lit(s);
-    s.days = DaysView { apps_past: Arc::default(), apps_current: Default::default(), ..s.days.clone() };
+    s.days = DaysView { apps_past: Arc::default(), apps_current: Default::default(), app_keys_past: Arc::default(), app_keys_current: Default::default(), ..s.days.clone() };
     s.page = Page::Apps;
 }
 
@@ -2028,11 +2271,15 @@ mod tests {
         assert!(rt.find("apps/row/0").is_some());
         assert!(rt.find("apps/off").is_none());
         assert!(rt.find("apps/turn-on").is_some(), "still offers to turn it back on");
-        rt.update(|s, _| s.open_settings(SettingsTab::Danger));
+        rt.update(|s, _| {
+            s.key_app = Some("discord.exe".into());
+            s.open_settings(SettingsTab::Danger);
+        });
         rt.frame(1.0 / 60.0);
         press(&mut rt, "settings/danger/apps");
         press(&mut rt, "settings/danger/apps");
         assert!(!rt.state.days.has_apps());
+        assert_eq!(rt.state.key_app, None, "the keyboard shows every app again");
         press(&mut rt, "settings/back");
         assert!(rt.find("apps/off").is_some());
     }
@@ -2452,6 +2699,93 @@ mod tests {
         rt.frame(1.0);
         assert_eq!(picked_span(&rt.state), Err(()));
         assert!(rt.find("key/KeyE").is_some());
+    }
+
+    #[test]
+    fn keyboard_can_show_one_apps_keys() {
+        let mut rt = runtime();
+        let today = history::from_civil(2026, 12, 18);
+        rt.state.days = DaysView { app_keys_past: Arc::default(), app_keys_current: Default::default(), ..DaysView::demo(today) };
+        rt.frame(0.0);
+        assert!(rt.find("keys/app").is_none(), "no picker while app tracking is off and nothing was kept");
+
+        // Tracking on, nothing typed yet: the picker opens on its search box.
+        rt.update(|s, _| s.set_track_apps(true));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "keys/app");
+        assert!(rt.find("keys/app/menu").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("keys/app/search"));
+        assert!(rt.find("keys/app/option/0").is_some(), "All apps");
+        assert!(rt.find("keys/app/option/1").is_none());
+        assert!(rt.find("keys/app/hint").is_some(), "says apps will show up");
+        key(&mut rt, rune::Key::Escape);
+        assert!(rt.state.app_menu.is_none(), "Escape closes it");
+
+        // Keys typed in two apps: listed busiest first, and searchable.
+        let mut keys = history::AppKeys::new();
+        keys.entry("code.exe".into()).or_default().insert("Enter".into(), 40);
+        keys.entry("discord.exe".into()).or_default().insert("Space".into(), 90);
+        rt.update(move |s, _| s.days.app_keys_current = keys);
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "keys/app");
+        let ids = |rt: &Runtime<State>| {
+            let menu = rt.state.app_menu.as_ref().expect("open");
+            app_options(&rt.state, &menu.search.text).into_iter().map(|(id, _, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&rt), [ALL_APPS, "discord.exe", "code.exe"]);
+        key(&mut rt, rune::Key::Text("vs co".into()));
+        assert_eq!(rt.state.app_menu.as_ref().unwrap().search.text, "vs co");
+        assert_eq!(ids(&rt), ["code.exe"], "by name, not just program");
+        key(&mut rt, rune::Key::Enter);
+        assert!(rt.state.app_menu.is_none());
+        assert_eq!(rt.state.key_app.as_deref(), Some("code.exe"));
+        let shown = picked_span(&rt.state).unwrap();
+        assert_eq!(rt.state.days.app_tally("code.exe", shown).keys_total, 40);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("App: VS Code"), "the button names the app");
+        assert!(tree.contains("MOUSE · ALL APPS"), "clicks aren't kept per app");
+
+        // The arrows start from the picked app; nothing matching says so.
+        press(&mut rt, "keys/app");
+        key(&mut rt, rune::Key::Down);
+        key(&mut rt, rune::Key::Up);
+        assert_eq!(rt.state.app_menu.as_ref().unwrap().active.as_deref(), Some("discord.exe"));
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.key_app.as_deref(), Some("discord.exe"));
+        press(&mut rt, "keys/app");
+        key(&mut rt, rune::Key::Text("zzz".into()));
+        assert!(rt.find("keys/app/hint").is_some(), "no apps match");
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.key_app.as_deref(), Some("discord.exe"), "Enter with nothing listed picks nothing");
+
+        // A press outside closes it without picking; pressing an option picks it.
+        let (x, y) = rt.find("key/KeyA").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.app_menu.is_none());
+        assert_eq!(rt.state.key_app.as_deref(), Some("discord.exe"));
+        press(&mut rt, "keys/app");
+        press(&mut rt, "keys/app/option/0");
+        assert_eq!(rt.state.key_app, None, "All apps");
+        assert!(!rt.accessibility_json().to_string().contains("ALL APPS"));
+
+        // On a day an app didn't type in, it stays picked and listed, with nothing shaded.
+        rt.update(|s, _| s.key_app = Some("code.exe".into()));
+        press(&mut rt, "range/yesterday");
+        assert!(rt.state.days.app_tally("code.exe", picked_span(&rt.state).unwrap()).keys.is_empty());
+        press(&mut rt, "keys/app");
+        assert_eq!(ids(&rt), [ALL_APPS, "code.exe"]);
+        key(&mut rt, rune::Key::Escape);
+
+        // With tracking off, what was kept can still be shown; once cleared, the picker goes.
+        rt.update(|s, _| s.set_track_apps(false));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(key_app(&rt.state), Some("code.exe"));
+        rt.update(|s, _| s.days.app_keys_current.clear());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("keys/app").is_none());
+        assert_eq!(key_app(&rt.state), None, "the whole keyboard again");
     }
 
     #[test]

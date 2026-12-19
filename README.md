@@ -18,7 +18,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when you **Quit** from the tray. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
-- **App tracking** (opt-in): keypresses per program (`code.exe`, …), on the **Apps** page over any range of days, and shown only to you on the site.
+- **App tracking** (opt-in): keypresses per program (`code.exe`, …), on the **Apps** page over any range of days, and shown only to you on the site. The **Keys** page can also shade the keyboard for one app; which keys you press in each app stays on this computer.
 
 Closing the window keeps keypulse running in the tray; choose **Quit** from the tray menu to stop it.
 
@@ -33,7 +33,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, custom-range, privacy, settings, settings-advanced, settings-privacy, error, words, words-off, apps, apps-off, clicks, hover, setup, setup-options; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-app-menu, keys-app-search, custom-range, privacy, settings, settings-advanced, settings-privacy, error, words, words-off, apps, apps-off, clicks, hover, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
