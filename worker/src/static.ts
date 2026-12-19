@@ -316,17 +316,18 @@ export const JS = String.raw`
 		paintHeatmaps();
 	}
 
-	// Account keyboard preview: follow the shape and key-label pickers before saving
+	// Account keyboard preview: follow the shape, size and key-label pickers before saving
 	const kbPreview = document.querySelector("[data-kb-preview]");
 	const kbForm = kbPreview && kbPreview.closest("form");
 	if (kbForm) {
 		const legends = JSON.parse(kbPreview.dataset.legends);
 		const shapeSel = kbForm.elements.keyboard_shape;
+		const sizeSel = kbForm.elements.keyboard_size;
 		const legendSel = kbForm.elements.keyboard_legend;
 		const update = () => {
 			const legend = legends[legendSel.value] || {};
 			for (const box of kbPreview.querySelectorAll("[data-shape]")) {
-				box.hidden = box.dataset.shape !== shapeSel.value;
+				box.hidden = box.dataset.shape !== shapeSel.value || box.dataset.size !== sizeSel.value;
 				const labels = legend[box.dataset.shape.startsWith("iso") ? "iso" : "ansi"] || {};
 				for (const g of box.querySelectorAll("g[data-code]")) {
 					const text = g.querySelector("text");
@@ -335,6 +336,7 @@ export const JS = String.raw`
 			}
 		};
 		shapeSel.addEventListener("change", update);
+		sizeSel.addEventListener("change", update);
 		legendSel.addEventListener("change", update);
 		update(); // the browser may restore unsaved picks on back/forward or reload
 	}

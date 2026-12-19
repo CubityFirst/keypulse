@@ -3,7 +3,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
 import { distance } from "../src/html.ts";
-import { KNOWN_CODES, LEGENDS, SHAPES, board } from "../src/keyboard.ts";
+import { KNOWN_CODES, LEGENDS, SHAPES, SIZES, board, isNumpad } from "../src/keyboard.ts";
 import { loadDashboard } from "../src/stats.ts";
 import { dashboard, keyboardSvg } from "../src/views.ts";
 
@@ -730,19 +730,27 @@ describe("public profiles", () => {
 	it("saves the keyboard layout and draws the dashboard and public heatmap with it", async () => {
 		const u = await makeUser("pub-kb", { handle: "kb_user", visibility: "heatmap" });
 		const layout = () =>
-			env.DB.prepare("SELECT keyboard_shape, keyboard_legend FROM users WHERE sub = ?")
+			env.DB.prepare(
+				"SELECT keyboard_shape, keyboard_size, keyboard_legend FROM users WHERE sub = ?",
+			)
 				.bind("pub-kb")
 				.first();
-		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "qwerty" });
+		const saved = (shape: string, size: string, legend: string) => ({
+			keyboard_shape: shape,
+			keyboard_size: size,
+			keyboard_legend: legend,
+		});
+		expect(await layout()).toEqual(saved("ansi", "full", "qwerty"));
 
 		let res = await u.save({
 			handle: "kb_user",
 			visibility: "heatmap",
 			keyboard_shape: "iso_split",
+			keyboard_size: "tkl",
 			keyboard_legend: "dvorak",
 		});
 		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
-		expect(await layout()).toEqual({ keyboard_shape: "iso_split", keyboard_legend: "dvorak" });
+		expect(await layout()).toEqual(saved("iso_split", "tkl", "dvorak"));
 
 		// Physical KeyE is "." on Dvorak; ISO Enter is drawn as an L-shaped path; Space is split.
 		const pub = await (await view("kb_user")).text();
@@ -751,23 +759,32 @@ describe("public profiles", () => {
 		expect(pub).toMatch(/data-code="Enter"[^>]*>\s*<path class="base"/);
 		expect(pub.match(/data-code="Space"/g)).toHaveLength(2);
 		expect(pub.match(/aria-label="Space: /g)).toHaveLength(1); // the second half is aria-hidden
+		// TKL: no numpad, and the board ends after the navigation cluster.
+		expect(pub).not.toMatch(/data-code="(NumLock|Numpad)/);
+		expect(pub).toContain('data-code="PageDown"');
 
 		const dash = await exports.default.fetch(`${ORIGIN}/`, { headers: u.headers() });
 		const dashBody = await dash.text();
 		expect(dashBody).toMatch(/data-code="KeyE" tabindex="0" role="img" aria-label="\.: 30,000"/);
 		expect(dashBody).toContain('data-code="IntlBackslash"');
 		expect(dashBody.match(/data-tip="Space\|[^"]*"/g)).toHaveLength(2); // both Space halves
+		expect(dashBody).not.toMatch(/data-code="(NumLock|Numpad)/);
 
 		const account = await (
 			await exports.default.fetch(`${ORIGIN}/account`, { headers: u.headers() })
 		).text();
 		expect(account).toMatch(/<option\s+value="iso_split"\s+selected\s*>/);
 		expect(account).toMatch(/<option\s+value="dvorak"\s+selected\s*>/);
-		// The preview carries every shape (only the saved one visible) and every legend's labels,
-		// so app.js can follow the pickers before Save.
-		expect(account).toMatch(/data-shape="iso_split"\s*>/);
-		for (const shape of ["ansi", "iso", "ansi_split"])
-			expect(account).toMatch(new RegExp(`data-shape="${shape}"\\s+hidden`));
+		expect(account).toMatch(/<option\s+value="tkl"\s+selected\s*>/);
+		// The preview carries every shape and size (only the saved pair visible) and every legend's
+		// labels, so app.js can follow the pickers before Save.
+		expect(account).toMatch(/data-shape="iso_split"\s+data-size="tkl"\s*>/);
+		for (const shape of Object.keys(SHAPES))
+			for (const size of Object.keys(SIZES))
+				if (shape !== "iso_split" || size !== "tkl")
+					expect(account).toMatch(
+						new RegExp(`data-shape="${shape}"\\s+data-size="${size}"\\s+hidden`),
+					);
 		const legends = JSON.parse(
 			account
 				.match(/data-legends="([^"]*)"/)![1]
@@ -785,34 +802,40 @@ describe("public profiles", () => {
 		// Unknown values are refused without touching anything; a form without the fields keeps them.
 		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_shape: "hhkb" });
 		expect(res.headers.get("Location")).toBe("/account?profile=keyboard#profile");
+		res = await u.save({ handle: "kb_user", visibility: "counts", keyboard_size: "60" });
+		expect(res.headers.get("Location")).toBe("/account?profile=keyboard#profile");
 		expect(await settings("pub-kb")).toMatchObject({ profile_visibility: "heatmap" });
 		res = await u.save({ handle: "kb_user", visibility: "heatmap" });
 		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
-		expect(await layout()).toEqual({ keyboard_shape: "iso_split", keyboard_legend: "dvorak" });
+		expect(await layout()).toEqual(saved("iso_split", "tkl", "dvorak"));
 
 		// Going private with a bad handle still saves the layout.
 		res = await u.save({
 			handle: "!!",
 			visibility: "private",
 			keyboard_shape: "ansi",
+			keyboard_size: "full",
 			keyboard_legend: "colemak",
 		});
 		expect(res.headers.get("Location")).toBe(
 			"/account?profile=private_kept&detail=invalid#profile",
 		);
-		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
+		expect(await layout()).toEqual(saved("ansi", "full", "colemak"));
 
 		// Going private works even with a bad layout, which is then left as it was.
 		await u.save({ handle: "kb_user", visibility: "heatmap" });
 		res = await u.save({ handle: "kb_user", visibility: "private", keyboard_legend: "nope" });
 		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
 		expect(await settings("pub-kb")).toMatchObject({ profile_visibility: "private" });
-		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "colemak" });
+		expect(await layout()).toEqual(saved("ansi", "full", "colemak"));
 
 		// A field left out keeps whatever is stored now, not what the request first read.
 		res = await u.save({ handle: "kb_user", visibility: "private", keyboard_legend: "qwertz" });
 		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
-		expect(await layout()).toEqual({ keyboard_shape: "ansi", keyboard_legend: "qwertz" });
+		expect(await layout()).toEqual(saved("ansi", "full", "qwertz"));
+		res = await u.save({ handle: "kb_user", visibility: "private", keyboard_size: "tkl" });
+		expect(res.headers.get("Location")).toBe("/account?profile=saved#profile");
+		expect(await layout()).toEqual(saved("ansi", "tkl", "qwertz"));
 	});
 
 	it("shows the profile panel on /account", async () => {
@@ -1080,41 +1103,57 @@ describe("GET /v1/me and POST /v1/token/revoke", () => {
 
 describe("keyboard layouts", () => {
 	const shapes = Object.keys(SHAPES) as Array<keyof typeof SHAPES>;
+	const sizes = Object.keys(SIZES) as Array<keyof typeof SIZES>;
 	const legends = Object.keys(LEGENDS) as Array<keyof typeof LEGENDS>;
+	const NUMPAD_KEYS = 17;
 
 	it("draws every key once (Space once per half on split boards), inside the board", () => {
 		for (const shape of shapes)
-			for (const legend of legends) {
-				const b = board({ shape, legend });
-				const codes = b.caps.map((c) => c.code);
-				const iso = shape.startsWith("iso");
-				expect(codes.length).toBe((iso ? 105 : 104) + (shape.endsWith("_split") ? 1 : 0));
-				expect(new Set(codes).size).toBe(iso ? 105 : 104);
-				for (const c of codes) expect(KNOWN_CODES.has(c)).toBe(true);
-				for (const c of b.caps) {
-					expect(c.x).toBeGreaterThanOrEqual(0);
-					expect(c.x + c.w).toBeLessThanOrEqual(b.width);
-					expect(c.y + c.h).toBeLessThanOrEqual(b.height);
-				}
-				// No two keys overlap. ISO Enter is checked as its two rectangles.
-				const boxes = b.caps.flatMap((c) =>
-					c.notch
-						? [
-								{ ...c, h: 1 },
-								{ ...c, x: c.x + c.notch, y: c.y + 1, w: c.w - c.notch, h: c.h - 1 },
-							]
-						: [c],
-				);
-				for (const [i, a] of boxes.entries())
-					for (const z of boxes.slice(i + 1)) {
-						const overlap =
-							a.x < z.x + z.w - 1e-9 &&
-							z.x < a.x + a.w - 1e-9 &&
-							a.y < z.y + z.h - 1e-9 &&
-							z.y < a.y + a.h - 1e-9;
-						if (overlap) expect(`${a.code} overlaps ${z.code} in ${shape}`).toBe("");
+			for (const size of sizes)
+				for (const legend of legends) {
+					const b = board({ shape, size, legend });
+					const codes = b.caps.map((c) => c.code);
+					const iso = shape.startsWith("iso");
+					const isSplit = shape.endsWith("_split");
+					const unique = (iso ? 105 : 104) - (size === "tkl" ? NUMPAD_KEYS : 0);
+					expect(codes.length).toBe(unique + (isSplit ? 1 : 0));
+					expect(new Set(codes).size).toBe(unique);
+					expect(codes.some(isNumpad)).toBe(size === "full");
+					// TKL is the full board minus the numpad: 18.25u wide, plus the gap on split boards.
+					expect(b.width).toBe((size === "tkl" ? 18.25 : 22.5) + (isSplit ? 1 : 0));
+					for (const c of codes) expect(KNOWN_CODES.has(c)).toBe(true);
+					for (const c of b.caps) {
+						expect(c.x).toBeGreaterThanOrEqual(0);
+						expect(c.x + c.w).toBeLessThanOrEqual(b.width);
+						expect(c.y + c.h).toBeLessThanOrEqual(b.height);
 					}
-			}
+					// No two keys overlap. ISO Enter is checked as its two rectangles.
+					const boxes = b.caps.flatMap((c) =>
+						c.notch
+							? [
+									{ ...c, h: 1 },
+									{ ...c, x: c.x + c.notch, y: c.y + 1, w: c.w - c.notch, h: c.h - 1 },
+								]
+							: [c],
+					);
+					for (const [i, a] of boxes.entries())
+						for (const z of boxes.slice(i + 1)) {
+							const overlap =
+								a.x < z.x + z.w - 1e-9 &&
+								z.x < a.x + a.w - 1e-9 &&
+								a.y < z.y + z.h - 1e-9 &&
+								z.y < a.y + a.h - 1e-9;
+							if (overlap) expect(`${a.code} overlaps ${z.code} in ${shape}`).toBe("");
+						}
+				}
+	});
+
+	it("keeps every other key in place on a TKL board", () => {
+		for (const shape of shapes) {
+			const fullCaps = board({ shape, size: "full", legend: "qwerty" }).caps;
+			const tklCaps = board({ shape, size: "tkl", legend: "qwerty" }).caps;
+			expect(tklCaps).toEqual(fullCaps.filter((c) => !isNumpad(c.code)));
+		}
 	});
 
 	it("labels keys by legend and keeps physical codes", () => {
@@ -1122,7 +1161,7 @@ describe("keyboard layouts", () => {
 			legend: keyof typeof LEGENDS,
 			code: string,
 			shape: keyof typeof SHAPES = "ansi",
-		) => board({ shape, legend }).caps.find((c) => c.code === code)?.label;
+		) => board({ shape, size: "full", legend }).caps.find((c) => c.code === code)?.label;
 		expect(label("qwerty", "KeyQ")).toBe("Q");
 		expect(label("dvorak", "KeyQ")).toBe("'");
 		expect(label("dvorak", "KeyS")).toBe("O");
@@ -1138,7 +1177,9 @@ describe("keyboard layouts", () => {
 
 	it("renders ISO Enter as one closed path in every layer", () => {
 		const svg = String(
-			keyboardSvg(new Map([["Enter", 5]]), { layout: { shape: "iso", legend: "qwerty" } }),
+			keyboardSvg(new Map([["Enter", 5]]), {
+				layout: { shape: "iso", size: "full", legend: "qwerty" },
+			}),
 		);
 		const enter = /<g class="[^"]*" data-code="Enter"[\s\S]*?<\/g>/.exec(svg)?.[0] ?? "";
 		expect(enter.match(/<path class="(base|heat|rim)" d="M[^"]+Z"/g)).toHaveLength(3);
