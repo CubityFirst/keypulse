@@ -15,6 +15,7 @@ import {
 	handleToken,
 	purgeExpiredCodes,
 } from "./appconnect.ts";
+import { handleDownload } from "./download.ts";
 import { handleIngest } from "./ingest.ts";
 import { handleMe, handleRevokeSelf } from "./me.ts";
 import {
@@ -95,6 +96,9 @@ async function route(request: Request, url: URL): Promise<Response> {
 		if (!isSameOrigin(request, url)) return new Response("Forbidden", { status: 403 });
 		return handleLogout(request, url);
 	}
+
+	// --- The latest release's installer, for anyone.
+	if (pathname === "/download" && (method === "GET" || method === "HEAD")) return handleDownload();
 
 	// --- Public profiles: identical for every viewer, so resolved before any session lookup.
 	const publicMatch = PUBLIC_PATH.exec(pathname);

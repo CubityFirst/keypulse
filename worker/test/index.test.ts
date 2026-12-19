@@ -1,6 +1,6 @@
 import { applyD1Migrations } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
-import { beforeAll, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
 import { distance } from "../src/html.ts";
 import { KNOWN_CODES, LEGENDS, SHAPES, SIZES, board, isNumpad } from "../src/keyboard.ts";
@@ -318,6 +318,58 @@ describe("site", () => {
 			headers: { Origin: "https://evil.example" },
 		});
 		expect(res.status).toBe(403);
+	});
+});
+
+describe("download", () => {
+	const API = "https://api.github.com/repos/CubityFirst/keypulse/releases/latest";
+	const EXE = "https://github.com/CubityFirst/keypulse/releases/download/v0.1.4/keypulse-v0.1.4-windows-x64.exe";
+	const release = {
+		tag_name: "v0.1.4",
+		assets: [
+			{ name: "keypulse-v0.1.4-windows-x64.zip", browser_download_url: EXE.replace(".exe", ".zip") },
+			{ name: "keypulse-v0.1.4-windows-x64.exe", browser_download_url: EXE },
+			{ name: "latest.json", browser_download_url: EXE.replace(/[^/]+$/, "latest.json") },
+		],
+	};
+	afterEach(() => vi.restoreAllMocks());
+
+	const download = async (reply: () => Response | Promise<Response>) => {
+		const seen: string[] = [];
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			seen.push(input instanceof Request ? input.url : String(input));
+			return reply();
+		});
+		const res = await exports.default.fetch(`${ORIGIN}/download`, { redirect: "manual" });
+		return { res, seen };
+	};
+
+	it("links to it from the header and the landing page", async () => {
+		const page = await (await exports.default.fetch(`${ORIGIN}/`)).text();
+		expect(page).toContain('<a class="btn sm" href="/download">Download</a>');
+		expect(page).toContain('<a class="btn primary" href="/download">Download for Windows</a>');
+	});
+
+	it("redirects to the latest release's Windows exe", async () => {
+		const { res, seen } = await download(() => Response.json(release));
+		expect(seen).toEqual([API]);
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toBe(EXE);
+	});
+
+	it("falls back to the release page when GitHub fails or there's no exe", async () => {
+		const page = "https://github.com/CubityFirst/keypulse/releases/latest";
+		for (const reply of [
+			() => new Response("rate limited", { status: 403 }),
+			() => Promise.reject(new Error("network down")),
+			() => Response.json({ ...release, assets: release.assets.filter((a) => !a.name.endsWith(".exe")) }),
+			() => Response.json({ assets: [{ name: "keypulse-v9-windows-x64.exe", browser_download_url: "https://evil.example/x.exe" }] }),
+		]) {
+			const { res } = await download(reply);
+			expect(res.status).toBe(302);
+			expect(res.headers.get("Location")).toBe(page);
+			vi.restoreAllMocks();
+		}
 	});
 });
 

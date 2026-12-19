@@ -64,6 +64,7 @@ export function page(
 										${navLink("/", "Overview", nav)} ${navLink("/devices", "Devices", nav)}
 										${navLink("/account", "Account", nav)}
 									</nav>
+									<a class="btn sm" href="/download">Download</a>
 									<div class="who">
 										${avatar(session)}
 										<span>${session.user.name ?? session.user.email ?? "Signed in"}</span>
@@ -71,7 +72,8 @@ export function page(
 											<button class="btn quiet sm" type="submit">Sign out</button>
 										</form>
 									</div>`
-							: html`<nav class="nav"></nav>`
+							: html`<nav class="nav"></nav>
+									<a class="btn sm" href="/download">Download</a>`
 					}
 				</header>
 				<main>${body}</main>
@@ -125,7 +127,10 @@ export function landing(): Raw {
 				Your keystrokes and clicks, counted on your own machines and charted here. Counts only,
 				never what you type.
 			</p>
-			<a class="btn primary" href="/auth/login">Sign in with cubityfir.st</a>
+			<div class="row center">
+				<a class="btn primary" href="/download">Download for Windows</a>
+				<a class="btn" href="/auth/login">Sign in with cubityfir.st</a>
+			</div>
 		</div>
 	</section>`;
 }
@@ -181,7 +186,10 @@ export function dashboard(
 								Create an upload token, paste it into the keypulse app's settings, and your first
 								batch will show up here.
 							</p>
-							<a class="btn primary" href="/devices">Create an upload token</a>
+							<div class="row center">
+								<a class="btn primary" href="/devices">Create an upload token</a>
+								<a class="btn" href="/download">Download the app</a>
+							</div>
 						</div>`
 			}`;
 	}
