@@ -805,7 +805,8 @@ fn close_settings(s: &mut State) {
     }
     // Quietly, so a "Saved." never hides why settings stayed open. Account goes second, so its
     // problem is the one shown when both have one.
-    let pulse_ok = commit_pulse(s, false);
+    // Signed out, the cadence is hidden, so a bad value typed before signing out can't hold it open.
+    let pulse_ok = !s.has_token || commit_pulse(s, false);
     let account_ok = commit_account(s, false);
     if !(pulse_ok && account_ok) {
         // The ingest URL and the push cadence are both under Advanced setup.
@@ -2653,6 +2654,21 @@ mod tests {
         assert!(rt.find("settings/every-hours").is_some());
         assert_eq!(rt.state.every_hours.text, "nope");
         assert_eq!(rt.state.settings_message.as_deref(), Some("Hours must be between 0.05 and 720."));
+    }
+
+    #[test]
+    fn signing_out_never_leaves_a_hidden_bad_cadence_holding_settings_open() {
+        let mut rt = runtime();
+        rt.state.has_token = true;
+        rt.state.open_settings(SettingsTab::Account);
+        rt.state.advanced_setup = true;
+        rt.frame(0.0);
+        rt.state.every_keys = TextEdit::new("0");
+        rt.update(|s, _| s.has_token = false); // signed out
+        rt.update(|s, _| close_settings(s));
+        assert!(!rt.state.settings_open);
+        assert_eq!(rt.state.config.push_every_keys, Config::default().push_every_keys);
+        assert_eq!(rt.state.every_keys.text, Config::default().push_every_keys.to_string());
     }
 
     #[test]
