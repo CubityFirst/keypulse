@@ -1,11 +1,15 @@
-//! The on-screen keyboard: a full-size ANSI layout, plus how OS key events map onto it.
+//! The on-screen keyboard: every key it can draw, how OS key events map onto them, and the
+//! layouts it can be drawn in (full-size or tenkeyless, ANSI or ISO, joined or split, and the
+//! labels of a few common languages).
 //!
 //! Keys are identified by their *physical* position (PC set-1 scan code, `0xE0xx` for extended
 //! keys) and named with web `KeyboardEvent.code` strings (`KeyA`, `NumpadEnter`, …). Counting by
 //! position rather than by character keeps per-key totals meaningful on any keyboard layout,
-//! which is what a heatmap wants.
+//! which is what a heatmap wants, and means picking a layout only changes how the board is drawn.
 
 use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
 
 /// One key on the on-screen keyboard. Positions and sizes are in key units (1u = one letter key).
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +35,7 @@ const fn tall(code: &'static str, label: &'static str, x: f32, y: f32, scan: u16
     KeyDef { code, label, x, y, w: 1.0, h: 2.0, scan, vk }
 }
 
-/// Layout width and height in key units.
+/// Full-size width and height in key units.
 pub const WIDTH_U: f32 = 22.5;
 pub const HEIGHT_U: f32 = 6.25;
 
@@ -47,6 +51,8 @@ const R5: f32 = 5.25;
 const NAV: f32 = 15.25;
 const NUM: f32 = 18.5;
 
+/// Every key the board can draw, where it sits on a full-size ANSI board. `IntlBackslash` is
+/// placed where ISO boards have it and drawn only on those; [`board`] moves the rest for ISO.
 #[rustfmt::skip]
 pub const KEYS: &[KeyDef] = &[
     // Function row.
@@ -129,6 +135,7 @@ pub const KEYS: &[KeyDef] = &[
     k("Numpad6", "6", NUM + 2.0, R3, 1.0, 0x4D, 0x66),
     // Bottom letter row.
     k("ShiftLeft", "Shift", 0.0, R4, 2.25, 0x2A, 0xA0),
+    k("IntlBackslash", "\\", 1.25, R4, 1.0, 0x56, 0xE2),
     k("KeyZ", "Z", 2.25, R4, 1.0, 0x2C, 0x5A),
     k("KeyX", "X", 3.25, R4, 1.0, 0x2D, 0x58),
     k("KeyC", "C", 4.25, R4, 1.0, 0x2E, 0x43),
@@ -160,6 +167,295 @@ pub const KEYS: &[KeyDef] = &[
     KeyDef { code: "Numpad0", label: "0", x: NUM, y: R5, w: 2.0, h: 1.0, scan: 0x52, vk: 0x60 },
     k("NumpadDecimal", ".", NUM + 2.0, R5, 1.0, 0x53, 0x6E),
 ];
+
+/// Full-size or tenkeyless (no numpad).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Size {
+    #[default]
+    Full,
+    Tkl,
+}
+
+/// ANSI (US: one-row Enter, long left Shift) or ISO (UK and Europe: tall Enter, a key beside a
+/// short left Shift).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    #[default]
+    Ansi,
+    Iso,
+}
+
+/// What's printed on the keys. `System` reads the active Windows keyboard layout, so any
+/// language's letters show; the rest are fixed tables matching the website's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Legend {
+    #[default]
+    System,
+    Qwerty,
+    Dvorak,
+    Colemak,
+    Azerty,
+    Qwertz,
+}
+
+impl Legend {
+    pub const ALL: [Legend; 6] = [Self::System, Self::Qwerty, Self::Dvorak, Self::Colemak, Self::Azerty, Self::Qwertz];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "Match Windows",
+            Self::Qwerty => "QWERTY",
+            Self::Dvorak => "Dvorak",
+            Self::Colemak => "Colemak",
+            Self::Azerty => "AZERTY",
+            Self::Qwertz => "QWERTZ",
+        }
+    }
+}
+
+/// How the on-screen keyboard is drawn. Display only: keys are counted by position whatever
+/// this says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    #[serde(deserialize_with = "or_default")]
+    pub size: Size,
+    #[serde(deserialize_with = "or_default")]
+    pub shape: Shape,
+    /// Two halves, a key apart, with the Space bar cut where B meets N.
+    #[serde(deserialize_with = "or_default")]
+    pub split: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub legend: Legend,
+}
+
+/// Reads a setting, or its default when it's a value this version doesn't know (one a later
+/// version wrote), so one odd setting never resets the rest.
+pub fn or_default<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(T::deserialize(value).unwrap_or_default())
+}
+
+/// One key as drawn on a [`Board`]. Positions and sizes are in key units.
+#[derive(Clone, Copy, Debug)]
+pub struct Cap {
+    /// Index into [`KEYS`] (and the glows): split boards draw Space as two caps of one key.
+    pub key: usize,
+    pub label: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// ISO Enter: the lower row is this much narrower on the left.
+    pub notch: f32,
+}
+
+/// The keys to draw for a [`Layout`], and how big the board is in key units.
+pub struct Board {
+    pub caps: Vec<Cap>,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// How far a split board's right half moves right, and where its Space bar is cut.
+const SPLIT_GAP: f32 = 1.0;
+const SPLIT_AT: f32 = 7.25;
+
+/// Keys typed by the left hand on a split board; everything else moves right by [`SPLIT_GAP`].
+const LEFT_HAND: &[&str] = &[
+    "Escape", "F1", "F2", "F3", "F4", "Backquote", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Tab", "KeyQ",
+    "KeyW", "KeyE", "KeyR", "KeyT", "CapsLock", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "ShiftLeft", "IntlBackslash",
+    "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "ControlLeft", "MetaLeft", "AltLeft",
+];
+
+fn is_numpad(code: &str) -> bool {
+    code.starts_with("Numpad") || code == "NumLock"
+}
+
+/// The board for `layout`. Notched caps (ISO Enter) come first, so the keys beside them are
+/// drawn, and hit, on top of the empty corner of their bounds.
+pub fn board(layout: Layout) -> Board {
+    let iso = layout.shape == Shape::Iso;
+    let labels = legend_labels(layout.legend);
+    let mut caps = Vec::with_capacity(KEYS.len() + 1);
+    for (i, key) in KEYS.iter().enumerate() {
+        if (key.code == "IntlBackslash" && !iso) || (layout.size == Size::Tkl && is_numpad(key.code)) {
+            continue;
+        }
+        let mut cap = Cap { key: i, label: key.label, x: key.x, y: key.y, w: key.w, h: key.h, notch: 0.0 };
+        if iso {
+            // Enter grows down into the home row, Backslash takes its old place there, and the
+            // left Shift shortens to make room for IntlBackslash. UK punctuation by default.
+            match key.code {
+                "Enter" => cap = Cap { x: 13.5, y: R2, w: 1.5, h: 2.0, notch: 0.25, ..cap },
+                "Backslash" => cap = Cap { label: "#", x: 12.75, y: R3, w: 1.0, ..cap },
+                "ShiftLeft" => cap.w = 1.25,
+                _ => {}
+            }
+        }
+        if let Some(label) = labels.get(i).copied().flatten() {
+            cap.label = label;
+        }
+        if layout.split && !LEFT_HAND.contains(&key.code) {
+            if key.code == "Space" {
+                caps.push(Cap { w: SPLIT_AT - cap.x, ..cap });
+                cap = Cap { x: SPLIT_AT + SPLIT_GAP, w: cap.x + cap.w - SPLIT_AT, ..cap };
+            } else {
+                cap.x += SPLIT_GAP;
+            }
+        }
+        caps.push(cap);
+    }
+    caps.sort_by_key(|cap| cap.notch == 0.0); // Stable: otherwise in KEYS order.
+    let width = match layout.size {
+        Size::Full => WIDTH_U,
+        Size::Tkl => NAV + 3.0,
+    } + if layout.split { SPLIT_GAP } else { 0.0 };
+    Board { caps, width, height: HEIGHT_U }
+}
+
+/// Labels that replace the QWERTY ones, indexed like [`KEYS`].
+fn legend_labels(legend: Legend) -> &'static [Option<&'static str>] {
+    match legend {
+        Legend::System => system::labels().unwrap_or(&[]),
+        Legend::Qwerty => &[],
+        fixed => {
+            static TABLES: OnceLock<Vec<Vec<Option<&'static str>>>> = OnceLock::new();
+            let tables = TABLES.get_or_init(|| {
+                [Legend::Dvorak, Legend::Colemak, Legend::Azerty, Legend::Qwertz].into_iter().map(fixed_labels).collect()
+            });
+            &tables[fixed as usize - Legend::Dvorak as usize]
+        }
+    }
+}
+
+const DIGITS: &str = "Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0";
+const TOP: &str = "KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight";
+const HOME: &str = "KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote";
+const BOTTOM: &str = "KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash";
+
+/// The website's legend tables (`worker/src/keyboard.ts`). Rows pair codes with one character each.
+fn fixed_labels(legend: Legend) -> Vec<Option<&'static str>> {
+    type Pairs = &'static [(&'static str, &'static str)];
+    let (keys, rows): (Pairs, Pairs) = match legend {
+        Legend::Dvorak => (
+            &[("Minus", "["), ("Equal", "]"), ("Backslash", "\\")],
+            &[(TOP, "',.PYFGCRL/="), (HOME, "AOEUIDHTNS-"), (BOTTOM, ";QJKXBMWVZ")],
+        ),
+        Legend::Colemak => (&[("Backslash", "\\")], &[(TOP, "QWFPGJLUY;[]"), (HOME, "ARSTDHNEIO'"), (BOTTOM, "ZXCVBKM,./")]),
+        Legend::Azerty => (
+            &[("Backquote", "²"), ("Minus", ")"), ("Equal", "="), ("Backslash", "*"), ("IntlBackslash", "<")],
+            &[(DIGITS, "&é\"'(-è_çà"), (TOP, "AZERTYUIOP^$"), (HOME, "QSDFGHJKLMù"), (BOTTOM, "WXCVBN,;:!")],
+        ),
+        Legend::Qwertz => (
+            &[("Backquote", "^"), ("Minus", "ß"), ("Equal", "´"), ("Backslash", "#"), ("IntlBackslash", "<")],
+            &[(TOP, "QWERTZUIOPÜ+"), (HOME, "ASDFGHJKLÖÄ"), (BOTTOM, "YXCVBNM,.-")],
+        ),
+        Legend::System | Legend::Qwerty => (&[], &[]),
+    };
+    let mut out = vec![None; KEYS.len()];
+    for &(code, label) in keys {
+        out[index_of(code).expect(code)] = Some(label);
+    }
+    for &(codes, chars) in rows {
+        let labels = chars.char_indices().map(|(at, c)| &chars[at..at + c.len_utf8()]);
+        for (code, label) in codes.split(' ').zip(labels) {
+            out[index_of(code).expect(code)] = Some(label);
+        }
+    }
+    out
+}
+
+/// Keys that type a character, whose labels [`Legend::System`] reads from Windows.
+fn types_a_character(code: &str) -> bool {
+    code.starts_with("Key")
+        || code.starts_with("Digit")
+        || matches!(
+            code,
+            "Backquote" | "Minus" | "Equal" | "BracketLeft" | "BracketRight" | "Backslash" | "Semicolon" | "Quote" | "Comma"
+                | "Period" | "Slash" | "IntlBackslash"
+        )
+}
+
+/// What a key types with no modifiers held, as a label: letters upper case, as keycaps print them.
+fn label_for(typed: &str) -> Option<String> {
+    let mut chars = typed.chars();
+    let c = chars.next().filter(|c| !c.is_control() && !c.is_whitespace())?;
+    if chars.next().is_some() {
+        return Some(typed.to_owned()); // A ligature or a dead key's pair: show as typed.
+    }
+    let mut upper = c.to_uppercase();
+    Some(match (upper.next(), upper.next()) {
+        (Some(u), None) => u.to_string(),
+        _ => c.to_string(), // ß has no single upper-case letter.
+    })
+}
+
+/// [`Legend::System`]: labels read from the keyboard layout Windows has active for this thread.
+#[cfg(windows)]
+mod system {
+    #![allow(unsafe_code)]
+
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MAPVK_VSC_TO_VK, MapVirtualKeyExW, ToUnicodeEx};
+
+    use super::{KEYS, label_for, types_a_character};
+
+    /// `ToUnicodeEx` flag: don't change the keyboard state (Windows 10 1607 and later).
+    const NO_STATE_CHANGE: u32 = 0x4;
+
+    /// Labels per layout, worked out once each. Leaked: there are only ever a handful of layouts.
+    type Labels = &'static [Option<&'static str>];
+    static CACHE: Mutex<Vec<(usize, Labels)>> = Mutex::new(Vec::new());
+
+    pub fn labels() -> Option<&'static [Option<&'static str>]> {
+        // SAFETY: GetKeyboardLayout only reads the calling thread's input locale.
+        let layout = unsafe { GetKeyboardLayout(0) };
+        let id = layout as usize;
+        let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&(_, labels)) = cache.iter().find(|(k, _)| *k == id) {
+            return Some(labels);
+        }
+        let labels: Vec<Option<&'static str>> = KEYS
+            .iter()
+            .map(|key| {
+                if !types_a_character(key.code) {
+                    return None;
+                }
+                let scan = key.scan as u32;
+                let state = [0u8; 256];
+                let mut buf = [0u16; 8];
+                // SAFETY: `state` is the 256-byte array ToUnicodeEx reads and `buf` holds
+                // `buf.len()` UTF-16 units. NO_STATE_CHANGE leaves shared dead-key state alone.
+                let n = unsafe {
+                    let vk = MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout);
+                    if vk == 0 {
+                        return None;
+                    }
+                    ToUnicodeEx(vk, scan, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, NO_STATE_CHANGE, layout)
+                };
+                // Negative: a dead key, which leaves its accent in the buffer.
+                let len = if n < 0 { 1 } else { n as usize };
+                let typed = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+                label_for(&typed).map(|label| &*Box::leak(label.into_boxed_str()))
+            })
+            .collect();
+        let labels: &'static [Option<&'static str>] = Box::leak(labels.into_boxed_slice());
+        cache.push((id, labels));
+        Some(labels)
+    }
+}
+
+#[cfg(not(windows))]
+mod system {
+    pub fn labels() -> Option<&'static [Option<&'static str>]> {
+        None
+    }
+}
 
 /// Bucket name for keys that are not on the on-screen keyboard (media keys, F13+, …).
 pub const OTHER: &str = "Other";
@@ -262,9 +558,87 @@ mod tests {
         }
     }
 
+    fn layout(size: Size, shape: Shape, split: bool) -> Layout {
+        Layout { size, shape, split, legend: Legend::Qwerty }
+    }
+
     #[test]
-    fn full_size_ansi_has_104_keys() {
-        assert_eq!(KEYS.len(), 104);
+    fn boards_have_the_usual_key_counts() {
+        let count = |l: Layout| board(l).caps.len();
+        assert_eq!(count(Layout { legend: Legend::Qwerty, ..Layout::default() }), 104);
+        assert_eq!(count(layout(Size::Full, Shape::Iso, false)), 105);
+        assert_eq!(count(layout(Size::Tkl, Shape::Ansi, false)), 87);
+        assert_eq!(count(layout(Size::Tkl, Shape::Iso, false)), 88);
+        assert_eq!(count(layout(Size::Tkl, Shape::Iso, true)), 89, "Space in two halves");
+    }
+
+    #[test]
+    fn every_board_fits_and_nothing_overlaps() {
+        for size in [Size::Full, Size::Tkl] {
+            for shape in [Shape::Ansi, Shape::Iso] {
+                for split in [false, true] {
+                    let b = board(layout(size, shape, split));
+                    // The notched Enter's bounds include its empty corner; check its two parts.
+                    let rects: Vec<(f32, f32, f32, f32, &str)> = b
+                        .caps
+                        .iter()
+                        .flat_map(|c| {
+                            let code = KEYS[c.key].code;
+                            if c.notch > 0.0 {
+                                vec![(c.x, c.y, c.w, 1.0, code), (c.x + c.notch, c.y + 1.0, c.w - c.notch, c.h - 1.0, code)]
+                            } else {
+                                vec![(c.x, c.y, c.w, c.h, code)]
+                            }
+                        })
+                        .collect();
+                    for (i, a) in rects.iter().enumerate() {
+                        assert!(a.0 + a.2 <= b.width + 1e-4 && a.1 + a.3 <= b.height + 1e-4, "{} overflows {size:?} {shape:?} {split}", a.4);
+                        for c in &rects[i + 1..] {
+                            let apart = a.0 + a.2 <= c.0 + 1e-4 || c.0 + c.2 <= a.0 + 1e-4 || a.1 + a.3 <= c.1 + 1e-4 || c.1 + c.3 <= a.1 + 1e-4;
+                            assert!(apart, "{} overlaps {} on {size:?} {shape:?} split={split}", a.4, c.4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legends_relabel_only_their_keys() {
+        let label = |legend, code| {
+            let b = board(Layout { shape: Shape::Iso, legend, ..Layout::default() });
+            b.caps.iter().find(|c| KEYS[c.key].code == code).map(|c| c.label)
+        };
+        assert_eq!(label(Legend::Qwerty, "KeyQ"), Some("Q"));
+        assert_eq!(label(Legend::Qwerty, "Backslash"), Some("#"), "UK punctuation on ISO");
+        assert_eq!(label(Legend::Azerty, "KeyQ"), Some("A"));
+        assert_eq!(label(Legend::Azerty, "Digit2"), Some("é"));
+        assert_eq!(label(Legend::Qwertz, "KeyY"), Some("Z"));
+        assert_eq!(label(Legend::Qwertz, "Quote"), Some("Ä"));
+        assert_eq!(label(Legend::Dvorak, "KeyS"), Some("O"));
+        assert_eq!(label(Legend::Colemak, "KeyE"), Some("F"));
+        assert_eq!(label(Legend::Colemak, "Enter"), Some("Enter"));
+    }
+
+    #[test]
+    fn typed_characters_become_keycap_labels() {
+        assert_eq!(label_for("q").as_deref(), Some("Q"));
+        assert_eq!(label_for("ä").as_deref(), Some("Ä"));
+        assert_eq!(label_for("ß").as_deref(), Some("ß"));
+        assert_eq!(label_for("1").as_deref(), Some("1"));
+        assert_eq!(label_for("\u{8}"), None);
+        assert_eq!(label_for(""), None);
+    }
+
+    #[test]
+    fn unknown_layout_values_fall_back_to_defaults() {
+        let l: Layout = serde_json::from_str(r#"{"size":"sixty","shape":"jis","split":true,"legend":"workman"}"#).unwrap();
+        assert_eq!(l, Layout { split: true, ..Layout::default() });
+    }
+
+    #[test]
+    fn the_iso_key_is_counted() {
+        assert_eq!(lookup(0x56, false, 0xE2).map(|i| KEYS[i].code), Some("IntlBackslash"));
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::connect;
 use crate::heatmap::{self, HeatView};
 use crate::history::{self, Day, DaysView, Range};
 use crate::install;
-use crate::keyboard::{GLOW_WHEEL, HEIGHT_U, KEYS, MouseButton, WIDTH_U, glow_for_button, index_of};
+use crate::keyboard::{self, Board, Cap, GLOW_WHEEL, KEYS, Layout, Legend, MouseButton, Shape, Size, glow_for_button, index_of};
 use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
@@ -30,6 +30,9 @@ use crate::words::{self, WordView};
 /// One key unit in points, and the gap between keys.
 const U: f32 = 40.0;
 const GAP: f32 = 4.0;
+/// The widest the Keys page's keyboard gets, in points: wider boards (split full-size) shrink
+/// their key unit to fit beside the mouse.
+const KEYBOARD_MAX_W: f32 = 900.0;
 /// Between the keyboard and the mouse, and the mouse's width.
 const DEVICES_GAP: f32 = 32.0;
 const MOUSE_W: f32 = 96.0;
@@ -126,6 +129,11 @@ impl Mono {
         if self.dark { oklcha(1.0, 0.0, 0.0, a) } else { oklcha(0.0, 0.0, 0.0, a) }
     }
 
+    /// A key shaded to `level` as one opaque colour: [`Self::key`] under [`Self::heat`].
+    fn heat_solid(&self, level: f32) -> Color {
+        over(self.key, self.heat(level))
+    }
+
     /// Label ink that stays legible on a key shaded to `level`.
     fn heat_ink(&self, level: f32) -> Color {
         if level < 0.12 {
@@ -209,6 +217,7 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(el().w(6.0))
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
+            .child(settings_tab(SettingsTab::Keyboard, "settings/tab/keyboard", "Keyboard"))
             .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
     let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
@@ -521,27 +530,107 @@ fn presses(n: u64, one: &str, many: &str) -> String {
 }
 
 fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
-    let mut board = el()
-        .key("keyboard")
-        .role("group")
-        .label("Keyboard")
-        .size(WIDTH_U * U - GAP, HEIGHT_U * U - GAP);
+    let board = keyboard::board(s.config.keyboard);
+    let u = U.min(KEYBOARD_MAX_W / board.width);
     let counts: Vec<u64> = KEYS.iter().map(|key| used.keys.get(key.code).copied().unwrap_or(0)).collect();
     let levels = heat_levels(&counts);
-    for (i, key) in KEYS.iter().enumerate() {
-        let name = if key.label.is_empty() { key.code } else { key.label };
-        board = board.child(glowing(
-            format!("key/{}", key.code),
-            (key.x * U, key.y * U),
-            (key.w * U - GAP, key.h * U - GAP),
-            6.0,
-            key.label,
-            &s.shared.glows[i],
-            (levels[i], format!("{name}: {}", presses(counts[i], "press", "presses"))),
-            m,
-        ));
+    let mut el = el().key("keyboard").role("group").label("Keyboard").size(board.width * u - key_gap(u), board.height * u - key_gap(u));
+    let mut seen = vec![false; KEYS.len()];
+    for cap in &board.caps {
+        let i = cap.key;
+        let key = &KEYS[i];
+        // Split boards draw Space twice: the second half gets a key of its own.
+        let id = if std::mem::replace(&mut seen[i], true) { format!("key/{}/2", key.code) } else { format!("key/{}", key.code) };
+        let name = if cap.label.is_empty() { key.code } else { cap.label };
+        let heat = (levels[i], format!("{name}: {}", presses(counts[i], "press", "presses")));
+        el = el.child(cap_el(id, cap, u, 6.0, cap.label, &s.shared.glows[i], heat, m));
     }
-    board
+    el
+}
+
+/// A small, unshaded copy of the board for the Keyboard settings tab; it still glows as keys are
+/// pressed. Only one-character labels fit.
+fn keyboard_preview(s: &State, board: &Board, m: &Mono) -> El {
+    const PREVIEW_U: f32 = 16.0;
+    let u = PREVIEW_U.min(360.0 / board.width);
+    let mut el = el()
+        .key("settings/keyboard/preview")
+        .role("img")
+        .label("Keyboard preview")
+        .size(board.width * u - key_gap(u), board.height * u - key_gap(u));
+    let mut seen = vec![false; KEYS.len()];
+    for cap in &board.caps {
+        let i = cap.key;
+        let code = KEYS[i].code;
+        let id = if std::mem::replace(&mut seen[i], true) { format!("preview/{code}/2") } else { format!("preview/{code}") };
+        let label = if cap.label.chars().count() == 1 { cap.label } else { "" };
+        el = el.child(cap_el(id, cap, u, 3.0, label, &s.shared.glows[i], (0.0, String::new()), m));
+    }
+    el
+}
+
+/// `top` laid over opaque `base`, blended on sRGB-encoded values as the renderer does, so a
+/// solid colour matches a see-through layer drawn over the same base.
+fn over(base: Color, top: Color) -> Color {
+    let encode = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let decode = |c: f32| if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    let mix = |b: f32, t: f32| decode(encode(b) + (encode(t) - encode(b)) * top.a);
+    Color { r: mix(base.r, top.r), g: mix(base.g, top.g), b: mix(base.b, top.b), a: 1.0 }
+}
+
+/// The gap between keys `u` points to the key unit: [`GAP`] at full size, less on smaller boards.
+fn key_gap(u: f32) -> f32 {
+    (GAP * u / U).clamp(2.0, GAP)
+}
+
+/// Draws one cap `u` points to the key unit. ISO Enter's notch needs [`notched`].
+#[allow(clippy::too_many_arguments)]
+fn cap_el(id: String, cap: &Cap, u: f32, radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
+    let gap = key_gap(u);
+    let at = (cap.x * u, cap.y * u);
+    let size = (cap.w * u - gap, cap.h * u - gap);
+    if cap.notch > 0.0 {
+        notched(id, at, size, (u - gap, cap.notch * u), radius, label, glow, heat, m)
+    } else {
+        glowing(id, at, size, radius, label, glow, heat, m)
+    }
+}
+
+/// ISO Enter: an upside-down L, one row of `top` height across the full width, then narrower
+/// by `notch` on the left. Rune draws only rectangles, so each layer is two overlapping ones in
+/// solid colours (overlaps of see-through ones would show), and the glow fades as one layer.
+#[allow(clippy::too_many_arguments)]
+fn notched(id: String, at: (f32, f32), size: (f32, f32), (top, notch): (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
+    let (level, help) = heat;
+    let (w, h) = size;
+    // The L as two rectangles, `inset` in from its edges.
+    let l_shape = |inset: f32, fill: Color| {
+        let r = (radius - inset).max(0.0);
+        [
+            el().absolute(inset, inset).size(w - 2.0 * inset, top - 2.0 * inset).radius(r).fill(fill),
+            el().absolute(notch + inset, inset).size(w - notch - 2.0 * inset, h - 2.0 * inset).radius(r).fill(fill),
+        ]
+    };
+    let under = m.heat_solid(level);
+    let rim = over(under, m.edge);
+    let ink = if level < 0.12 { m.glow_text } else { m.heat_ink(level) };
+    let caption = |ink: Color| el().absolute(0.0, 0.0).size(w, top).center().child(text(label).font(KEY_FONT).color(ink));
+    let mut glow_group = el()
+        .absolute(0.0, 0.0)
+        .size(w, h)
+        .opacity(glow.get())
+        .live_opacity(glow.smooth(Spring::new(0.06, 0.0)).rest(Spring::new(0.85, 0.0)));
+    for part in l_shape(0.0, over(under, m.glow_edge)).into_iter().chain(l_shape(1.0, over(under, m.glow))) {
+        glow_group = glow_group.child(part);
+    }
+    let mut cap = el().key(id).label(if label.is_empty() { "key" } else { label }).absolute(at.0, at.1).size(w, h);
+    if !help.is_empty() {
+        cap = cap.help(help);
+    }
+    for part in l_shape(0.0, rim).into_iter().chain(l_shape(1.0, under)) {
+        cap = cap.child(part);
+    }
+    cap.child(caption(m.heat_ink(level))).child(glow_group.child(caption(ink)))
 }
 
 fn mouse(s: &State, used: &Tally, caption: &'static str, m: &Mono) -> El {
@@ -738,11 +827,9 @@ fn desktop_bounds(heat: &HeatView) -> Option<[i32; 4]> {
 #[allow(clippy::too_many_arguments)]
 fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
     let (level, help) = heat;
-    el()
-        .key(key)
-        .label(if label.is_empty() { "key" } else { label })
-        .help(help)
-        .absolute(at.0, at.1)
+    let cap = el().key(key).label(if label.is_empty() { "key" } else { label });
+    let cap = if help.is_empty() { cap } else { cap.help(help) };
+    cap.absolute(at.0, at.1)
         .size(size.0, size.1)
         .radius(radius)
         .fill(m.key)
@@ -867,6 +954,8 @@ pub enum SettingsTab {
     Account,
     /// Installing, starting with Windows, and what gets tracked.
     General,
+    /// How the keyboard is drawn: full-size or tenkeyless, ANSI or ISO, split, and its labels.
+    Keyboard,
     /// Clearing what's been counted on this computer.
     Danger,
 }
@@ -876,6 +965,7 @@ fn settings(s: &State, m: &Mono, solid: bool) -> El {
     let panel = match s.settings_tab {
         SettingsTab::Account => account_tab(s, m, solid),
         SettingsTab::General => general_tab(s, m),
+        SettingsTab::Keyboard => keyboard_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
     };
     col().key("settings").w(800.0).child(panel)
@@ -1001,6 +1091,68 @@ fn general_tab(s: &State, m: &Mono) -> El {
         .child(apps_row(s, m))
         .child(el().grow(1.0))
         .child(update_row(s, m))
+}
+
+/// How the keyboard is drawn, with a small preview. Applies as soon as something is picked;
+/// keys are counted the same whatever it says.
+fn keyboard_tab(s: &State, m: &Mono) -> El {
+    let layout = s.config.keyboard;
+    let board = keyboard::board(layout);
+    let choice = |key: &'static str, label: &'static str, chips: El| {
+        row()
+            .gap(12.0)
+            .items_center()
+            .child(text(label).font(LABEL).color(m.dim).w(64.0))
+            .child(chips.key(key).role("tablist").label(label).gap(2.0))
+    };
+    let pick = |key: &'static str, label: &'static str, on: bool, to: Layout| tab(key, label, on, m, move |s: &mut State| s.set_keyboard(to));
+    let size = row()
+        .child(pick("settings/keyboard/full", "Full-size", layout.size == Size::Full, Layout { size: Size::Full, ..layout }))
+        .child(pick("settings/keyboard/tkl", "Tenkeyless (TKL)", layout.size == Size::Tkl, Layout { size: Size::Tkl, ..layout }));
+    let shape = row()
+        .child(pick("settings/keyboard/ansi", "ANSI (US)", layout.shape == Shape::Ansi, Layout { shape: Shape::Ansi, ..layout }))
+        .child(pick("settings/keyboard/iso", "ISO (UK and Europe)", layout.shape == Shape::Iso, Layout { shape: Shape::Iso, ..layout }));
+    let split = row()
+        .child(pick("settings/keyboard/joined", "Joined", !layout.split, Layout { split: false, ..layout }))
+        .child(pick("settings/keyboard/split", "Split", layout.split, Layout { split: true, ..layout }));
+    let mut legends = row();
+    for legend in Legend::ALL {
+        legends = legends.child(pick(legend_key(legend), legend.name(), layout.legend == legend, Layout { legend, ..layout }));
+    }
+    let labels_hint = match layout.legend {
+        Legend::System => "Labels follow the keyboard language Windows is using. Keys are counted by where they are, so changing this never changes the counts.",
+        _ => "Keys are counted by where they are, so changing this never changes the counts.",
+    };
+    panel("settings/keyboard", "Keyboard")
+        .child(
+            row()
+                .w_full()
+                .gap(24.0)
+                .child(
+                    col()
+                        .gap(10.0)
+                        .grow(1.0)
+                        .child(choice("settings/keyboard/size", "Size", size))
+                        .child(choice("settings/keyboard/shape", "Shape", shape))
+                        .child(choice("settings/keyboard/halves", "Halves", split)),
+                )
+                .child(keyboard_preview(s, &board, m)),
+        )
+        .child(choice("settings/keyboard/labels", "Labels", legends))
+        .child(text(labels_hint).font(SMALL).color(m.dim).truncate())
+        .child(el().grow(1.0))
+        .child(message_row(s, m))
+}
+
+fn legend_key(legend: Legend) -> &'static str {
+    match legend {
+        Legend::System => "settings/keyboard/legend/system",
+        Legend::Qwerty => "settings/keyboard/legend/qwerty",
+        Legend::Dvorak => "settings/keyboard/legend/dvorak",
+        Legend::Colemak => "settings/keyboard/legend/colemak",
+        Legend::Azerty => "settings/keyboard/legend/azerty",
+        Legend::Qwertz => "settings/keyboard/legend/qwertz",
+    }
 }
 
 /// Where updates stand, with Check for updates or Restart to update, in place of a Save button.
@@ -2110,6 +2262,25 @@ pub fn scene_settings_general(s: &mut State) {
     s.settings_tab = SettingsTab::General;
 }
 
+pub fn scene_settings_keyboard(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::Keyboard;
+    s.config.keyboard = Layout { size: Size::Tkl, shape: Shape::Iso, split: false, legend: Legend::Qwertz };
+}
+
+/// A split ISO tenkeyless board with AZERTY labels on the Keys page.
+pub fn scene_keys_layout(s: &mut State) {
+    scene_lit(s);
+    s.config.keyboard = Layout { size: Size::Tkl, shape: Shape::Iso, split: true, legend: Legend::Azerty };
+    s.shared.glows[index_of("Enter").unwrap_or(0)].snap(1.0);
+}
+
+/// Every key of a split full-size ISO board, the widest there is.
+pub fn scene_keys_wide(s: &mut State) {
+    scene_lit(s);
+    s.config.keyboard = Layout { size: Size::Full, shape: Shape::Iso, split: true, legend: Legend::Qwerty };
+}
+
 pub fn scene_settings_danger(s: &mut State) {
     scene_settings(s);
     s.settings_tab = SettingsTab::Danger;
@@ -2187,11 +2358,51 @@ mod tests {
     fn every_key_and_mouse_button_is_on_screen() {
         let mut rt = runtime();
         rt.frame(0.0);
-        for key in KEYS {
+        for key in KEYS.iter().filter(|key| key.code != "IntlBackslash") {
             assert!(rt.find(&format!("key/{}", key.code)).is_some(), "{} missing", key.code);
         }
+        assert!(rt.find("key/IntlBackslash").is_none(), "ANSI has no key beside the left Shift");
         for part in ["left", "right", "middle", "back", "forward"] {
             assert!(rt.find(&format!("mouse/{part}")).is_some(), "mouse/{part} missing");
+        }
+    }
+
+    #[test]
+    fn keyboard_tab_redraws_the_keys_page() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Keyboard);
+        rt.frame(0.0);
+        assert!(rt.find("settings/keyboard/preview").is_some());
+        press(&mut rt, "settings/keyboard/tkl");
+        press(&mut rt, "settings/keyboard/iso");
+        press(&mut rt, "settings/keyboard/split");
+        press(&mut rt, "settings/keyboard/legend/azerty");
+        assert_eq!(rt.state.config.keyboard, Layout { size: Size::Tkl, shape: Shape::Iso, split: true, legend: Legend::Azerty });
+        assert!(rt.find("preview/IntlBackslash").is_some());
+        assert!(rt.find("preview/Numpad5").is_none());
+
+        press(&mut rt, "settings/back");
+        for code in ["IntlBackslash", "Enter", "Backslash", "Space", "Space/2", "ArrowUp"] {
+            assert!(rt.find(&format!("key/{code}")).is_some(), "{code} missing");
+        }
+        assert!(rt.find("key/NumLock").is_none(), "tenkeyless");
+    }
+
+    #[test]
+    fn every_layout_fits_the_window() {
+        for size in [Size::Full, Size::Tkl] {
+            for shape in [Shape::Ansi, Shape::Iso] {
+                for split in [false, true] {
+                    let mut rt = runtime();
+                    rt.state.config.keyboard = Layout { size, shape, split, legend: Legend::Qwerty };
+                    rt.frame(0.0);
+                    let (w, _) = crate::WINDOW_SIZE;
+                    for key in ["key/Escape", "key/ArrowRight", "mouse/right"] {
+                        let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+                        assert!(x > 0.0 && x < w, "{key} off screen at {x} ({size:?} {shape:?} split={split})");
+                    }
+                }
+            }
         }
     }
 
