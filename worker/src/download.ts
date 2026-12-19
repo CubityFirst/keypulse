@@ -5,13 +5,13 @@
 // lookup fails, or the latest release has no Windows exe, this falls back to the release page.
 
 const REPO = "CubityFirst/keypulse";
-export const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
+const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const LATEST_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 const INSTALLER = /^keypulse-v[\w.+-]+-windows-x64\.exe$/;
 const DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
 
 /** The Windows exe's download URL from a GitHub release, or null if it has none. */
-export function installerUrl(release: unknown): string | null {
+function installerUrl(release: unknown): string | null {
 	const assets = (release as { assets?: unknown } | null)?.assets;
 	if (!Array.isArray(assets)) return null;
 	for (const asset of assets) {
@@ -46,6 +46,6 @@ export async function handleDownload(): Promise<Response> {
 	}
 	return new Response(null, {
 		status: 302,
-		headers: { Location: target, "Cache-Control": "public, max-age=300" },
+		headers: { Location: target, "Cache-Control": "no-store" },
 	});
 }
