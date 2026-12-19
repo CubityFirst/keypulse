@@ -1,6 +1,6 @@
 [package]
 name = "keypulse"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Counts keypresses and mouse clicks, glows the keys you press, and pushes totals to a Cloudflare Worker."
 license = "MIT"
