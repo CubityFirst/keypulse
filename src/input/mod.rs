@@ -7,7 +7,8 @@
 //! on this computer.
 //!
 //! With app tracking on (also off by default), each counted press also notes the foreground
-//! window, which the sync thread later resolves to an app name with [`window_app`].
+//! window and which key it was, which the sync thread later resolves to an app name with
+//! [`window_app`].
 //!
 //! Pointer positions go to the heatmaps ([`crate::heatmap`]), which bin them per display and
 //! keep them on this computer.
@@ -146,6 +147,13 @@ pub fn window_app(window: usize) -> Option<String> {
     }
 }
 
+/// A press [`Input::key`] counted (not a release or an auto-repeat).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counted {
+    /// Which key, as an index into [`keyboard::KEYS`]; `None` for keys the keyboard doesn't draw.
+    pub key: Option<usize>,
+}
+
 /// Number of key-state slots: 9-bit scan ids, plus 256 virtual-key ids for scan-less events.
 const KEY_SLOTS: usize = 0x300;
 /// One wheel notch in Windows delta units.
@@ -223,8 +231,8 @@ impl Input {
     }
 
     /// A key went down or up. Auto-repeat (repeated downs without an up) counts once.
-    /// Returns whether this was a counted press.
-    pub fn key(&self, down: bool, scan: u16, extended: bool, vk: u16) -> bool {
+    /// Returns a counted press, or `None` for a release or a repeat.
+    pub fn key(&self, down: bool, scan: u16, extended: bool, vk: u16) -> Option<Counted> {
         let slot = if scan != 0 && scan <= 0xFF {
             scan as usize | if extended { 0x100 } else { 0 }
         } else {
@@ -233,19 +241,19 @@ impl Input {
         let index = keyboard::lookup(scan, extended, vk);
         if down {
             if self.down[slot].swap(true, Relaxed) {
-                return false; // auto-repeat
+                return None; // auto-repeat
             }
             self.shared.counters.key(index);
             if let Some(i) = index {
                 self.shared.press(i);
             }
-            true
+            Some(Counted { key: index })
         } else {
             self.down[slot].store(false, Relaxed);
             if let Some(i) = index {
                 self.shared.release(i);
             }
-            false
+            None
         }
     }
 
@@ -255,9 +263,9 @@ impl Input {
     }
 
     /// A counted press landed in `window` (the foreground window handle; 0 for none).
-    pub fn typed_in(&self, window: usize) {
+    pub fn typed_in(&self, window: usize, press: Counted) {
         if window != 0 && self.tracks_apps() {
-            self.shared.windows.add(window);
+            self.shared.windows.add(window, press.key);
         }
     }
 
@@ -347,19 +355,22 @@ mod tests {
     #[test]
     fn app_attribution_only_while_tracking() {
         let input = input();
-        assert!(input.key(true, 0x1E, false, 0x41));
-        assert!(!input.key(true, 0x1E, false, 0x41)); // auto-repeat
-        assert!(!input.key(false, 0x1E, false, 0x41));
-        input.typed_in(7);
+        let a = input.key(true, 0x1E, false, 0x41).expect("a counted press");
+        assert_eq!(a.key, keyboard::index_of("KeyA"));
+        assert_eq!(input.key(true, 0x1E, false, 0x41), None); // auto-repeat
+        assert_eq!(input.key(false, 0x1E, false, 0x41), None);
+        input.typed_in(7, a);
         assert!(input.shared.windows.drain().is_empty());
 
         input.shared.track_apps.store(true, Relaxed);
-        input.typed_in(7);
-        input.typed_in(7);
-        input.typed_in(9);
-        input.typed_in(0); // no foreground window
+        let other = Counted { key: None };
+        input.typed_in(7, a);
+        input.typed_in(7, a);
+        input.typed_in(7, other);
+        input.typed_in(9, a);
+        input.typed_in(0, a); // no foreground window
         let counts = input.shared.windows.drain();
-        assert_eq!((counts[&7], counts[&9], counts.len()), (2, 1, 2));
+        assert_eq!((counts[&(7, a.key)], counts[&(7, None)], counts[&(9, a.key)], counts.len()), (2, 1, 1, 3));
     }
 
     #[test]

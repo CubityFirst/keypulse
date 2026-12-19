@@ -5,7 +5,8 @@
 //! Injected events (from automation tools, remote-control software, `SendInput`) are ignored.
 //! With Advanced Tracking on, key presses are also captured for [`super::text_windows`].
 //! With app tracking on, a counted press also reads the foreground window handle (a cheap
-//! user32 call); resolving it to an app name happens later on the sync thread.
+//! user32 call) and notes it with the key; resolving it to an app name happens later on the
+//! sync thread.
 
 #![allow(unsafe_code)]
 
@@ -88,13 +89,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             match wparam as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let counted = input.key(true, scan, extended, vk);
-                    if counted && input.tracks_apps() {
+                    if let Some(press) = counted
+                        && input.tracks_apps()
+                    {
                         // SAFETY: no arguments; returns null when no window has focus.
-                        input.typed_in(unsafe { GetForegroundWindow() } as usize);
+                        input.typed_in(unsafe { GetForegroundWindow() } as usize, press);
                     }
                     // Repeats too: holding Backspace deletes many characters.
                     if let Some(generation) = input.text_generation() {
-                        input.text(super::text_windows::capture(info, !counted), generation);
+                        input.text(super::text_windows::capture(info, counted.is_none()), generation);
                     }
                 }
                 WM_KEYUP | WM_SYSKEYUP => {

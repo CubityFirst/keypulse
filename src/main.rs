@@ -62,6 +62,10 @@ pub struct State {
     pub days: DaysView,
     /// Which days the keyboard heatmap covers.
     pub range: Range,
+    /// The app the keyboard heatmap shows (executable name), or `None` for every app.
+    pub key_app: Option<String>,
+    /// The app picker on the Keys page, while it's open.
+    pub app_menu: Option<view::AppMenu>,
     /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
     pub range_from: TextEdit,
     pub range_to: TextEdit,
@@ -115,6 +119,8 @@ impl State {
             heat: HeatView::default(),
             days: DaysView { today: history::today(), ..DaysView::default() },
             range: Range::default(),
+            key_app: None,
+            app_menu: None,
             range_from: TextEdit::new(""),
             range_to: TextEdit::new(""),
             words: WordView::default(),
@@ -258,6 +264,9 @@ fn main() {
     let mut app = App::new(AppSpec::<State> {
         scenes: &[
             ("lit", view::scene_lit),
+            ("keys-app", view::scene_keys_app),
+            ("keys-app-menu", view::scene_keys_app_menu),
+            ("keys-app-search", view::scene_keys_app_search),
             ("custom-range", view::scene_custom_range),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),

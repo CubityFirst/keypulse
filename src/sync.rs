@@ -18,6 +18,7 @@ use crate::connect::{self, Outcome};
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, DayLog, DaysView};
 use crate::input;
+use crate::keyboard::KEYS;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store};
 
@@ -343,22 +344,28 @@ impl Engine {
     }
 
     /// Turns the hook's per-window counts into per-app counts on the pending batch, and on
-    /// today for the Apps page. Runs every tick, so the windows are almost always still open
-    /// when they're resolved.
+    /// today for the Apps page, with which keys they were for the keyboard heatmap (kept here,
+    /// never uploaded). Runs every tick, so the windows are almost always still open when
+    /// they're resolved.
     fn collect_apps(&mut self) {
         let windows = self.shared.windows.drain();
         if windows.is_empty() || !self.config.track_apps {
             return;
         }
+        let mut names = std::collections::HashMap::new();
         let mut apps = history::AppCounts::new();
-        for (window, n) in windows {
-            let app = input::window_app(window).unwrap_or_else(|| "unknown".into());
-            *apps.entry(app).or_default() += n;
+        let mut keys = history::AppKeys::new();
+        for ((window, key), n) in windows {
+            let app: &String = names.entry(window).or_insert_with(|| input::window_app(window).unwrap_or_else(|| "unknown".into()));
+            *apps.entry(app.clone()).or_default() += n;
+            if let Some(key) = key.and_then(|i| KEYS.get(i)) {
+                *keys.entry(app.clone()).or_default().entry(key.code.to_owned()).or_default() += n;
+            }
         }
         for (app, &n) in &apps {
             *self.saved.pending_apps.entry(app.clone()).or_default() += n;
         }
-        self.days.credit_apps(&apps, history::today());
+        self.days.credit_apps(&apps, &keys, history::today());
         self.dirty = true;
     }
 
