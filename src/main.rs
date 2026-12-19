@@ -55,9 +55,11 @@ pub struct State {
     pub word_commands: Option<Sender<words::Command>>,
     pub config: Config,
     pub has_token: bool,
-    /// The keyboard, one of the heatmaps, or the Words page.
+    /// The keyboard, the Screen heatmaps, or the Words or Apps page.
     pub page: Page,
     pub heat: HeatView,
+    /// Which heatmap the Screen page draws over the displays.
+    pub heat_layer: heatmap::Layer,
     /// Counts per day, for the keyboard heatmap.
     pub days: DaysView,
     /// Which days the keyboard heatmap covers.
@@ -117,6 +119,7 @@ impl State {
             has_token: false,
             page: Page::default(),
             heat: HeatView::default(),
+            heat_layer: heatmap::Layer::default(),
             days: DaysView { today: history::today(), ..DaysView::default() },
             range: Range::default(),
             key_app: None,
