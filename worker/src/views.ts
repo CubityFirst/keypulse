@@ -1048,7 +1048,7 @@ function legendLabels(): Record<string, Record<string, Record<string, string>>> 
 	return out;
 }
 
-const HEATMAP_FLOOR = 2_000;
+const HEATMAP_FLOOR = 10_000;
 
 /** The public /@handle page. Rendered without a session so every viewer gets the same page. */
 export function publicProfile(

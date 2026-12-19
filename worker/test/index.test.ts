@@ -630,13 +630,13 @@ describe("public profiles", () => {
 			expect(m[1]).toMatch(/^\d\.\d{1,2}$/);
 	});
 
-	it("hides the heatmap below the 2,000-key floor", async () => {
-		await makeUser("pub-tiny", { handle: "tiny", visibility: "heatmap", keys: 1_999 });
+	it("hides the heatmap below the 10,000-key floor", async () => {
+		await makeUser("pub-tiny", { handle: "tiny", visibility: "heatmap", keys: 9_999 });
 		const body = await (await view("tiny")).text();
 		expect(body).toContain("Not enough data yet");
 		expect(body).not.toContain('class="kb"');
 
-		await makeUser("pub-floor", { handle: "at_floor", visibility: "heatmap", keys: 2_000 });
+		await makeUser("pub-floor", { handle: "at_floor", visibility: "heatmap", keys: 10_000 });
 		const atFloor = await (await view("at_floor")).text();
 		expect(atFloor).toContain('class="kb"');
 		expect(atFloor).not.toContain("Not enough data yet");
