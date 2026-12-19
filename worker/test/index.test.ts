@@ -1106,6 +1106,21 @@ describe("keyboard layouts", () => {
 	const sizes = Object.keys(SIZES) as Array<keyof typeof SIZES>;
 	const legends = Object.keys(LEGENDS) as Array<keyof typeof LEGENDS>;
 	const NUMPAD_KEYS = 17;
+	// Keys left on each size of an ANSI board (ISO adds one): 104 full-size, 84 at 75%, and so on.
+	const KEYS: Record<keyof typeof SIZES, number> = {
+		full: 104,
+		tkl: 104 - NUMPAD_KEYS,
+		seventy_five: 84,
+		sixty_five: 68,
+		sixty: 61,
+	};
+	const WIDTH: Record<keyof typeof SIZES, number> = {
+		full: 22.5,
+		tkl: 18.25,
+		seventy_five: 16,
+		sixty_five: 16,
+		sixty: 15,
+	};
 
 	it("draws every key once (Space once per half on split boards), inside the board", () => {
 		for (const shape of shapes)
@@ -1115,12 +1130,13 @@ describe("keyboard layouts", () => {
 					const codes = b.caps.map((c) => c.code);
 					const iso = shape.startsWith("iso");
 					const isSplit = shape.endsWith("_split");
-					const unique = (iso ? 105 : 104) - (size === "tkl" ? NUMPAD_KEYS : 0);
+					const unique = KEYS[size] + (iso ? 1 : 0);
 					expect(codes.length).toBe(unique + (isSplit ? 1 : 0));
 					expect(new Set(codes).size).toBe(unique);
 					expect(codes.some(isNumpad)).toBe(size === "full");
-					// TKL is the full board minus the numpad: 18.25u wide, plus the gap on split boards.
-					expect(b.width).toBe((size === "tkl" ? 18.25 : 22.5) + (isSplit ? 1 : 0));
+					// Plus the gap on split boards.
+					expect(b.width).toBe(WIDTH[size] + (isSplit ? 1 : 0));
+					expect(b.height).toBe(size === "sixty_five" || size === "sixty" ? 5 : 6.25);
 					for (const c of codes) expect(KNOWN_CODES.has(c)).toBe(true);
 					for (const c of b.caps) {
 						expect(c.x).toBeGreaterThanOrEqual(0);
@@ -1143,7 +1159,7 @@ describe("keyboard layouts", () => {
 								z.x < a.x + a.w - 1e-9 &&
 								a.y < z.y + z.h - 1e-9 &&
 								z.y < a.y + a.h - 1e-9;
-							if (overlap) expect(`${a.code} overlaps ${z.code} in ${shape}`).toBe("");
+							if (overlap) expect(`${a.code} overlaps ${z.code} in ${shape} ${size}`).toBe("");
 						}
 				}
 	});
@@ -1154,6 +1170,25 @@ describe("keyboard layouts", () => {
 			const tklCaps = board({ shape, size: "tkl", legend: "qwerty" }).caps;
 			expect(tklCaps).toEqual(fullCaps.filter((c) => !isNumpad(c.code)));
 		}
+	});
+
+	it("folds the arrows and a few navigation keys in beside the main block on compact boards", () => {
+		const at = (size: keyof typeof SIZES, code: string) => {
+			const c = board({ shape: "ansi", size, legend: "qwerty" }).caps.find((c) => c.code === code);
+			return c && [c.x, c.y, c.w];
+		};
+		expect(at("seventy_five", "F1")).toEqual([1, 0, 1]);
+		expect(at("seventy_five", "Delete")).toEqual([15, 0, 1]);
+		expect(at("seventy_five", "ArrowUp")).toEqual([14, 4.25, 1]);
+		expect(at("seventy_five", "ScrollLock")).toBeUndefined();
+		// No function row: Escape takes Backquote's place and everything moves up a row.
+		expect(at("sixty_five", "Escape")).toEqual([0, 0, 1]);
+		expect(at("sixty_five", "Delete")).toEqual([15, 0, 1]);
+		expect(at("sixty_five", "ArrowRight")).toEqual([15, 4, 1]);
+		expect(at("sixty_five", "Backquote")).toBeUndefined();
+		expect(at("sixty", "ShiftRight")).toEqual([12.25, 3, 2.75]);
+		expect(at("sixty", "ArrowUp")).toBeUndefined();
+		expect(at("sixty", "F5")).toBeUndefined();
 	});
 
 	it("labels keys by legend and keeps physical codes", () => {

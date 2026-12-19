@@ -1,8 +1,8 @@
 // Keyboards keyed by KeyboardEvent.code. Units are key widths (1u).
 //
 // The app records physical keys, so a layout only changes how the board is drawn: its shape
-// (ANSI or ISO, joined or split), its size (full-size or tenkeyless) and the labels printed on the
-// keys (QWERTY, Dvorak, …).
+// (ANSI or ISO, joined or split), its size (full-size, tenkeyless, 75%, 65% or 60%) and the
+// labels printed on the keys (QWERTY, Dvorak, …).
 
 export interface KeyCap {
 	code: string;
@@ -297,10 +297,17 @@ export const SHAPES = {
 	iso_split: "Split ISO",
 } as const;
 
-/** Tenkeyless drops the numpad cluster; every other key stays where it is. */
+/**
+ * Tenkeyless drops the numpad cluster; every other key stays where it is. 75% squeezes the arrows
+ * and a column of navigation keys in beside the main block, 65% is that without the function row,
+ * and 60% is the main block alone. Matches the desktop app (src/keyboard.rs).
+ */
 export const SIZES = {
 	full: "Full-size",
 	tkl: "Tenkeyless (no numpad)",
+	seventy_five: "75% (compact, with F-keys)",
+	sixty_five: "65% (no F-keys)",
+	sixty: "60% (no arrows)",
 } as const;
 
 export type Legend = keyof typeof LEGENDS;
@@ -322,6 +329,63 @@ export const isLegend = (v: unknown): v is Legend =>
 /** The numpad cluster, which a tenkeyless board leaves out. */
 export const isNumpad = (code: string) => code === "NumLock" || code.startsWith("Numpad");
 
+/** Where a compact size puts a key: [x, y, w] on the full-size grid, or null to leave it out. */
+type Place = [x: number, y: number, w: number] | null;
+
+// 75% and 65%: the arrows and a column of navigation keys move in beside the main block, and the
+// right Shift and the keys right of Space shrink to make room. Right Win gives way to Fn, which
+// never reaches the computer.
+const COLUMN: Record<string, Place> = {
+	PageUp: [15, 2.25, 1],
+	PageDown: [15, 3.25, 1],
+	ShiftRight: [12.25, 4.25, 1.75],
+	ArrowUp: [14, 4.25, 1],
+	End: [15, 4.25, 1],
+	AltRight: [10, 5.25, 1],
+	MetaRight: null,
+	ContextMenu: [11, 5.25, 1],
+	ControlRight: [12, 5.25, 1],
+	ArrowLeft: [13, 5.25, 1],
+	ArrowDown: [14, 5.25, 1],
+	ArrowRight: [15, 5.25, 1],
+};
+// 65% and 60%: no function row, so Escape takes Backquote's place.
+const NO_F_ROW: Record<string, Place> = { Escape: [0, 1.25, 1], Backquote: null };
+
+type Compact = "seventy_five" | "sixty_five" | "sixty";
+const MOVES: Record<Compact, Record<string, Place>> = {
+	// The function row closes up (F1 to F12 beside Escape) to fit three more keys at its end.
+	seventy_five: {
+		...COLUMN,
+		...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`F${i + 1}`, [i + 1, 0, 1]])),
+		PrintScreen: [13, 0, 1],
+		Insert: [14, 0, 1],
+		Delete: [15, 0, 1],
+		Home: [15, 1.25, 1],
+	},
+	sixty_five: { ...COLUMN, ...NO_F_ROW, Delete: [15, 1.25, 1] },
+	sixty: NO_F_ROW,
+};
+const isCompact = (size: Size): size is Compact => size in MOVES;
+
+/**
+ * A full-size board's caps redrawn at a compact size. Keys it doesn't move stay put if they're in
+ * the main block (and, on 75%, the function row above it); without a function row the rest
+ * moves up into its place.
+ */
+function compact(caps: KeyCap[], size: Compact): KeyCap[] {
+	const top = size === "seventy_five" ? 0 : 1.25;
+	return caps.flatMap((cap) => {
+		const moves = MOVES[size];
+		const to: Place = Object.hasOwn(moves, cap.code)
+			? moves[cap.code]
+			: cap.x < NAV && (cap.y > 0 || top === 0)
+				? [cap.x, cap.y, cap.w]
+				: null;
+		return to ? [{ ...cap, x: to[0], y: to[1] - top, w: to[2] }] : [];
+	});
+}
+
 export interface Board {
 	caps: readonly KeyCap[];
 	width: number;
@@ -338,16 +402,24 @@ export function board(layout: KeyboardLayout = DEFAULT_LAYOUT): Board {
 	const iso = layout.shape.startsWith("iso");
 	const isSplit = layout.shape.endsWith("_split");
 	const labels: Labels = LEGENDS[layout.legend].labels;
-	const tkl = layout.size === "tkl";
-	let caps = build(iso)
-		.filter((c) => !(tkl && isNumpad(c.code)))
-		.map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
+	const size = layout.size;
+	let caps = build(iso).map((c) => (c.code in labels ? { ...c, label: labels[c.code] } : c));
+	if (size === "tkl") caps = caps.filter((c) => !isNumpad(c.code));
+	if (isCompact(size)) caps = compact(caps, size);
 	if (isSplit) caps = split(caps);
+	// TKL ends after the navigation cluster (three keys wide); full-size after the 4u numpad;
+	// 75% and 65% after their 1u column, 60% after the main block.
+	const WIDTHS: Record<Size, number> = {
+		full: PAD + 4,
+		tkl: NAV + 3,
+		seventy_five: 16,
+		sixty_five: 16,
+		sixty: 15,
+	};
 	const b: Board = {
 		caps,
-		// TKL ends after the navigation cluster (three keys wide); full-size after the 4u numpad.
-		width: (tkl ? NAV + 3 : PAD + 4) + (isSplit ? SPLIT_GAP : 0),
-		height: 6.25,
+		width: WIDTHS[size] + (isSplit ? SPLIT_GAP : 0),
+		height: size === "sixty_five" || size === "sixty" ? 5 : 6.25,
 	};
 	boards.set(id, b);
 	return b;

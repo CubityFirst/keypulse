@@ -1270,9 +1270,10 @@ fn keyboard_tab(s: &State, m: &Mono) -> El {
             .child(chips.key(key).role("tablist").label(label).gap(2.0))
     };
     let pick = |key: &'static str, label: &'static str, on: bool, to: Layout| tab(key, label, on, m, move |s: &mut State| s.set_keyboard(to));
-    let size = row()
-        .child(pick("settings/keyboard/full", "Full-size", layout.size == Size::Full, Layout { size: Size::Full, ..layout }))
-        .child(pick("settings/keyboard/tkl", "Tenkeyless (TKL)", layout.size == Size::Tkl, Layout { size: Size::Tkl, ..layout }));
+    let mut sizes = row();
+    for size in Size::ALL {
+        sizes = sizes.child(pick(size_key(size), size.name(), layout.size == size, Layout { size, ..layout }));
+    }
     let shape = row()
         .child(pick("settings/keyboard/ansi", "ANSI (US)", layout.shape == Shape::Ansi, Layout { shape: Shape::Ansi, ..layout }))
         .child(pick("settings/keyboard/iso", "ISO (UK and Europe)", layout.shape == Shape::Iso, Layout { shape: Shape::Iso, ..layout }));
@@ -1296,7 +1297,7 @@ fn keyboard_tab(s: &State, m: &Mono) -> El {
                     col()
                         .gap(10.0)
                         .grow(1.0)
-                        .child(choice("settings/keyboard/size", "Size", size))
+                        .child(choice("settings/keyboard/size", "Size", sizes))
                         .child(choice("settings/keyboard/shape", "Shape", shape))
                         .child(choice("settings/keyboard/halves", "Halves", split)),
                 )
@@ -1306,6 +1307,16 @@ fn keyboard_tab(s: &State, m: &Mono) -> El {
         .child(text(labels_hint).font(SMALL).color(m.dim).truncate())
         .child(el().grow(1.0))
         .child(message_row(s, m))
+}
+
+fn size_key(size: Size) -> &'static str {
+    match size {
+        Size::Full => "settings/keyboard/full",
+        Size::Tkl => "settings/keyboard/tkl",
+        Size::SeventyFive => "settings/keyboard/75",
+        Size::SixtyFive => "settings/keyboard/65",
+        Size::Sixty => "settings/keyboard/60",
+    }
 }
 
 fn legend_key(legend: Legend) -> &'static str {
@@ -2451,6 +2462,12 @@ pub fn scene_keys_layout(s: &mut State) {
     s.shared.glows[index_of("Enter").unwrap_or(0)].snap(1.0);
 }
 
+/// A 75% board, with the arrows and a column of navigation keys beside the main block.
+pub fn scene_keys_compact(s: &mut State) {
+    scene_lit(s);
+    s.config.keyboard = Layout { size: Size::SeventyFive, legend: Legend::Qwerty, ..Layout::default() };
+}
+
 /// Every key of a split full-size ISO board, the widest there is.
 pub fn scene_keys_wide(s: &mut State) {
     scene_lit(s);
@@ -2562,18 +2579,28 @@ mod tests {
             assert!(rt.find(&format!("key/{code}")).is_some(), "{code} missing");
         }
         assert!(rt.find("key/NumLock").is_none(), "tenkeyless");
+
+        press(&mut rt, "tab/settings");
+        press(&mut rt, "settings/keyboard/65");
+        assert_eq!(rt.state.config.keyboard.size, Size::SixtyFive);
+        press(&mut rt, "settings/back");
+        assert!(rt.find("key/ArrowUp").is_some());
+        assert!(rt.find("key/F1").is_none(), "65% has no function row");
     }
 
     #[test]
     fn every_layout_fits_the_window() {
-        for size in [Size::Full, Size::Tkl] {
+        for size in Size::ALL {
             for shape in [Shape::Ansi, Shape::Iso] {
                 for split in [false, true] {
                     let mut rt = runtime();
                     rt.state.config.keyboard = Layout { size, shape, split, legend: Legend::Qwerty };
                     rt.frame(0.0);
                     let (w, _) = crate::WINDOW_SIZE;
-                    for key in ["key/Escape", "key/ArrowRight", "mouse/right"] {
+                    let board = keyboard::board(rt.state.config.keyboard);
+                    let last = board.caps.iter().max_by(|a, b| (a.x + a.w).total_cmp(&(b.x + b.w))).map_or("", |c| KEYS[c.key].code);
+                    for key in ["key/Escape".to_owned(), format!("key/{last}"), "mouse/right".to_owned()] {
+                        let key = key.as_str();
                         let (x, _) = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
                         assert!(x > 0.0 && x < w, "{key} off screen at {x} ({size:?} {shape:?} split={split})");
                     }

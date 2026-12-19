@@ -33,7 +33,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-off, apps, apps-off, clicks, hover, setup, setup-options; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-off, apps, apps-off, clicks, hover, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
