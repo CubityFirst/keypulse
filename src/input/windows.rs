@@ -94,7 +94,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     }
                     // Repeats too: holding Backspace deletes many characters.
                     if let Some(generation) = input.text_generation() {
-                        input.text(super::text_windows::capture(info), generation);
+                        input.text(super::text_windows::capture(info, !counted), generation);
                     }
                 }
                 WM_KEYUP | WM_SYSKEYUP => {

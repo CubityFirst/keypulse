@@ -10,7 +10,8 @@
 //! Backspace edits the sentence before it's counted, so typos you fix aren't recorded.
 //! Nothing is recorded from password fields that Windows can identify, from keypulse itself,
 //! or from password managers ([`EXCLUDED_APPS`]). Tokens holding digits or symbols
-//! (passwords, emails, URLs, code) are never counted as words.
+//! (passwords, emails, URLs, code) and lone letters other than "a" and "I" (game keys,
+//! shortcuts) are never counted as words.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -58,6 +59,9 @@ const MAX_BUFFER_CHARS: usize = 600;
 const ACTIVE_GAP_MS: u32 = 5_000;
 /// A sentence left alone this long is counted.
 const IDLE_COMMIT: Duration = Duration::from_secs(10);
+/// After a letter key is held down until it repeats (walking in a game, not typing), keys in
+/// that app aren't read as text until it has gone this long without another.
+const GAME_QUIET_MS: u32 = 15_000;
 
 // Each table is pruned back to three quarters of its cap, dropping the rarest entries.
 const CAP_WORDS: usize = 30_000;
@@ -97,6 +101,8 @@ pub struct Typed {
     pub time_ms: u32,
     /// A password field, keypulse itself, or an excluded app: drop it and what came before.
     pub private: bool,
+    /// An auto-repeat: the key has been held down past the repeat delay.
+    pub held: bool,
 }
 
 /// Everything Advanced Tracking has counted: the contents of `words.json`.
@@ -190,6 +196,21 @@ impl WordStats {
         *clean = true;
     }
 
+    /// Forgets lone letters counted before they stopped being words, along with the pairs,
+    /// phrases and sentences holding them. Whether anything was dropped.
+    pub fn drop_non_words(&mut self) -> bool {
+        // Only single characters: some saved words wouldn't pass [`word`] again once lower-cased
+        // ("i̇stanbul" carries a combining dot).
+        let is_word = |w: &str| w.chars().nth(1).is_some() || word(w).is_some();
+        let before: u64 = self.words.values().sum();
+        self.words.retain(|w, _| is_word(w));
+        self.words_total = self.words_total.saturating_sub(before - self.words.values().sum::<u64>());
+        for table in [&mut self.pairs, &mut self.phrases, &mut self.sentences] {
+            table.retain(|k, _| k.split(' ').all(is_word));
+        }
+        before != self.words.values().sum::<u64>()
+    }
+
     /// The words typed most often after `word`.
     pub fn next_words(&self, word: &str, n: usize) -> Vec<(String, u64)> {
         let prefix = format!("{word} ");
@@ -245,11 +266,16 @@ impl WordStats {
     }
 }
 
-/// `core` as a counted word: letters, with apostrophes or hyphens inside, lower case.
+/// `core` as a counted word: letters, with apostrophes or hyphens inside, lower case. A lone
+/// letter isn't a word (game keys, shortcuts typed into a text field), apart from "a" and "I",
+/// or a character from a script without capitals, where one character is often a word.
 fn word(core: &str) -> Option<String> {
-    let letters = core.chars().filter(|c| c.is_alphabetic()).count();
-    let ok = letters > 0
-        && core.chars().count() <= MAX_WORD_CHARS
+    let mut letters = core.chars().filter(|c| c.is_alphabetic());
+    let ok = match (letters.next(), letters.next()) {
+        (None, _) => false,
+        (Some(c), None) => matches!(c, 'a' | 'A' | 'i' | 'I') || !(c.is_lowercase() || c.is_uppercase()),
+        _ => true,
+    } && core.chars().count() <= MAX_WORD_CHARS
         && core.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
     ok.then(|| core.to_lowercase().replace('’', "'"))
 }
@@ -412,11 +438,13 @@ pub struct Collector {
     pub version: u64,
     /// Dropping the rest of an over-long token, up to the next space.
     skipping: bool,
+    /// The process a letter key was last held down in, and when: a game, most likely.
+    game: Option<(u32, u32)>,
 }
 
 impl Collector {
     pub fn new(stats: WordStats) -> Self {
-        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false }
+        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false, game: None }
     }
 
     pub fn feed(&mut self, typed: Typed) {
@@ -430,6 +458,20 @@ impl Collector {
             // Whatever was typed here belongs to the private field too; let it all go.
             self.buffer.clear();
             self.last_ms = None;
+            return;
+        }
+        // Nobody holds a letter down in prose, but games do (W to walk). The keys typed here
+        // since the last break were likely game keys too.
+        if typed.held && matches!(&typed.edit, Edit::Text(t) if t.chars().any(char::is_alphabetic)) {
+            self.game = Some((typed.context.0, typed.time_ms));
+        }
+        if let Some((pid, at)) = self.game
+            && pid == typed.context.0
+            && typed.time_ms.wrapping_sub(at) < GAME_QUIET_MS
+        {
+            self.buffer.clear();
+            self.last_ms = None;
+            self.skipping = false;
             return;
         }
         if let Some(last) = self.last_ms {
@@ -539,7 +581,10 @@ pub fn spawn(
 }
 
 fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Receiver<TextEvent>, commands: Receiver<Command>) {
-    let mut collector = Collector::new(store.load_words().unwrap_or_else(|| WordStats::new(now_ms())));
+    let mut stats = store.load_words().unwrap_or_else(|| WordStats::new(now_ms()));
+    let cleaned = stats.drop_non_words();
+    let mut collector = Collector::new(stats);
+    collector.dirty = cleaned;
     let own_pid = std::process::id();
     let mut apps: HashMap<u32, Option<String>> = HashMap::new();
     let mut last_event = Instant::now();
@@ -579,7 +624,8 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                     };
                     let context = stroke.map_or_else(|| collector.context.unwrap_or_default(), |s| (s.pid, s.focus));
                     let time_ms = stroke.map_or_else(|| collector.last_ms.unwrap_or_default(), |s| s.time_ms);
-                    collector.feed(Typed { edit, context, time_ms, private });
+                    let held = stroke.is_some_and(|s| s.repeat);
+                    collector.feed(Typed { edit, context, time_ms, private, held });
                     last_event = Instant::now();
                 }
             }
@@ -636,7 +682,7 @@ mod tests {
     use super::*;
 
     fn typed(edit: Edit) -> Typed {
-        Typed { edit, context: (1, 1), time_ms: 0, private: false }
+        Typed { edit, context: (1, 1), time_ms: 0, private: false, held: false }
     }
 
     fn type_text(c: &mut Collector, text: &str) {
@@ -654,6 +700,29 @@ mod tests {
         assert_eq!(word("a_b"), None);
         assert_eq!(word(""), None);
         assert_eq!(word(&"a".repeat(40)), None);
+        assert_eq!(word("I"), Some("i".into()));
+        assert_eq!(word("a"), Some("a".into()));
+        for letter in ["s", "w", "e", "Q", "é"] {
+            assert_eq!(word(letter), None, "{letter} is a lone letter");
+        }
+        assert_eq!(word("人"), Some("人".into()), "one character is a word in scripts without capitals");
+    }
+
+    #[test]
+    fn lone_letters_counted_before_are_dropped() {
+        let mut s = WordStats::new(0);
+        s.record("i saw a cat");
+        let mut old = s.clone();
+        old.words.insert("w".into(), 5);
+        old.words_total += 5;
+        old.pairs.insert("w a".into(), 2);
+        old.phrases.insert("s jw qq".into(), 2);
+        old.sentences.insert("e e".into(), 3);
+        s.record("İstanbul");
+        old.record("İstanbul");
+        assert!(old.drop_non_words());
+        assert_eq!(old, s);
+        assert!(!old.drop_non_words());
     }
 
     #[test]
@@ -741,22 +810,55 @@ mod tests {
         let mut c = Collector::new(WordStats::new(0));
         type_text(&mut c, "hello there");
         // Focus moves to another field: the first is counted.
-        c.feed(Typed { edit: Edit::Text("x".into()), context: (1, 2), time_ms: 0, private: true });
+        c.feed(Typed { edit: Edit::Text("x".into()), context: (1, 2), time_ms: 0, private: true, held: false });
         assert_eq!(c.stats.pairs["hello there"], 1);
         for ch in "secret".chars() {
-            c.feed(Typed { edit: Edit::Text(ch.into()), context: (1, 2), time_ms: 0, private: true });
+            c.feed(Typed { edit: Edit::Text(ch.into()), context: (1, 2), time_ms: 0, private: true, held: false });
         }
-        c.feed(Typed { edit: Edit::End, context: (1, 2), time_ms: 0, private: true });
+        c.feed(Typed { edit: Edit::End, context: (1, 2), time_ms: 0, private: true, held: false });
         c.commit();
         assert!(!c.stats.words.contains_key("secret"));
         assert!(!c.stats.words.contains_key("xsecret"));
     }
 
     #[test]
+    fn keys_held_down_in_a_game_arent_text() {
+        let mut c = Collector::new(WordStats::new(0));
+        let key = |pid: u32, time_ms: u32, text: &str, held: bool| Typed {
+            edit: if text == "\n" { Edit::End } else { Edit::Text(text.into()) },
+            context: (pid, 1),
+            time_ms,
+            private: false,
+            held,
+        };
+        for (t, k, held) in [(0, "q", false), (100, "e", false), (200, "w", false), (700, "w", true), (733, "w", true)] {
+            c.feed(key(1, t, k, held));
+        }
+        for (i, k) in "jw qq\n".chars().enumerate() {
+            c.feed(key(1, 2_000 + i as u32 * 100, &k.to_string(), false));
+        }
+        assert_eq!(c.stats.words_total, 0, "{:?}", c.stats.words);
+        // Other apps are read as usual meanwhile, and the game is once it has gone quiet.
+        for (i, k) in "hello there\n".chars().enumerate() {
+            c.feed(key(2, 3_000 + i as u32 * 100, &k.to_string(), false));
+        }
+        for (i, k) in "good game\n".chars().enumerate() {
+            c.feed(key(1, 20_000 + i as u32 * 100, &k.to_string(), false));
+        }
+        assert_eq!(c.stats.words.keys().collect::<Vec<_>>(), ["game", "good", "hello", "there"]);
+        // Holding Backspace is editing, not playing.
+        c.feed(Typed { edit: Edit::Back, held: true, ..key(3, 22_000, "", false) });
+        for (i, k) in "fine\n".chars().enumerate() {
+            c.feed(key(3, 22_100 + i as u32 * 100, &k.to_string(), false));
+        }
+        assert_eq!(c.stats.words["fine"], 1);
+    }
+
+    #[test]
     fn active_time_skips_pauses() {
         let mut c = Collector::new(WordStats::new(0));
         for (i, t) in [0u32, 200, 400, 60_000, 60_100].into_iter().enumerate() {
-            c.feed(Typed { edit: Edit::Text(i.to_string()), context: (1, 1), time_ms: t, private: false });
+            c.feed(Typed { edit: Edit::Text(i.to_string()), context: (1, 1), time_ms: t, private: false, held: false });
         }
         assert_eq!(c.stats.active_ms, 500);
     }

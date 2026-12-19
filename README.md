@@ -24,7 +24,7 @@ Closing the window keeps keypulse running in the tray; choose **Quit** from the 
 
 ### Advanced tracking and privacy
 
-While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, classic Windows password boxes, IME input, and any token with digits or symbols. Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. **Clear word data** in Settings erases everything.
+While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, classic Windows password boxes, IME input, any token with digits or symbols, single letters other than "a" and "I", and keys in an app where a letter key was just held down (games, where you hold W to walk). Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. **Clear word data** in Settings erases everything.
 
 ## Build
 
