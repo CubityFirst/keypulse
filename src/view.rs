@@ -1471,10 +1471,12 @@ fn apps_page(s: &State, m: &Mono) -> El {
         };
         col()
             .key("apps/empty")
-            .h(APPS_LIST_H)
+            // The list's size, so swapping one for the other moves nothing: narrower, it slid
+            // in from the list's left edge whichever way the range changed.
+            .size(APPS_LIST_W, APPS_LIST_H)
             .gap(8.0)
             .center()
-            .child(text(title).font(STAT).color(m.text))
+            .child(text(title).key("apps/empty/title").font(STAT).color(m.text))
             .child(text(detail).font(BODY).color(m.dim))
     } else {
         app_list(&apps, s.config.track_apps, m)
@@ -1492,6 +1494,7 @@ const APP_ROWS: usize = 10;
 const APP_ROW_H: f32 = 20.0;
 /// Tall enough for every row and the heading, so the range picker stays put.
 const APPS_LIST_H: f32 = (APP_ROWS + 1) as f32 * (APP_ROW_H + 1.0) + 16.0;
+const APPS_LIST_W: f32 = 760.0;
 
 fn app_list(apps: &[(String, u64)], tracking: bool, m: &Mono) -> El {
     let total: u64 = apps.iter().map(|(_, n)| n).sum::<u64>().max(1);
@@ -1508,7 +1511,7 @@ fn app_list(apps: &[(String, u64)], tracking: bool, m: &Mono) -> El {
         .key("apps/list")
         .role("list")
         .label("Keys per app")
-        .w(760.0)
+        .w(APPS_LIST_W)
         .h(APPS_LIST_H)
         .gap(1.0)
         .child(row().h(15.0).px(6.0).items_center().child(heading("APPS YOU TYPE IN", m)).child(el().grow(1.0)).child(text(summary).key("apps/summary").font(SMALL).color(m.dim)));
@@ -2815,6 +2818,46 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert!(rt.find("keys/app").is_none());
         assert_eq!(key_app(&rt.state), None, "the whole keyboard again");
+    }
+
+    #[test]
+    fn apps_page_swaps_list_and_empty_message_in_place() {
+        // Only today has apps, so Yesterday is empty whichever side of it the last range was.
+        let settled = |from: &str| {
+            let mut rt = runtime();
+            let today = history::from_civil(2026, 12, 18);
+            rt.state.days = DaysView { today, apps_current: [("code.exe".to_owned(), 5u64)].into_iter().collect(), ..DaysView::default() };
+            rt.state.config.track_apps = true;
+            rt.state.page = Page::Apps;
+            rt.state.range = Range::Month;
+            rt.frame(0.0);
+            press(&mut rt, from);
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+            }
+            rt
+        };
+        // Where `key` is now and over the next frames: it should already be where it rests.
+        let path = |rt: &mut Runtime<State>, key: &str| -> Vec<(f32, f32)> {
+            (0..30)
+                .map(|_| {
+                    let at = rt.find(key).unwrap_or_else(|| panic!("{key} missing"));
+                    rt.frame(1.0 / 60.0);
+                    at
+                })
+                .collect()
+        };
+        for from in ["range/today", "range/week"] {
+            let mut rt = settled(from);
+            let list = rt.find("apps/list").expect("today's app is listed");
+            press(&mut rt, "range/yesterday");
+            let title = path(&mut rt, "apps/empty/title");
+            assert!(title.iter().all(|&at| at == title[0]), "{from} to yesterday: the empty message slid {title:?}");
+            assert!((title[0].0 - list.0).abs() < 0.5, "{from} to yesterday: centred where the list was, not {title:?}");
+            press(&mut rt, from);
+            let back = path(&mut rt, "apps/row/0");
+            assert!(back.iter().all(|&at| at == back[0]), "yesterday to {from}: the list slid {back:?}");
+        }
     }
 
     #[test]
