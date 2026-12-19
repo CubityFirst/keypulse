@@ -1,5 +1,5 @@
 //! The on-screen keyboard: every key it can draw, how OS key events map onto them, and the
-//! layouts it can be drawn in (full-size or tenkeyless, ANSI or ISO, joined or split, and the
+//! layouts it can be drawn in (full-size, tenkeyless, 75%, 65% or 60%, ANSI or ISO, joined or split, and the
 //! labels of a few common languages).
 //!
 //! Keys are identified by their *physical* position (PC set-1 scan code, `0xE0xx` for extended
@@ -168,13 +168,37 @@ pub const KEYS: &[KeyDef] = &[
     k("NumpadDecimal", ".", NUM + 2.0, R5, 1.0, 0x53, 0x6E),
 ];
 
-/// Full-size or tenkeyless (no numpad).
+/// Full-size, tenkeyless (no numpad), or one of the compact sizes: 75% (the arrows and a column
+/// of navigation keys squeezed in beside the main block), 65% (75% without the function row)
+/// and 60% (the main block alone).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Size {
     #[default]
     Full,
     Tkl,
+    SeventyFive,
+    SixtyFive,
+    Sixty,
+}
+
+impl Size {
+    pub const ALL: [Size; 5] = [Self::Full, Self::Tkl, Self::SeventyFive, Self::SixtyFive, Self::Sixty];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "Full-size",
+            Self::Tkl => "Tenkeyless (TKL)",
+            Self::SeventyFive => "75%",
+            Self::SixtyFive => "65%",
+            Self::Sixty => "60%",
+        }
+    }
+
+    /// 65% and 60% boards have no function row: Escape takes the Backquote key's place.
+    fn no_f_row(self) -> bool {
+        matches!(self, Self::SixtyFive | Self::Sixty)
+    }
 }
 
 /// ANSI (US: one-row Enter, long left Shift) or ISO (UK and Europe: tall Enter, a key beside a
@@ -275,6 +299,69 @@ fn is_numpad(code: &str) -> bool {
     code.starts_with("Numpad") || code == "NumLock"
 }
 
+/// Where a key goes on a compact board, as (x, y, w) on the full-size grid; `None` leaves it out.
+type Place = (&'static str, Option<(f32, f32, f32)>);
+
+/// 75% and 65%: the arrows and a column of navigation keys move in beside the main block, and
+/// the right Shift and the keys right of Space shrink to make room. Right Win gives way to Fn,
+/// which never reaches Windows.
+#[rustfmt::skip]
+const COLUMN: &[Place] = &[
+    ("PageUp", Some((15.0, R2, 1.0))),
+    ("PageDown", Some((15.0, R3, 1.0))),
+    ("ShiftRight", Some((12.25, R4, 1.75))),
+    ("ArrowUp", Some((14.0, R4, 1.0))),
+    ("End", Some((15.0, R4, 1.0))),
+    ("AltRight", Some((10.0, R5, 1.0))),
+    ("MetaRight", None),
+    ("ContextMenu", Some((11.0, R5, 1.0))),
+    ("ControlRight", Some((12.0, R5, 1.0))),
+    ("ArrowLeft", Some((13.0, R5, 1.0))),
+    ("ArrowDown", Some((14.0, R5, 1.0))),
+    ("ArrowRight", Some((15.0, R5, 1.0))),
+];
+
+/// 75%: the function row closes up (F1–F12 move left, beside Escape; see [`place`]) to fit
+/// three more keys at its end, and Home tops the column.
+const SEVENTY_FIVE: &[Place] = &[
+    ("PrintScreen", Some((13.0, R0, 1.0))),
+    ("Insert", Some((14.0, R0, 1.0))),
+    ("Delete", Some((15.0, R0, 1.0))),
+    ("Home", Some((15.0, R1, 1.0))),
+];
+
+/// 65%: Delete tops the column.
+const SIXTY_FIVE: &[Place] = &[("Delete", Some((15.0, R1, 1.0)))];
+
+/// 65% and 60%: no function row, so Escape takes Backquote's place.
+const NO_F_ROW: &[Place] = &[("Escape", Some((0.0, R1, 1.0))), ("Backquote", None)];
+
+/// Where `size` draws `key`, as (x, y, w) on the full-size grid, or `None` when it leaves the key
+/// out. Keys a compact size doesn't move stay put if they're in the main block (and, on 75%,
+/// the function row above it).
+fn place(size: Size, key: &KeyDef) -> Option<(f32, f32, f32)> {
+    let here = Some((key.x, key.y, key.w));
+    let moves: &[&[Place]] = match size {
+        Size::Full => return here,
+        Size::Tkl => return if is_numpad(key.code) { None } else { here },
+        Size::SeventyFive => &[COLUMN, SEVENTY_FIVE],
+        Size::SixtyFive => &[COLUMN, SIXTY_FIVE, NO_F_ROW],
+        Size::Sixty => &[NO_F_ROW],
+    };
+    if let Some(&(_, to)) = moves.iter().flat_map(|m| m.iter()).find(|(code, _)| *code == key.code) {
+        return to;
+    }
+    if key.y == R0 {
+        if size != Size::SeventyFive {
+            return None;
+        }
+        if let Some(n) = key.code.strip_prefix('F').and_then(|n| n.parse::<f32>().ok()) {
+            return Some((n, R0, 1.0)); // F1 at 1u, beside Escape, through F12 at 12u.
+        }
+    }
+    if key.x < NAV { here } else { None }
+}
+
 /// The board for `layout`. Notched caps (ISO Enter) come first, so the keys beside them are
 /// drawn, and hit, on top of the empty corner of their bounds.
 pub fn board(layout: Layout) -> Board {
@@ -282,10 +369,11 @@ pub fn board(layout: Layout) -> Board {
     let labels = legend_labels(layout.legend);
     let mut caps = Vec::with_capacity(KEYS.len() + 1);
     for (i, key) in KEYS.iter().enumerate() {
-        if (key.code == "IntlBackslash" && !iso) || (layout.size == Size::Tkl && is_numpad(key.code)) {
+        if key.code == "IntlBackslash" && !iso {
             continue;
         }
-        let mut cap = Cap { key: i, label: key.label, x: key.x, y: key.y, w: key.w, h: key.h, notch: 0.0 };
+        let Some((x, y, w)) = place(layout.size, key) else { continue };
+        let mut cap = Cap { key: i, label: key.label, x, y, w, h: key.h, notch: 0.0 };
         if iso {
             // Enter grows down into the home row, Backslash takes its old place there, and the
             // left Shift shortens to make room for IntlBackslash. UK punctuation by default.
@@ -310,11 +398,18 @@ pub fn board(layout: Layout) -> Board {
         caps.push(cap);
     }
     caps.sort_by_key(|cap| cap.notch == 0.0); // Stable: otherwise in KEYS order.
+    // Without a function row, everything moves up into its place.
+    let top = if layout.size.no_f_row() { R1 } else { R0 };
+    for cap in &mut caps {
+        cap.y -= top;
+    }
     let width = match layout.size {
         Size::Full => WIDTH_U,
         Size::Tkl => NAV + 3.0,
+        Size::SeventyFive | Size::SixtyFive => 16.0,
+        Size::Sixty => 15.0,
     } + if layout.split { SPLIT_GAP } else { 0.0 };
-    Board { caps, width, height: HEIGHT_U }
+    Board { caps, width, height: HEIGHT_U - top }
 }
 
 /// Labels that replace the QWERTY ones, indexed like [`KEYS`].
@@ -570,11 +665,41 @@ mod tests {
         assert_eq!(count(layout(Size::Tkl, Shape::Ansi, false)), 87);
         assert_eq!(count(layout(Size::Tkl, Shape::Iso, false)), 88);
         assert_eq!(count(layout(Size::Tkl, Shape::Iso, true)), 89, "Space in two halves");
+        assert_eq!(count(layout(Size::SeventyFive, Shape::Ansi, false)), 84);
+        assert_eq!(count(layout(Size::SixtyFive, Shape::Ansi, false)), 68);
+        assert_eq!(count(layout(Size::Sixty, Shape::Ansi, false)), 61);
+        assert_eq!(count(layout(Size::Sixty, Shape::Iso, false)), 62);
+    }
+
+    #[test]
+    fn compact_boards_fold_keys_in_beside_the_main_block() {
+        let at = |size, code| {
+            let b = board(layout(size, Shape::Ansi, false));
+            b.caps.iter().find(|c| KEYS[c.key].code == code).map(|c| (c.x, c.y, c.w))
+        };
+        assert_eq!(at(Size::SeventyFive, "F1"), Some((1.0, R0, 1.0)));
+        assert_eq!(at(Size::SeventyFive, "Delete"), Some((15.0, R0, 1.0)));
+        assert_eq!(at(Size::SeventyFive, "ArrowUp"), Some((14.0, R4, 1.0)));
+        assert_eq!(at(Size::SeventyFive, "ScrollLock"), None);
+        assert_eq!(at(Size::SixtyFive, "Escape"), Some((0.0, R0, 1.0)), "Escape in Backquote's place, moved up");
+        assert_eq!(at(Size::SixtyFive, "Delete"), Some((15.0, R0, 1.0)));
+        assert_eq!(at(Size::SixtyFive, "ArrowRight"), Some((15.0, R5 - R1, 1.0)));
+        assert_eq!(at(Size::SixtyFive, "Backquote"), None);
+        assert_eq!(at(Size::Sixty, "ShiftRight"), Some((12.25, R4 - R1, 2.75)));
+        assert_eq!(at(Size::Sixty, "ArrowUp"), None);
+        assert_eq!(at(Size::Sixty, "F5"), None);
+        let size = |s| {
+            let b = board(layout(s, Shape::Ansi, false));
+            (b.width, b.height)
+        };
+        assert_eq!(size(Size::SeventyFive), (16.0, HEIGHT_U));
+        assert_eq!(size(Size::SixtyFive), (16.0, 5.0));
+        assert_eq!(size(Size::Sixty), (15.0, 5.0));
     }
 
     #[test]
     fn every_board_fits_and_nothing_overlaps() {
-        for size in [Size::Full, Size::Tkl] {
+        for size in Size::ALL {
             for shape in [Shape::Ansi, Shape::Iso] {
                 for split in [false, true] {
                     let b = board(layout(size, shape, split));
@@ -632,7 +757,7 @@ mod tests {
 
     #[test]
     fn unknown_layout_values_fall_back_to_defaults() {
-        let l: Layout = serde_json::from_str(r#"{"size":"sixty","shape":"jis","split":true,"legend":"workman"}"#).unwrap();
+        let l: Layout = serde_json::from_str(r#"{"size":"forty","shape":"jis","split":true,"legend":"workman"}"#).unwrap();
         assert_eq!(l, Layout { split: true, ..Layout::default() });
     }
 

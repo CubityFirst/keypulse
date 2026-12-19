@@ -289,6 +289,7 @@ fn main() {
             ("keys-app", view::scene_keys_app),
             ("keys-layout", view::scene_keys_layout),
             ("keys-wide", view::scene_keys_wide),
+            ("keys-compact", view::scene_keys_compact),
             ("keys-app-menu", view::scene_keys_app_menu),
             ("keys-app-search", view::scene_keys_app_search),
             ("keys-heat-menu", view::scene_keys_heat_menu),
