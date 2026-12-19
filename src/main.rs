@@ -87,6 +87,8 @@ pub struct State {
     pub installed: bool,
     /// Checks GitHub releases for a newer keypulse; only runs in the installed copy.
     pub updater: update::Updater,
+    /// Where the window is, so Restart to update can open the new version in the same place.
+    pub placement: Option<rune::WindowPlacement>,
     pub start_with_windows: rune::LoginItemStatus,
     /// A Danger zone button pressed once; the next press clears that data.
     pub confirm_clear: Option<Danger>,
@@ -127,6 +129,7 @@ impl State {
             setup: None,
             installed: false,
             updater: update::Updater::default(),
+            placement: None,
             start_with_windows: rune::LoginItemStatus::Disabled,
             confirm_clear: None,
             settings_message: None,
@@ -276,7 +279,15 @@ fn main() {
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
     })
-    .titlebar(Titlebar::new(view::TITLEBAR_H));
+    .titlebar(Titlebar::new(view::TITLEBAR_H))
+    .on_placement(|s: &mut State, placement, _| {
+        s.placement = Some(placement);
+        false
+    });
+    // Restart to update saved where the window was; open the new version there.
+    if let Some(placement) = store.take_window() {
+        app = app.window_placement(placement);
+    }
     let handle = app.handle();
 
     let (command_tx, command_rx) = mpsc::channel();
