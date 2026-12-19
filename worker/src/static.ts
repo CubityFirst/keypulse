@@ -56,6 +56,7 @@ a:hover { text-decoration-color: currentColor; }
 :focus-visible { outline: 1px solid var(--glow-edge); outline-offset: 2px; border-radius: 4px; }
 
 .top { display: flex; align-items: center; gap: 24px; padding: 14px 28px; border-bottom: 1px solid var(--edge); }
+@media (max-width: 760px) { .top { flex-wrap: wrap; gap: 12px 16px; padding: 12px 16px; } }
 .brand { font-weight: 650; font-size: 15px; letter-spacing: -0.01em; text-decoration: none; display: flex; align-items: center; gap: 10px; }
 .brand-mark { width: 18px; height: 18px; flex: none; }
 .nav { display: flex; gap: 4px; flex: 1; }
@@ -141,6 +142,7 @@ input[type=text] { font: 400 13px var(--sans); color: var(--text); background: v
 input[type=text]:focus { outline: none; border-color: var(--glow-edge); box-shadow: 0 0 0 3px var(--glow); }
 form.inline { display: inline; margin: 0; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.row.center { justify-content: center; }
 
 .secret { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px solid var(--glow-edge); border-radius: 8px; padding: 10px 12px; box-shadow: 0 0 24px var(--glow); }
 .secret code { flex: 1; font: 500 13px var(--mono); word-break: break-all; user-select: all; }
