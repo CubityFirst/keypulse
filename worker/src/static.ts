@@ -27,6 +27,8 @@ export const CSS = String.raw`
 	--glow-text: oklch(1 0 0);
 	--bar: oklch(0.9 0 0);
 	--halo: 0 0 32px oklch(1 0 0 / 0.05);
+	--danger: oklch(0.7 0.17 25);
+	--danger-edge: oklch(0.7 0.17 25 / 0.45);
 	--sans: ui-sans-serif, system-ui, "Segoe UI Variable Text", "Segoe UI", sans-serif;
 	--mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace;
 }
@@ -46,6 +48,8 @@ export const CSS = String.raw`
 		--glow-text: oklch(0 0 0);
 		--bar: oklch(0.25 0 0);
 		--halo: 0 1px 2px oklch(0 0 0 / 0.04);
+		--danger: oklch(0.52 0.19 27);
+		--danger-edge: oklch(0.52 0.19 27 / 0.4);
 	}
 }
 * { box-sizing: border-box; }
@@ -189,6 +193,14 @@ fieldset.keyboard legend { padding: 0; margin-bottom: 8px; }
 .kb-preview { border: 1px solid var(--edge); border-radius: 10px; padding: 10px; }
 .notice.ok { color: var(--text); }
 .notice.bad { color: var(--text); border-color: var(--glow-edge); }
+.panel.danger { border-color: var(--danger-edge); }
+.panel.danger h2 { color: var(--danger); }
+.danger-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 20px; align-items: end; }
+.danger-row .hint { margin: 4px 0 0; max-width: 560px; }
+.danger-form { display: grid; gap: 10px; justify-items: start; }
+.btn.danger { color: var(--danger); border-color: var(--danger-edge); background: transparent; }
+.btn.danger:hover { background: var(--danger); color: var(--bg); border-color: var(--danger); box-shadow: none; }
+@media (max-width: 640px) { .danger-row { grid-template-columns: 1fr; } }
 .public-head { margin-bottom: 8px; }
 .public-head h1 { font: 650 28px/1.2 var(--mono); letter-spacing: -0.02em; }
 .heat-controls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }

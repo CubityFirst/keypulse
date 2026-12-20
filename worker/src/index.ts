@@ -27,7 +27,15 @@ import {
 	loadProfileSettings,
 } from "./profile.ts";
 import { ASSET_VERSION, CSS, FAVICON_SVG, JS } from "./static.ts";
-import { deleteAppData, hasAppData, listDevices, listTokens, loadDashboard } from "./stats.ts";
+import {
+	deleteAllData,
+	deleteAppData,
+	hasAnyData,
+	hasAppData,
+	listDevices,
+	listTokens,
+	loadDashboard,
+} from "./stats.ts";
 import { mintUploadToken } from "./tokens.ts";
 import { isSameOrigin, json, redirect } from "./util.ts";
 import * as views from "./views.ts";
@@ -155,9 +163,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (pathname === "/app/connect" && method === "POST") return handleConnectPost(request, session);
 
 	if (pathname === "/account" && method === "GET") {
-		const [profile, hasApps] = await Promise.all([
+		const [profile, hasApps, hasData] = await Promise.all([
 			loadProfileSettings(session.user.sub),
 			hasAppData(session.user.sub),
+			hasAnyData(session.user.sub),
 		]);
 		const key = url.searchParams.get("profile");
 		let flash: { message: string; ok: boolean } | null = null;
@@ -170,7 +179,13 @@ async function route(request: Request, url: URL): Promise<Response> {
 			flash = { message: PROFILE_MESSAGES[key] + extra, ok: key === "saved" };
 		}
 		const apps = { hasData: hasApps, deleted: url.searchParams.get("apps") === "deleted" };
-		return views.page(views.accountPage(session, profile, url.origin, flash, apps), {
+		const dataParam = url.searchParams.get("data");
+		const danger = {
+			hasData,
+			cleared: dataParam === "cleared",
+			mismatch: dataParam === "confirm",
+		};
+		return views.page(views.accountPage(session, profile, url.origin, flash, apps, danger), {
 			title: "Account",
 			session,
 			nav: "/account",
@@ -182,6 +197,14 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (pathname === "/account/apps/delete" && method === "POST") {
 		await deleteAppData(session.user.sub);
 		return redirect("/account?apps=deleted#apps");
+	}
+	if (pathname === "/account/data/delete" && method === "POST") {
+		// Typed confirmation, checked here too, so a stray or scripted POST can't wipe everything.
+		const typed = (await request.formData()).get("confirm");
+		if (typeof typed !== "string" || typed.trim().toLowerCase() !== views.CLEAR_PHRASE)
+			return redirect("/account?data=confirm#danger");
+		await deleteAllData(session.user.sub);
+		return redirect("/account?data=cleared#danger");
 	}
 
 	return views.page(views.notFound(), { title: "Not found", session, status: 404 });

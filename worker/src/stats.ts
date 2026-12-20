@@ -144,6 +144,28 @@ export async function deleteAppData(sub: string): Promise<void> {
 	]);
 }
 
+/** Tables holding uploaded counts. Account deletion (syncDeletedUsers) also clears these. */
+const DATA_TABLES = ["batches", "devices", "key_totals", "daily", "app_daily"] as const;
+
+export async function hasAnyData(sub: string): Promise<boolean> {
+	const row = await env.DB.prepare(
+		"SELECT EXISTS(SELECT 1 FROM batches WHERE user_sub = ?1) OR EXISTS(SELECT 1 FROM devices WHERE user_sub = ?1) has_data",
+	)
+		.bind(sub)
+		.first<{ has_data: number }>();
+	return row?.has_data === 1;
+}
+
+/**
+ * Deletes every count the user has uploaded, in one transaction. Keeps the account, sign-in,
+ * upload tokens and profile settings, so connected apps carry on and start a fresh history.
+ */
+export async function deleteAllData(sub: string): Promise<void> {
+	await env.DB.batch(
+		DATA_TABLES.map((t) => env.DB.prepare(`DELETE FROM ${t} WHERE user_sub = ?`).bind(sub)),
+	);
+}
+
 export async function listTokens(sub: string): Promise<UploadToken[]> {
 	const res = await env.DB.prepare(
 		`SELECT id, label, hint, created_at, last_used_at FROM upload_tokens
