@@ -832,6 +832,7 @@ export function accountPage(
 	origin: string,
 	flash: { message: string; ok: boolean } | null,
 	apps: { hasData: boolean; deleted: boolean },
+	danger: DangerState = { hasData: false, cleared: false, mismatch: false },
 ): Raw {
 	const u = session.user;
 	return html`<div class="row profile">
@@ -841,7 +842,59 @@ export function accountPage(
 				<div class="muted">${u.email ?? ""}</div>
 			</div>
 		</div>
-		${profilePanel(profile, origin, flash)} ${appsAccountPanel(apps)}`;
+		${profilePanel(profile, origin, flash)} ${appsAccountPanel(apps)} ${dangerPanel(danger)}`;
+}
+
+/** What the user types to confirm "Clear all data". Compared trimmed and lowercased. */
+export const CLEAR_PHRASE = "delete";
+
+export interface DangerState {
+	hasData: boolean;
+	cleared: boolean;
+	/** The last attempt was sent without the confirmation phrase. */
+	mismatch: boolean;
+}
+
+function dangerPanel(d: DangerState): Raw {
+	return html`<section class="panel danger" id="danger" aria-labelledby="h-danger">
+		<div class="panel-head"><h2 id="h-danger">Danger zone</h2></div>
+		${d.cleared ? html`<p class="notice ok" role="status">All your data was deleted.</p>` : ""}
+		${
+			d.mismatch
+				? html`<p class="notice bad" role="alert">
+						Nothing was deleted. Type <b class="mono">${CLEAR_PHRASE}</b> to confirm.
+					</p>`
+				: ""
+		}
+		<div class="danger-row">
+			<div>
+				<b class="ink">Clear all data</b>
+				<p class="hint">
+					Permanently deletes every count you've uploaded: keys, clicks, scroll, mouse travel, the
+					heatmap, your timeline, app history and the device list. Your account, handle, profile
+					settings and upload tokens stay, so connected apps keep uploading and start a fresh
+					history. The keypulse app's own local stats aren't touched. This can't be undone.
+				</p>
+			</div>
+			${
+				d.hasData
+					? html`<form method="post" action="/account/data/delete" class="danger-form">
+							<label class="field"
+								><span class="muted"
+									>Type <b class="mono ink">${CLEAR_PHRASE}</b> to confirm</span
+								><input
+									type="text"
+									name="confirm"
+									required
+									autocomplete="off"
+									spellcheck="false"
+							/></label>
+							<button class="btn danger" type="submit">Clear all data</button>
+						</form>`
+					: html`<p class="muted note">No uploaded data stored.</p>`
+			}
+		</div>
+	</section>`;
 }
 
 function appsAccountPanel(apps: { hasData: boolean; deleted: boolean }): Raw {

@@ -45,6 +45,14 @@ Daily totals are bucketed by the UTC day the batch ended.
 - **Who sees it:** only the owner, in the overview's "Apps you type in" panel. It follows the device and range filters, and a known program shows a friendly name (`code.exe` is "VS Code"). Per-app counts never appear on public profiles.
 - **Deleting:** `POST /account/apps/delete`, from the Account page, clears `app_daily` and `batches.apps` and leaves every other count. Account deletion removes `app_daily` too.
 
+## Clear all data
+
+The Account page's "Danger zone" panel posts to `POST /account/data/delete` with `confirm=delete`. Any other `confirm` value changes nothing and redirects to `/account?data=confirm`.
+
+- **Deletes:** every `batches`, `devices`, `key_totals`, `daily` and `app_daily` row for the user, in one D1 batch.
+- **Keeps:** the user row (handle, profile visibility, keyboard layout), sessions and upload tokens. Connected apps keep uploading into a fresh history.
+- **Batch ids:** these are cleared too, so a batch the app re-sends after the wipe is stored as new. The app only re-sends batches that never got a 2xx, so in practice it only re-sends batches that were in flight.
+
 ## `GET /v1/me`
 
 Uses the same `Authorization: Bearer kp_…` check as ingest, so an unknown or revoked token gets `401`.

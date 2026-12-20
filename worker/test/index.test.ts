@@ -917,7 +917,7 @@ describe("app tracking", () => {
 				headers: { Cookie: `__Host-kp_session=${cookie}` },
 				redirect: "manual",
 			});
-		const post = (path: string, origin = ORIGIN) =>
+		const post = (path: string, origin = ORIGIN, body = "") =>
 			exports.default.fetch(`${ORIGIN}${path}`, {
 				method: "POST",
 				headers: {
@@ -925,7 +925,7 @@ describe("app tracking", () => {
 					Origin: origin,
 					"Content-Type": "application/x-www-form-urlencoded",
 				},
-				body: "",
+				body,
 				redirect: "manual",
 			});
 		return { token, get, post };
@@ -1041,6 +1041,46 @@ describe("app tracking", () => {
 		const page = await (await u.get("/account?apps=deleted")).text();
 		expect(page).toContain("App history deleted.");
 		expect(page).toContain("No app data stored.");
+	});
+
+	it("clears all uploaded data only with the typed confirmation, keeping the account", async () => {
+		const sub = "pub-clear-all";
+		const u = await appUser(sub);
+		await ingest(u.token, recent({ "code.exe": 9 }));
+		const count = async (table: string) =>
+			env.DB.prepare(`SELECT count(*) n FROM ${table} WHERE user_sub = ?`).bind(sub).first("n");
+		const tables = ["batches", "devices", "key_totals", "daily", "app_daily"];
+		for (const t of tables) expect(await count(t)).toBeGreaterThan(0);
+		const before = await (await u.get("/account")).text();
+		expect(before).toContain("Danger zone");
+		expect(before).toContain('action="/account/data/delete"');
+
+		expect(
+			(await u.post("/account/data/delete", "https://evil.example", "confirm=delete")).status,
+		).toBe(403);
+		const wrong = await u.post("/account/data/delete", ORIGIN, "confirm=nope");
+		expect(wrong.headers.get("Location")).toBe("/account?data=confirm#danger");
+		const empty = await u.post("/account/data/delete");
+		expect(empty.headers.get("Location")).toBe("/account?data=confirm#danger");
+		for (const t of tables) expect(await count(t)).toBeGreaterThan(0);
+		expect(await (await u.get("/account?data=confirm")).text()).toContain("Nothing was deleted.");
+
+		const res = await u.post("/account/data/delete", ORIGIN, "confirm=%20DELETE%20");
+		expect(res.status).toBe(303);
+		expect(res.headers.get("Location")).toBe("/account?data=cleared#danger");
+		for (const t of tables) expect(await count(t)).toBe(0);
+		expect(await count("upload_tokens")).toBe(1);
+		expect(
+			await env.DB.prepare("SELECT count(*) n FROM users WHERE sub = ?").bind(sub).first("n"),
+		).toBe(1);
+
+		const after = await (await u.get("/account?data=cleared")).text();
+		expect(after).toContain("All your data was deleted.");
+		expect(after).toContain("No uploaded data stored.");
+
+		// The same token keeps working and starts a fresh history.
+		expect((await ingest(u.token, recent({}))).status).toBe(200);
+		expect(await count("daily")).toBe(1);
 	});
 });
 
