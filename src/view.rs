@@ -17,7 +17,7 @@ use rune::{
 use crate::State;
 use crate::account;
 use crate::connect;
-use crate::heatmap::{self, HeatView};
+use crate::heatmap::{self, Display, desktop_bounds};
 use crate::history::{self, Day, DaysView, Range};
 use crate::install;
 use crate::palette::{self, Palette, Scale};
@@ -197,8 +197,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         content.child(header(s, &m)).child(body).child(footer(s, &m, cx.system_reduced_transparency()))
     };
     let root = col().key("root").w_full().h_full().fill(m.bg).child(titlebar).child(content);
-    let on_keys = s.page == Page::Keys && s.setup.is_none() && !s.settings_open;
+    let on = |page: Page| s.page == page && s.setup.is_none() && !s.settings_open;
+    let on_keys = on(Page::Keys);
     // Over everything else, so nothing clips them.
+    if let Some(active) = s.picture_menu
+        && on(Page::Screen)
+    {
+        return root.child(picture_menu(s, active, &m));
+    }
     match (&s.app_menu, &s.heat_menu) {
         (Some(menu), _) if on_keys && shows_app_picker(s) => root.child(app_menu(s, menu, &m)),
         (_, Some(menu)) if on_keys => root.child(heat_menu(s, menu, &m)),
@@ -245,7 +251,10 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(settings_tab(SettingsTab::Keyboard, "settings/tab/keyboard", "Keyboard"))
             .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
-    let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| s.page = page);
+    let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| {
+        s.page = page;
+        s.picture_message = None;
+    });
     strip
         .child(icon_tab("tab/settings", "Settings", &GEAR, m, |s: &mut State| {
             s.settings_open = true;
@@ -736,10 +745,19 @@ fn keyboard_preview(s: &State, board: &Board, m: &Mono) -> El {
 /// `top` laid over opaque `base`, blended on sRGB-encoded values as the renderer does, so a
 /// solid colour matches a see-through layer drawn over the same base.
 fn over(base: Color, top: Color) -> Color {
-    let encode = |c: f32| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let encode = srgb_encode;
     let decode = |c: f32| if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
     let mix = |b: f32, t: f32| decode(encode(b) + (encode(t) - encode(b)) * top.a);
     Color { r: mix(base.r, top.r), g: mix(base.g, top.g), b: mix(base.b, top.b), a: 1.0 }
+}
+
+fn srgb_encode(c: f32) -> f32 {
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// An opaque colour as sRGB bytes.
+fn srgb_bytes(c: Color) -> [u8; 3] {
+    [c.r, c.g, c.b].map(|c| (srgb_encode(c).clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// The gap between keys `u` points to the key unit: [`GAP`] at full size, less on smaller boards.
@@ -893,11 +911,11 @@ fn date_input(key: &'static str, label: &'static str, edit: &TextEdit, m: &Mono,
 }
 
 /// The Screen page: every display, laid out as they're arranged, with the click or hover heatmap
-/// drawn over it and a picker under them to switch between the two.
+/// drawn over it and, under them, a picker to switch between the two and a button to save them.
 fn heatmap(s: &State, m: &Mono) -> El {
     let heat = &s.heat;
     let clicks = s.heat_layer == heatmap::Layer::Clicks;
-    let Some(bounds) = desktop_bounds(heat) else {
+    let Some(bounds) = desktop_bounds(&heat.displays) else {
         return text("Looking for displays…").key("heatmap/empty").font(BODY).color(m.dim);
     };
     let [left, top, width, height] = bounds;
@@ -957,14 +975,17 @@ fn heatmap(s: &State, m: &Mono) -> El {
         .gap(12.0)
         .items_center()
         .child(desktop)
-        .child(text(caption).key("heatmap/caption").font(SMALL).color(m.dim))
-        .child(layer_bar(s, m))
+        .child(text(s.picture_message.clone().unwrap_or(caption)).key("heatmap/caption").font(SMALL).color(m.dim).max_w(HEAT_AREA.0).truncate())
+        .child(row().gap(12.0).items_center().child(layer_bar(s, m)).child(picture_button(s, m)))
 }
 
 /// Switches the Screen page between the click and hover heatmaps.
 fn layer_bar(s: &State, m: &Mono) -> El {
     let layer = |layer: heatmap::Layer, key: &'static str, label: &'static str| {
-        tab(key, label, s.heat_layer == layer, m, move |s: &mut State| s.heat_layer = layer)
+        tab(key, label, s.heat_layer == layer, m, move |s: &mut State| {
+            s.heat_layer = layer;
+            s.picture_message = None;
+        })
     };
     row()
         .key("heatmap/layers")
@@ -975,15 +996,127 @@ fn layer_bar(s: &State, m: &Mono) -> El {
         .child(layer(heatmap::Layer::Hover, "heatmap/layer/hover", "Hover"))
 }
 
-/// The rectangle around every display, `[x, y, w, h]` in physical pixels.
-fn desktop_bounds(heat: &HeatView) -> Option<[i32; 4]> {
-    let first = heat.displays.first()?.rect;
-    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0] + first[2], first[1] + first[3]);
-    for d in &heat.displays[1..] {
-        let [x, y, w, h] = d.rect;
-        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+/// Saves the heatmap showing as a full-size image. With several displays it opens
+/// [`picture_menu`] to pick which; a lone one goes straight to the file dialog.
+fn picture_button(s: &State, m: &Mono) -> El {
+    let several = s.heat.displays.len() > 1;
+    let inks = picture_inks(m);
+    let button = row()
+        .key("heatmap/save")
+        .role("button")
+        .label("Save image")
+        .help("Save this heatmap as a full-size image")
+        .focusable(true)
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .hover_fill(m.key_hover)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.heat.displays.len() > 1 {
+                s.picture_menu = if s.picture_menu.is_none() { Some(0) } else { None };
+            } else {
+                save_picture(s, 0, inks, tx);
+            }
+        })
+        .child(icon(&DOWNLOAD, 14.0).color(m.dim))
+        .child(text("Save image").font(LABEL).color(m.text));
+    if several { button.expanded(s.picture_menu.is_some()).child(icon(&CHEVRON_DOWN, 14.0).color(m.dim)) } else { button }
+}
+
+/// What the Save image menu offers: every display in one image, then each on its own.
+fn picture_options(displays: &[Display]) -> Vec<(String, [i32; 2])> {
+    let all = desktop_bounds(displays).map(|[_, _, w, h]| ("All displays".to_owned(), [w, h]));
+    let each = displays.iter().map(|d| (format!("Display {}{}", d.number, if d.primary { " · main" } else { "" }), [d.rect[2], d.rect[3]]));
+    all.into_iter().chain(each).collect()
+}
+
+/// The Save image menu, open over the Screen page above its button. Up and Down move through it,
+/// Enter picks, and Escape or a press outside closes it.
+fn picture_menu(s: &State, active: usize, m: &Mono) -> El {
+    let inks = picture_inks(m);
+    let options = picture_options(&s.heat.displays);
+    let last = options.len().saturating_sub(1);
+    let active = active.min(last);
+    let mut list = col()
+        .key("heatmap/save/menu")
+        .role("menu")
+        .label("Save image")
+        .w(230.0)
+        .padding(6.0)
+        .gap(1.0)
+        .radius(10.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .shadow(8.0, 28.0, oklcha(0.0, 0.0, 0.0, if m.dark { 0.5 } else { 0.16 }))
+        .anchored("heatmap/save", Side::Top, rune::Align::End, 6.0)
+        .modal(true, |s: &mut State| s.picture_menu = None)
+        .focus_return("heatmap/save")
+        .on_key_preview(move |s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
+            match ev.key {
+                rune::Key::Down => s.picture_menu = Some((active + 1).min(last)),
+                rune::Key::Up => s.picture_menu = Some(active.saturating_sub(1)),
+                rune::Key::Enter => save_picture(s, active, inks, tx),
+                _ => return false,
+            }
+            true
+        });
+    for (i, (label, [w, h])) in options.into_iter().enumerate() {
+        let mut option = row()
+            .key(format!("heatmap/save/{i}"))
+            .role("menuitem")
+            .label(format!("{label}, {w} × {h}"))
+            .w_full()
+            .h(APP_MENU_ROW_H)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .radius(5.0)
+            .hover_fill(m.key_hover)
+            .on_press(move |s: &mut State, tx: &mut Tx| save_picture(s, i, inks, tx))
+            .child(text(label).font(LABEL).color(m.text).grow(1.0))
+            .child(text(format!("{w}×{h}")).font(SMALL).color(m.label));
+        if i == active {
+            option = option.fill(m.key_hover);
+        }
+        list = list.child(option);
     }
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    list
+}
+
+/// Asks where to save option `i` of [`picture_options`], then has the sync thread draw and write it.
+fn save_picture(s: &mut State, i: usize, inks: heatmap::Inks, tx: &mut Tx) {
+    s.picture_menu = None;
+    s.picture_message = None;
+    let (displays, which) = match i.checked_sub(1).and_then(|i| s.heat.displays.get(i)) {
+        Some(d) => (vec![d.clone()], format!("display-{}", d.number)),
+        None if s.heat.displays.len() == 1 => (s.heat.displays.clone(), "display-1".to_owned()),
+        None => (s.heat.displays.clone(), "all-displays".to_owned()),
+    };
+    let layer = s.heat_layer;
+    let kind = if layer == heatmap::Layer::Clicks { "clicks" } else { "hover" };
+    let options = rune::FileDialogOptions {
+        title: "Save heatmap image".into(),
+        file_name: Some(format!("keypulse-{kind}-{which}-{}.png", history::format(s.days.today))),
+        ..Default::default()
+    }
+    .filter("PNG image", &["png"]);
+    tx.save_file(options, move |s: &mut State, result, _| match result {
+        Ok(Some(path)) => {
+            s.picture_message = Some("Saving image…".into());
+            s.send(Command::SavePicture(heatmap::Picture { displays, layer, inks }, path));
+        }
+        Ok(None) => {}
+        Err(err) => s.picture_message = Some(format!("Couldn't save the image: {err}")),
+    });
+}
+
+/// The Screen page's colours, for a picture that matches it.
+fn picture_inks(m: &Mono) -> heatmap::Inks {
+    heatmap::Inks { ground: srgb_bytes(m.bg), display: srgb_bytes(m.key), edge: srgb_bytes(over(m.key, m.edge)), heat: srgb_bytes(m.text) }
 }
 
 /// A key-like element shaded by `heat` (how busy it was, 0–1, and its tooltip), with a glow
@@ -2301,6 +2434,12 @@ static UPLOAD: Icon = Icon {
     body: r#"<path d="M12 15V3" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M17 8l-5-5-5 5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static DOWNLOAD: Icon = Icon {
+    name: "keypulse-download",
+    view: 24.0,
+    body: r#"<path d="M12 3v12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 10l5 5 5-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 static GEAR: Icon = Icon {
     name: "keypulse-gear",
     view: 24.0,
@@ -2515,6 +2654,11 @@ pub fn scene_clicks(s: &mut State) {
 pub fn scene_hover(s: &mut State) {
     scene_clicks(s);
     s.heat_layer = heatmap::Layer::Hover;
+}
+
+pub fn scene_clicks_save_menu(s: &mut State) {
+    scene_clicks(s);
+    s.picture_menu = Some(0);
 }
 
 pub fn scene_setup(s: &mut State) {
@@ -2792,11 +2936,45 @@ mod tests {
     }
 
     #[test]
-    fn desktop_bounds_cover_every_display() {
-        let mut heat = heatmap::demo();
-        assert_eq!(desktop_bounds(&heat), Some([0, 0, 4480, 1440]));
-        heat.displays.clear();
-        assert_eq!(desktop_bounds(&heat), None);
+    fn saves_a_picture_of_every_display_or_just_one() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        rt.state.commands = Some(tx);
+        rt.state.heat = heatmap::demo();
+        rt.state.page = Page::Screen;
+        rt.state.heat_layer = heatmap::Layer::Hover;
+        rt.frame(0.0);
+        let save = |rt: &mut Runtime<State>, answer: Option<&str>| {
+            let name = rt.file_dialog().and_then(|(_, o)| o.file_name.clone()).expect("asks where to save");
+            rt.resolve_file_dialog(answer.map(Into::into)).unwrap();
+            rt.frame(1.0 / 60.0);
+            let sent = rx.try_iter().find_map(|c| if let Command::SavePicture(p, path) = c { Some((p, path)) } else { None });
+            (name, sent)
+        };
+
+        press(&mut rt, "heatmap/save");
+        press(&mut rt, "heatmap/save/0");
+        assert!(rt.state.picture_menu.is_none(), "picking closes the menu");
+        let (name, sent) = save(&mut rt, Some("all.png"));
+        assert!(name.starts_with("keypulse-hover-all-displays-") && name.ends_with(".png"), "{name}");
+        let (picture, path) = sent.expect("drawn and saved");
+        assert_eq!((picture.displays.len(), picture.layer, path), (2, heatmap::Layer::Hover, "all.png".into()));
+        assert!(rt.state.picture_message.is_some());
+
+        press(&mut rt, "heatmap/save");
+        press(&mut rt, "heatmap/save/2");
+        let (name, sent) = save(&mut rt, Some("two.png"));
+        assert!(name.starts_with("keypulse-hover-display-2-"), "{name}");
+        let (picture, _) = sent.unwrap();
+        assert_eq!(picture.displays.iter().map(|d| d.number).collect::<Vec<_>>(), [2]);
+
+        rt.state.heat.displays.truncate(1);
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "heatmap/save");
+        assert!(rt.state.picture_menu.is_none(), "one display: nothing to pick");
+        let (name, sent) = save(&mut rt, None);
+        assert!(name.starts_with("keypulse-hover-display-1-"), "{name}");
+        assert!(sent.is_none(), "cancelling saves nothing");
     }
 
     #[test]

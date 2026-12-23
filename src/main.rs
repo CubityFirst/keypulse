@@ -61,6 +61,10 @@ pub struct State {
     pub heat: HeatView,
     /// Which heatmap the Screen page draws over the displays.
     pub heat_layer: heatmap::Layer,
+    /// The open Save image menu on the Screen page, as the row the arrow keys are on.
+    pub picture_menu: Option<usize>,
+    /// How saving a heatmap picture is going, or went.
+    pub picture_message: Option<String>,
     /// Counts per day, for the keyboard heatmap.
     pub days: DaysView,
     /// Which days the keyboard heatmap covers.
@@ -123,6 +127,8 @@ impl State {
             page: Page::default(),
             heat: HeatView::default(),
             heat_layer: heatmap::Layer::default(),
+            picture_menu: None,
+            picture_message: None,
             days: DaysView { today: history::today(), ..DaysView::default() },
             range: Range::default(),
             key_app: None,
@@ -309,6 +315,7 @@ fn main() {
             ("apps-off", view::scene_apps_off),
             ("clicks", view::scene_clicks),
             ("hover", view::scene_hover),
+            ("clicks-save-menu", view::scene_clicks_save_menu),
             ("setup", view::scene_setup),
             ("setup-options", view::scene_setup_options),
         ],

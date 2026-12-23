@@ -3,6 +3,7 @@
 //! The input hook reports where buttons went down and how long the pointer rested at each
 //! position ([`Event`]). The sync thread bins those into a coarse grid per display
 //! ([`Heatmap::record`]) and renders each grid into a live [`Pixels`] image the window shows.
+//! [`Picture`] redraws those at the displays' own resolution, to save as a PNG.
 //!
 //! Heatmaps stay on this computer (`heatmap.json`); they are never uploaded. They hold
 //! positions only, binned into cells, with no timing or order.
@@ -305,6 +306,98 @@ fn blur(src: &[f32], cols: usize, rows: usize, sigma: f32) -> Vec<f32> {
     pass(&pass(src, true), false)
 }
 
+/// The rectangle around every display, `[x, y, w, h]` in physical pixels.
+pub fn desktop_bounds(displays: &[Display]) -> Option<[i32; 4]> {
+    let first = displays.first()?.rect;
+    let (mut x0, mut y0, mut x1, mut y1) = (first[0], first[1], first[0] + first[2], first[1] + first[3]);
+    for d in &displays[1..] {
+        let [x, y, w, h] = d.rect;
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+    }
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// The colours of a [`Picture`], as sRGB bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inks {
+    /// Around displays that don't fill the picture between them.
+    pub ground: [u8; 3],
+    /// A display where nothing happened.
+    pub display: [u8; 3],
+    /// The outline of each display, when there's more than one.
+    pub edge: [u8; 3],
+    /// Full heat.
+    pub heat: [u8; 3],
+}
+
+/// One heatmap at full size: a pixel of the picture for every pixel of the displays in it, laid
+/// out as they're arranged.
+#[derive(Clone)]
+pub struct Picture {
+    pub displays: Vec<Display>,
+    pub layer: Layer,
+    pub inks: Inks,
+}
+
+impl Picture {
+    /// The outline's thickness in pixels, inside each display.
+    const EDGE: usize = 3;
+
+    /// Draws the heat as it is now and encodes it as a PNG. Slow (every pixel of every display),
+    /// so call it off the UI and sync threads.
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        let (width, height, rgba) = self.draw()?;
+        rune::encode_png_rgba8(width, height, &rgba).map_err(|err| err.to_string())
+    }
+
+    /// The picture as RGBA, rows top first, after its width and height.
+    fn draw(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let [left, top, width, height] = desktop_bounds(&self.displays).ok_or("no displays to draw")?;
+        let (width, height) = (width as usize, height as usize);
+        let [r, g, b] = self.inks.ground;
+        let mut rgba = [r, g, b, 255].repeat(width * height);
+        for d in &self.displays {
+            let pixels = match self.layer {
+                Layer::Clicks => &d.clicks,
+                Layer::Hover => &d.hover,
+            };
+            let (cols, rows, heat) = pixels.to_rgba().ok_or("the heatmap isn't ready yet")?;
+            let heat: Vec<f32> = heat.as_chunks::<4>().0.iter().map(|px| px[3] as f32 / 255.0).collect();
+            let [x, y, w, h] = [d.rect[0] - left, d.rect[1] - top, d.rect[2], d.rect[3]].map(|v| v as usize);
+            let edge = if self.displays.len() > 1 { Self::EDGE } else { 0 };
+            let (across, down) = (cubic(cols as usize, w), cubic(rows as usize, h));
+            for (py, (rows, weights)) in down.iter().enumerate() {
+                let line: Vec<f32> = (0..cols as usize).map(|c| (0..4).map(|k| heat[rows[k] * cols as usize + c] * weights[k]).sum()).collect();
+                let start = ((y + py) * width + x) * 4;
+                for (px, (out, (cells, weights))) in rgba[start..start + w * 4].as_chunks_mut::<4>().0.iter_mut().zip(&across).enumerate() {
+                    let on_edge = px < edge || py < edge || px + edge >= w || py + edge >= h;
+                    let under = if on_edge { self.inks.edge } else { self.inks.display };
+                    let level: f32 = (0..4).map(|k| line[cells[k]] * weights[k]).sum();
+                    for c in 0..3 {
+                        let (from, to) = (under[c] as f32, self.inks.heat[c] as f32);
+                        out[c] = (from + (to - from) * level).round() as u8;
+                    }
+                }
+            }
+        }
+        Ok((width as u32, height as u32, rgba))
+    }
+}
+
+/// For each of `n` pixels along a side of `cells` cells, the four nearest cells and how much of
+/// each to take: a cubic B-spline, which has no visible cell edges at any size.
+fn cubic(cells: usize, n: usize) -> Vec<([usize; 4], [f32; 4])> {
+    let at = |i: f32| i.clamp(0.0, cells as f32 - 1.0) as usize;
+    (0..n)
+        .map(|p| {
+            let u = (p as f32 + 0.5) * cells as f32 / n as f32 - 0.5;
+            let (i, f) = (u.floor(), u - u.floor());
+            let weights = [(1.0 - f).powi(3), 3.0 * f.powi(3) - 6.0 * f * f + 4.0, -3.0 * f.powi(3) + 3.0 * f * f + 3.0 * f + 1.0, f.powi(3)];
+            ([at(i - 1.0), at(i), at(i + 1.0), at(i + 2.0)], weights.map(|w| w / 6.0))
+        })
+        .collect()
+}
+
 /// Two displays of made-up activity, for headless renders (`--scene clicks`, `--scene hover`).
 pub fn demo() -> HeatView {
     let mut heat = Heatmap::new(HeatSaved::default());
@@ -420,6 +513,43 @@ mod tests {
         let view = heat.render();
         let peak = |p: &Pixels| p.to_rgba().unwrap().2.chunks(4).map(|px| px[3]).max().unwrap();
         assert!(peak(&view.displays[0].clicks) > peak(&view.displays[1].clicks));
+    }
+
+    #[test]
+    fn desktop_bounds_cover_every_display() {
+        assert_eq!(desktop_bounds(&demo().displays), Some([0, 0, 4480, 1440]));
+        assert_eq!(desktop_bounds(&[]), None);
+    }
+
+    #[test]
+    fn pictures_are_full_size_and_put_heat_where_it_happened() {
+        let mut heat = Heatmap::new(HeatSaved::default());
+        heat.set_monitors(vec![
+            Monitor { device: "A".into(), x: -320, y: 0, w: 320, h: 180, primary: false },
+            Monitor { device: "B".into(), x: 0, y: 60, w: 640, h: 360, primary: true },
+        ]);
+        heat.record(Event::Click { x: 480, y: 150 });
+        let displays = heat.render().displays;
+        let inks = Inks { ground: [0; 3], display: [20; 3], edge: [40; 3], heat: [250; 3] };
+        let draw = |displays: Vec<Display>, layer| {
+            let (w, h, rgba) = Picture { displays, layer, inks }.draw().unwrap();
+            (w, h, move |x: u32, y: u32| rgba[((y * w + x) * 4) as usize])
+        };
+
+        let (w, h, at) = draw(displays.clone(), Layer::Clicks);
+        assert_eq!((w, h), (960, 420), "everything between the displays' outer edges");
+        assert_eq!(at(100, 300), 0, "below the short display");
+        assert_eq!(at(100, 100), 20, "a display nobody clicked");
+        assert_eq!(at(320, 200), 40, "the edge between displays");
+        assert!(at(320 + 480, 150) > 200, "the click");
+
+        let (w, h, at) = draw(vec![displays[1].clone()], Layer::Clicks);
+        assert_eq!((w, h), (640, 360));
+        assert!(at(480, 90) > 200, "the click, from its own display's corner");
+        assert_eq!(at(0, 0), 20, "no outline around a display on its own");
+
+        let (_, _, at) = draw(vec![displays[1].clone()], Layer::Hover);
+        assert_eq!(at(480, 90), 20, "clicks aren't on the hover picture");
     }
 
     #[test]

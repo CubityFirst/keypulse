@@ -5,6 +5,7 @@
 //! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap and
 //! the Apps page.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -49,6 +50,8 @@ pub enum Command {
     SignOut,
     /// Zero the click or the hover heatmap.
     ClearHeatmap(heatmap::Layer),
+    /// Draw a full-size heatmap picture and write it to this file.
+    SavePicture(heatmap::Picture, PathBuf),
     /// Zero the lifetime totals. Pending counts are sealed into a batch first, so they're still
     /// uploaded.
     ResetTotals,
@@ -241,6 +244,7 @@ impl Engine {
                     self.heat.clear(layer);
                     self.save();
                 }
+                Ok(Command::SavePicture(picture, path)) => self.save_picture(picture, path),
                 Ok(Command::ResetTotals) => self.reset_totals(),
                 Ok(Command::ClearAppHistory) => {
                     self.collect_apps(); // so what came before the press is cleared with it
@@ -341,6 +345,20 @@ impl Engine {
         }
         self.last_heat_view = Some(signature);
         self.handle.update(move |s, _| s.heat = view);
+    }
+
+    /// Draws and writes a heatmap picture on a thread of its own, as it can take a second or so,
+    /// then tells the window how it went.
+    fn save_picture(&self, picture: heatmap::Picture, path: PathBuf) {
+        let handle = self.handle.clone();
+        std::thread::spawn(move || {
+            let saved = picture.png().and_then(|png| std::fs::write(&path, png).map_err(|err| err.to_string()));
+            let message = match saved {
+                Ok(()) => format!("Saved {}", path.display()),
+                Err(err) => format!("Couldn't save the image: {err}"),
+            };
+            handle.update(move |s, _| s.picture_message = Some(message));
+        });
     }
 
     /// Turns the hook's per-window counts into per-app counts on the pending batch, and on

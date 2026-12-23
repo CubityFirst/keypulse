@@ -12,7 +12,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 
 - **Live keyboard and mouse** that glow as you use them, with lifetime totals and mouse travel as a real distance.
 - **Keyboard heatmap** that shades each key and mouse button by how much you used it **today**, **yesterday**, in the last **week** (7 days) or **month** (30 days), over **all** time, or between two **custom** dates. Counts per day are kept in `days.json` from the first time this version runs; All uses the lifetime totals, which go back further. Hover a key to see its count. The button beside the dates picks the website's **colours** (Grayscale, Viridis, Magma, Inferno, Plasma or Cividis) and **scale** (square root, linear or log); the choice is saved in `config.json`.
-- **Click and hover heatmaps** for every display on the **Screen** page, laid out the way your monitors are arranged, with a Clicks / Hover switch under them. They're saved in `heatmap.json` and never uploaded; **Settings → Danger zone** clears either one.
+- **Click and hover heatmaps** for every display on the **Screen** page, laid out the way your monitors are arranged, with a Clicks / Hover switch under them. **Save image** saves the one showing as a full-size PNG, a pixel for every screen pixel, of all your displays or just one. The heatmaps are saved in `heatmap.json` and never uploaded; **Settings → Danger zone** clears either one.
 - **Sign in with cubityfir.st** from Settings. The upload token is kept in Windows Credential Manager, never in a file. You can also paste a token made under **Devices** on the site.
 - **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an optional Desktop shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
 - **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when you **Quit** from the tray. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
@@ -33,7 +33,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-off, apps, apps-off, clicks, hover, setup, setup-options; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
@@ -53,7 +53,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | Path | What it does |
 | --- | --- |
 | `src/input/` | Low-level keyboard and mouse hooks, and (`text_windows.rs`) reading keys back as text for Advanced tracking. |
-| `src/heatmap.rs` | Click and hover heatmaps: binning per display and rendering. |
+| `src/heatmap.rs` | Click and hover heatmaps: binning per display, rendering, and full-size images to save. |
 | `src/history.rs` | Counts per local day and the keyboard heatmap's date ranges. |
 | `src/palette.rs` | The keyboard heatmap's colour ramps and scales, matching the website's. |
 | `src/keyboard.rs` | The 104-key layout and scan-code mapping. |
