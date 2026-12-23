@@ -12,6 +12,9 @@
 //! or from password managers ([`EXCLUDED_APPS`]). Tokens holding digits or symbols
 //! (passwords, emails, URLs, code) and lone letters other than "a" and "I" (game keys,
 //! shortcuts) are never counted as words.
+//!
+//! Words you hide on the Words page ([`Hidden`]) are taken out of the counts, and a sentence
+//! holding one isn't counted at all, so the rest of a password it came from isn't either.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -105,6 +108,54 @@ pub struct Typed {
     pub held: bool,
 }
 
+/// Words and phrases never to show or count, such as one from a password. The list would give
+/// that away, so it's kept in the OS credential store rather than in a file, has no `Debug`, and
+/// the window only ever says how many there are.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hidden(Vec<String>);
+
+impl Hidden {
+    /// `typed` as an entry for the list, or `None` when it holds something that's never counted
+    /// anyway (digits, symbols, lone letters).
+    pub fn entry(typed: &str) -> Option<String> {
+        let words: Option<Vec<String>> =
+            typed.split_whitespace().map(|raw| word(raw.trim_start_matches(PROSE_OPEN).trim_end_matches(PROSE_CLOSE))).collect();
+        words.map(|w| spaced(&w.join(" "))).filter(|e| !e.is_empty())
+    }
+
+    /// Adds an [`entry`](Self::entry); `false` if it was already there.
+    pub fn add(&mut self, entry: String) -> bool {
+        let new = !self.0.contains(&entry);
+        if new {
+            self.0.push(entry);
+        }
+        new
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `text` (words joined by spaces, as counted) holds a hidden word or phrase, also as
+    /// part of a hyphenated word.
+    fn covers(&self, text: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let text = format!(" {} ", spaced(text));
+        self.0.iter().any(|entry| text.contains(&format!(" {entry} ")))
+    }
+}
+
+/// `text` with hyphenated words split up, one space between words.
+fn spaced(text: &str) -> String {
+    text.split([' ', '-']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// Everything Advanced Tracking has counted: the contents of `words.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -133,23 +184,18 @@ impl WordStats {
         Self { since, ..Self::default() }
     }
 
-    /// Counts a finished stretch of typed text.
-    pub fn record(&mut self, text: &str) {
-        let mut run: Vec<String> = Vec::new();
-        let mut sentence: Vec<String> = Vec::new();
+    /// Counts a finished stretch of typed text, leaving out sentences that hold a `hidden` word.
+    pub fn record(&mut self, text: &str, hidden: &Hidden) {
+        // The sentence so far, in runs of words with nothing uncounted between them.
+        let mut runs: Vec<Vec<String>> = vec![Vec::new()];
         let mut clean = true;
         for raw in text.split_whitespace() {
             let core = raw.trim_start_matches(PROSE_OPEN).trim_end_matches(PROSE_CLOSE);
             match word(core) {
-                Some(w) => {
-                    self.words_total += 1;
-                    *self.words.entry(w.clone()).or_default() += 1;
-                    run.push(w.clone());
-                    sentence.push(w);
-                }
+                Some(w) => runs.last_mut().expect("runs is never empty").push(w),
                 None => {
                     // Digits, symbols, emails, URLs: never counted, and phrases don't span them.
-                    self.flush_run(&mut run);
+                    runs.push(Vec::new());
                     // A lone dash or ellipsis is punctuation; anything with letters or digits
                     // in it isn't prose.
                     if core.chars().any(char::is_alphanumeric) {
@@ -159,41 +205,78 @@ impl WordStats {
             }
             let tail = raw.trim_end_matches(['"', '\'', ')', ']', '’', '”']);
             if tail.ends_with(['.', '!', '?', '…']) {
-                self.flush_run(&mut run);
-                self.flush_sentence(&mut sentence, &mut clean);
+                self.count_sentence(&runs, clean, hidden);
+                runs = vec![Vec::new()];
+                clean = true;
             } else if tail.ends_with([';', ':']) || core.is_empty() {
-                self.flush_run(&mut run);
+                runs.push(Vec::new());
             }
         }
-        self.flush_run(&mut run);
-        self.flush_sentence(&mut sentence, &mut clean);
+        self.count_sentence(&runs, clean, hidden);
         prune(&mut self.words, CAP_WORDS);
         prune(&mut self.pairs, CAP_PAIRS);
         prune(&mut self.phrases, CAP_PHRASES);
         prune(&mut self.sentences, CAP_SENTENCES);
     }
 
-    fn flush_run(&mut self, run: &mut Vec<String>) {
-        for pair in run.windows(2) {
-            *self.pairs.entry(pair.join(" ")).or_default() += 1;
+    /// `clean`: nothing but words and punctuation was in it, so it can be kept whole.
+    fn count_sentence(&mut self, runs: &[Vec<String>], clean: bool, hidden: &Hidden) {
+        let sentence = runs.concat();
+        let whole = sentence.join(" ");
+        if sentence.is_empty() || hidden.covers(&whole) {
+            return;
         }
-        for n in PHRASE_WORDS {
-            for phrase in run.windows(n) {
-                *self.phrases.entry(phrase.join(" ")).or_default() += 1;
+        self.sentences_total += 1;
+        self.words_total += sentence.len() as u64;
+        for w in &sentence {
+            *self.words.entry(w.clone()).or_default() += 1;
+        }
+        for run in runs {
+            for pair in run.windows(2) {
+                *self.pairs.entry(pair.join(" ")).or_default() += 1;
+            }
+            for n in PHRASE_WORDS {
+                for phrase in run.windows(n) {
+                    *self.phrases.entry(phrase.join(" ")).or_default() += 1;
+                }
             }
         }
-        run.clear();
+        if clean && SENTENCE_WORDS.contains(&sentence.len()) {
+            *self.sentences.entry(whole).or_default() += 1;
+        }
     }
 
-    fn flush_sentence(&mut self, sentence: &mut Vec<String>, clean: &mut bool) {
-        if !sentence.is_empty() {
-            self.sentences_total += 1;
-            if *clean && SENTENCE_WORDS.contains(&sentence.len()) {
-                *self.sentences.entry(sentence.join(" ")).or_default() += 1;
+    /// Takes out everything holding a `hidden` word, and what the sentences holding one added to
+    /// the other counts: their remaining words would still give most of a password away. Whether
+    /// anything was taken out.
+    pub fn forget(&mut self, hidden: &Hidden) -> bool {
+        if hidden.is_empty() {
+            return false;
+        }
+        let words_before: u64 = self.words.values().sum();
+        let entries = |s: &Self| s.words.len() + s.pairs.len() + s.phrases.len() + s.sentences.len();
+        let entries_before = entries(self);
+        let gone: Vec<(String, u64)> = self.sentences.iter().filter(|(k, _)| hidden.covers(k)).map(|(k, &c)| (k.clone(), c)).collect();
+        for (sentence, count) in &gone {
+            self.sentences_total = self.sentences_total.saturating_sub(*count);
+            let words: Vec<&str> = sentence.split(' ').collect();
+            for w in &words {
+                take(&mut self.words, w, *count);
+            }
+            for pair in words.windows(2) {
+                take(&mut self.pairs, &pair.join(" "), *count);
+            }
+            for n in PHRASE_WORDS {
+                for phrase in words.windows(n) {
+                    take(&mut self.phrases, &phrase.join(" "), *count);
+                }
             }
         }
-        sentence.clear();
-        *clean = true;
+        for table in [&mut self.words, &mut self.pairs, &mut self.phrases, &mut self.sentences] {
+            table.retain(|k, _| !hidden.covers(k));
+        }
+        self.words_total = self.words_total.saturating_sub(words_before - self.words.values().sum::<u64>());
+        entries(self) != entries_before
     }
 
     /// Forgets lone letters counted before they stopped being words, along with the pairs,
@@ -278,6 +361,16 @@ fn word(core: &str) -> Option<String> {
     } && core.chars().count() <= MAX_WORD_CHARS
         && core.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | '’' | '-'));
     ok.then(|| core.to_lowercase().replace('’', "'"))
+}
+
+/// Lowers `key`'s count by `n`, dropping it at zero.
+fn take(map: &mut BTreeMap<String, u64>, key: &str, n: u64) {
+    if let Some(count) = map.get_mut(key) {
+        *count = count.saturating_sub(n);
+        if *count == 0 {
+            map.remove(key);
+        }
+    }
 }
 
 /// The `n` entries with the highest counts, ties alphabetically.
@@ -416,7 +509,7 @@ impl WordView {
         ];
         for (line, times) in lines {
             for _ in 0..times {
-                stats.record(line);
+                stats.record(line, &Hidden::default());
             }
         }
         stats.chars = 3_480;
@@ -429,6 +522,8 @@ impl WordView {
 /// Turns [`Typed`] edits into finished text and counts it.
 pub struct Collector {
     pub stats: WordStats,
+    /// Never counted.
+    pub hidden: Hidden,
     buffer: String,
     context: Option<(u32, usize)>,
     last_ms: Option<u32>,
@@ -444,7 +539,7 @@ pub struct Collector {
 
 impl Collector {
     pub fn new(stats: WordStats) -> Self {
-        Self { stats, buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false, game: None }
+        Self { stats, hidden: Hidden::default(), buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false, game: None }
     }
 
     pub fn feed(&mut self, typed: Typed) {
@@ -534,7 +629,7 @@ impl Collector {
             return;
         }
         let text = std::mem::take(&mut self.buffer);
-        self.stats.record(&text);
+        self.stats.record(&text, &self.hidden);
         self.dirty = true;
         self.version += 1;
     }
@@ -558,6 +653,10 @@ impl Collector {
 pub enum Command {
     /// Forget every word, phrase and sentence counted so far.
     Clear,
+    /// Never show or count this [`Hidden::entry`] again, and forget where it was counted.
+    Hide(String),
+    /// Empty the hidden list, so those words count again from now on.
+    UnhideAll,
     /// Save and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -585,6 +684,9 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     let cleaned = stats.drop_non_words();
     let mut collector = Collector::new(stats);
     collector.dirty = cleaned;
+    // Until the hidden list can be read, nothing is counted or shown: it might be hidden.
+    let mut locked = !load_hidden(&store, &mut collector, &handle);
+    let mut last_unlock = Instant::now();
     let own_pid = std::process::id();
     let mut apps: HashMap<u32, Option<String>> = HashMap::new();
     let mut last_event = Instant::now();
@@ -600,14 +702,18 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         // check and a commit below.
         let switch = shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let toggles = shared.advanced_toggles.load(Relaxed);
-        if !shared.advanced.load(Relaxed) || toggles != seen_toggles {
+        if locked && last_unlock.elapsed() >= SAVE_EVERY {
+            last_unlock = Instant::now();
+            locked = !load_hidden(&store, &mut collector, &handle);
+        }
+        if locked || !shared.advanced.load(Relaxed) || toggles != seen_toggles {
             seen_toggles = toggles;
             collector.discard();
         }
         match received {
             Ok(event) => {
-                if !shared.advanced.load(Relaxed) || event.generation() != seen_toggles {
-                    // Off, or typed before tracking was last switched: never counted.
+                if locked || !shared.advanced.load(Relaxed) || event.generation() != seen_toggles {
+                    // Off, the hidden list is unknown, or typed before tracking was last switched: never counted.
                     collector.discard();
                 } else if let Some((edit, stroke)) = input::interpret(&event) {
                     let private = match stroke {
@@ -647,6 +753,47 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                     store.save_words(&collector.stats);
                     collector.dirty = false;
                 }
+                Command::Hide(entry) => {
+                    if locked {
+                        locked = !load_hidden(&store, &mut collector, &handle);
+                    }
+                    let message = if locked {
+                        // Saving now would replace the words already hidden.
+                        "Couldn't hide it: the words hidden so far can't be read.".to_owned()
+                    } else if !collector.hidden.add(entry) {
+                        "That was already hidden.".to_owned()
+                    } else {
+                        let saved = store.save_hidden(&collector.hidden);
+                        let found = collector.stats.forget(&collector.hidden);
+                        store.save_words(&collector.stats);
+                        collector.dirty = false;
+                        collector.version += 1;
+                        last_publish = None;
+                        match saved {
+                            Err(err) => format!("Hidden only until keypulse closes. {err}"),
+                            Ok(()) if found => "Hidden, and removed from what was counted.".to_owned(),
+                            Ok(()) => "Hidden. It hadn't been counted so far; check the spelling if you saw it here.".to_owned(),
+                        }
+                    };
+                    let count = collector.hidden.len();
+                    handle.update(move |s, _| {
+                        s.hide.count = count;
+                        s.hide.message = Some(message);
+                    });
+                }
+                Command::UnhideAll => {
+                    let result = store.save_hidden(&Hidden::default());
+                    if result.is_ok() {
+                        collector.hidden = Hidden::default();
+                        locked = false;
+                    }
+                    let count = collector.hidden.len();
+                    handle.update(move |s, _| {
+                        s.hide.count = count;
+                        s.hide.locked &= result.is_err();
+                        s.hide.message = Some(result.err().unwrap_or_else(|| "Nothing is hidden now. Those words count again from here on.".into()));
+                    });
+                }
                 Command::Shutdown(done) => {
                     collector.commit();
                     store.save_words(&collector.stats);
@@ -668,7 +815,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         // Typing speed and accuracy change with every key, but only need refreshing with the
         // counts.
         let stale = published != Some(collector.version);
-        if visible && stale && last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
+        if visible && stale && !locked && last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
             last_publish = Some(Instant::now());
             published = Some(collector.version);
             let view = collector.stats.view();
@@ -677,9 +824,106 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     }
 }
 
+/// Reads the hidden list and tells the window how long it is, or that it couldn't be read.
+/// Whether it could.
+fn load_hidden(store: &Store, collector: &mut Collector, handle: &AppHandle<State>) -> bool {
+    let loaded = store.load_hidden();
+    let ok = loaded.is_ok();
+    match loaded {
+        Ok(hidden) => {
+            collector.hidden = hidden;
+            // In case keypulse closed between saving the list and the counts.
+            if collector.stats.forget(&collector.hidden) {
+                collector.dirty = true;
+                collector.version += 1;
+            }
+        }
+        Err(err) => eprintln!("keypulse: {err}"),
+    }
+    let count = collector.hidden.len();
+    handle.update(move |s, _| {
+        s.hide.count = count;
+        s.hide.locked = !ok;
+    });
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WordStats {
+        fn count(&mut self, text: &str) {
+            self.record(text, &Hidden::default());
+        }
+    }
+
+    fn hiding(entries: &[&str]) -> Hidden {
+        let mut hidden = Hidden::default();
+        for entry in entries {
+            hidden.add(Hidden::entry(entry).expect("made of words"));
+        }
+        hidden
+    }
+
+    #[test]
+    fn hidden_entries_are_words() {
+        assert_eq!(Hidden::entry(" Horse "), Some("horse".into()));
+        assert_eq!(Hidden::entry("Correct-Horse  battery."), Some("correct horse battery".into()));
+        for never_counted in ["", "  ", "hunter2", "the hunter2", "x", "a@b"] {
+            assert_eq!(Hidden::entry(never_counted), None, "{never_counted:?}");
+        }
+        let mut hidden = hiding(&["horse"]);
+        assert!(!hidden.add("horse".into()));
+        assert_eq!(hidden.len(), 1);
+    }
+
+    #[test]
+    fn hidden_words_match_whole_words() {
+        let hidden = hiding(&["horse", "staple gun"]);
+        for text in ["horse", "a horse ran", "correct-horse-battery", "my staple gun"] {
+            assert!(hidden.covers(text), "{text}");
+        }
+        for text in ["horses", "seahorse", "staple", "gun staple"] {
+            assert!(!hidden.covers(text), "{text}");
+        }
+        assert!(!Hidden::default().covers("horse"));
+    }
+
+    #[test]
+    fn sentences_with_a_hidden_word_arent_counted() {
+        let mut c = Collector::new(WordStats::new(0));
+        c.hidden = hiding(&["horse"]);
+        type_text(&mut c, "see you soon. Correct Horse; battery 9 staple");
+        c.feed(typed(Edit::End));
+        let mut expected = WordStats::new(0);
+        expected.count("see you soon");
+        expected.chars = c.stats.chars;
+        assert_eq!(c.stats, expected);
+        // Clearing the counts keeps the list.
+        c.clear();
+        type_text(&mut c, "horse");
+        c.commit();
+        assert!(c.stats.words.is_empty());
+    }
+
+    #[test]
+    fn hiding_a_word_undoes_the_sentences_it_was_in() {
+        let mut expected = WordStats::new(0);
+        expected.count("the battery is flat");
+        let mut s = expected.clone();
+        for _ in 0..5 {
+            s.count("correct horse battery staple");
+        }
+        assert!(s.forget(&hiding(&["horse"])));
+        assert_eq!(s, expected, "no trace of the rest of the password");
+        assert!(!s.forget(&hiding(&["horse"])));
+
+        // Not kept as a sentence, so only what holds the word can go.
+        s.count("battery 9 horse staple");
+        assert!(s.forget(&hiding(&["horse"])));
+        assert!(!serde_json::to_string(&s).unwrap().contains("horse"));
+    }
 
     fn typed(edit: Edit) -> Typed {
         Typed { edit, context: (1, 1), time_ms: 0, private: false, held: false }
@@ -711,15 +955,15 @@ mod tests {
     #[test]
     fn lone_letters_counted_before_are_dropped() {
         let mut s = WordStats::new(0);
-        s.record("i saw a cat");
+        s.count("i saw a cat");
         let mut old = s.clone();
         old.words.insert("w".into(), 5);
         old.words_total += 5;
         old.pairs.insert("w a".into(), 2);
         old.phrases.insert("s jw qq".into(), 2);
         old.sentences.insert("e e".into(), 3);
-        s.record("İstanbul");
-        old.record("İstanbul");
+        s.count("İstanbul");
+        old.count("İstanbul");
         assert!(old.drop_non_words());
         assert_eq!(old, s);
         assert!(!old.drop_non_words());
@@ -728,7 +972,7 @@ mod tests {
     #[test]
     fn records_words_pairs_phrases_and_sentences() {
         let mut s = WordStats::new(0);
-        s.record("I don't know what to do. Sounds good!");
+        s.count("I don't know what to do. Sounds good!");
         assert_eq!(s.words_total, 8);
         assert_eq!(s.words["i"], 1);
         assert_eq!(s.words["don't"], 1);
@@ -744,19 +988,19 @@ mod tests {
     #[test]
     fn symbols_break_phrases_and_spoil_sentences() {
         let mut s = WordStats::new(0);
-        s.record("mail me at someone@example.com tomorrow please");
+        s.count("mail me at someone@example.com tomorrow please");
         assert!(!s.words.keys().any(|w| w.contains('@')));
         assert!(!s.pairs.contains_key("at tomorrow"));
         assert_eq!(s.pairs["tomorrow please"], 1);
         assert!(s.sentences.is_empty(), "a sentence with an address isn't kept whole");
-        s.record("hello, world");
+        s.count("hello, world");
         assert_eq!(s.pairs["hello world"], 1, "commas don't break pairs");
         assert_eq!(s.sentences["hello world"], 1);
-        s.record("ping @alice with secret$ at /admin or #general");
+        s.count("ping @alice with secret$ at /admin or #general");
         for symbolic in ["alice", "secret", "admin", "general"] {
             assert!(!s.words.contains_key(symbolic), "{symbolic} came from a token with a symbol");
         }
-        s.record("(quoted) \"words\" - fine...");
+        s.count("(quoted) \"words\" - fine...");
         assert_eq!(s.sentences["quoted words fine"], 1, "prose punctuation is trimmed");
     }
 
@@ -867,9 +1111,9 @@ mod tests {
     fn word_map_and_chain() {
         let mut s = WordStats::new(0);
         for _ in 0..3 {
-            s.record("i think so");
+            s.count("i think so");
         }
-        s.record("i know");
+        s.count("i know");
         assert_eq!(s.next_words("i", 5), [("think".to_owned(), 3), ("know".to_owned(), 1)]);
         assert_eq!(s.chain("i", 6), ["i", "think", "so"]);
         assert!(s.next_words("so", 5).is_empty());
@@ -879,14 +1123,14 @@ mod tests {
     fn view_hides_phrases_inside_longer_ones() {
         let mut s = WordStats::new(0);
         for _ in 0..4 {
-            s.record("i don't know what to do");
+            s.count("i don't know what to do");
         }
-        s.record("once only phrase here");
+        s.count("once only phrase here");
         for end in ["you", "them", "everyone"] {
-            s.record(&format!("let me know if that works for {end}"));
+            s.count(&format!("let me know if that works for {end}"));
         }
-        s.record("i think we should ship it today");
-        s.record("i think we should ship it today");
+        s.count("i think we should ship it today");
+        s.count("i think we should ship it today");
         let view = s.view();
         assert_eq!(view.sentences[0], ("i don't know what to do".to_owned(), 4));
         // Already a sentence; the six-word windows of the seven-word sentence are echoes too.
@@ -918,7 +1162,7 @@ mod tests {
     #[test]
     fn stats_round_trip_as_json() {
         let mut s = WordStats::new(7);
-        s.record("hello there friend");
+        s.count("hello there friend");
         let back: WordStats = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
     }

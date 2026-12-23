@@ -24,7 +24,7 @@ Closing the window keeps keypulse running in the tray; choose **Quit** from the 
 
 ### Advanced tracking and privacy
 
-While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, classic Windows password boxes, IME input, any token with digits or symbols, single letters other than "a" and "I", and keys in an app where a letter key was just held down (games, where you hold W to walk). Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. **Clear word data** in Settings erases everything.
+While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, classic Windows password boxes, IME input, any token with digits or symbols, single letters other than "a" and "I", and keys in an app where a letter key was just held down (games, where you hold W to walk). Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. To keep a word off the Words page, such as one from a password, press **Hide a word…** there: it's removed from the counts along with the sentences it was in, and sentences with it aren't counted from then on. The hidden words themselves are kept in Windows Credential Manager, not in a file, and are never shown. **Clear word data** in Settings erases everything counted, and keeps words hidden.
 
 ## Build
 
@@ -33,7 +33,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, error, words, words-hide, words-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).

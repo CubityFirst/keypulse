@@ -15,7 +15,7 @@ use crate::history::DaysSaved;
 use crate::keyboard::Layout;
 use crate::palette::{Palette, Scale};
 use crate::stats::{Batch, Tally};
-use crate::words::WordStats;
+use crate::words::{Hidden, WordStats};
 
 pub const DEFAULT_PUSH_EVERY_KEYS: u64 = 50_000;
 pub const DEFAULT_PUSH_EVERY_HOURS: f64 = 6.0;
@@ -23,6 +23,9 @@ pub const DEFAULT_ENDPOINT: &str = "https://keypulse.cubityfir.st/v1/ingest";
 
 /// Credential-store service name for the upload token (Windows Credential Manager on Windows).
 const TOKEN_SERVICE: &str = "app.keypulse.upload-token";
+
+/// Credential-store service name for the words hidden from Advanced Tracking.
+const HIDDEN_SERVICE: &str = "app.keypulse.hidden-words";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -328,6 +331,38 @@ impl Store {
 
     pub fn save_words(&self, words: &WordStats) {
         self.write("words.json", words);
+    }
+
+    /// The words never to show or count. In the OS credential store, not a file: one of them may
+    /// be from a password. An error means there may be some that couldn't be read. Blocks.
+    pub fn load_hidden(&self) -> Result<Hidden, String> {
+        use rune::credentials::{CredentialError, Credentials};
+        if self.dir.is_none() {
+            return Ok(Hidden::default());
+        }
+        match Credentials::system().read(HIDDEN_SERVICE) {
+            Ok(Some(found)) => serde_json::from_slice(found.secret()).map_err(|_| "The hidden words are unreadable.".into()),
+            Ok(None) | Err(CredentialError::Unsupported) => Ok(Hidden::default()),
+            Err(e) => Err(format!("Couldn't read the hidden words: {e}")),
+        }
+    }
+
+    /// Replaces the hidden words. Blocks.
+    pub fn save_hidden(&self, hidden: &Hidden) -> Result<(), String> {
+        use rune::credentials::{CredentialError, Credentials};
+        if self.dir.is_none() {
+            return Ok(());
+        }
+        let store = Credentials::system();
+        let result = if hidden.is_empty() {
+            store.delete(HIDDEN_SERVICE).map(|_| ())
+        } else {
+            serde_json::to_vec(hidden).map_err(|_| CredentialError::Invalid).and_then(|json| store.write(HIDDEN_SERVICE, "words", &json))
+        };
+        result.map_err(|e| match e {
+            CredentialError::Invalid => "There are too many hidden words to save.".into(),
+            e => format!("Couldn't save the hidden words: {e}"),
+        })
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
