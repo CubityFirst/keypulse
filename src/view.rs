@@ -254,11 +254,13 @@ fn tabs(s: &State, m: &Mono) -> El {
     let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| {
         s.page = page;
         s.picture_message = None;
+        s.hide.close();
     });
     strip
         .child(icon_tab("tab/settings", "Settings", &GEAR, m, |s: &mut State| {
             s.settings_open = true;
             s.settings_message = None;
+            s.hide.close();
         }))
         .child(el().w(6.0))
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
@@ -1855,6 +1857,94 @@ fn switch(key: &'static str, label: &'static str, on: bool, m: &Mono, on_press: 
         .child(el().absolute(if on { 18.0 } else { 3.0 }, 3.0).size(14.0, 14.0).radius(7.0).fill(if on { m.bg } else { m.dim }))
 }
 
+/// Hiding words on the Words page, one from a password, say. What's hidden is never shown back,
+/// only how many there are.
+#[derive(Default)]
+pub struct HideForm {
+    pub open: bool,
+    /// The word being typed.
+    pub word: TextEdit,
+    /// How many words and phrases are hidden.
+    pub count: usize,
+    /// How the last change went.
+    pub message: Option<String>,
+    /// Unhide all was pressed once; the next press does it.
+    pub confirm: bool,
+    /// The hidden words couldn't be read, so nothing is counted or shown until they can be.
+    pub locked: bool,
+}
+
+impl HideForm {
+    fn close(&mut self) {
+        *self = Self { count: self.count, locked: self.locked, ..Self::default() };
+    }
+}
+
+/// Hides the word typed into the form.
+fn hide_word(s: &mut State) {
+    s.hide.confirm = false;
+    if s.hide.word.text.trim().is_empty() {
+        return;
+    }
+    let Some(entry) = words::Hidden::entry(&s.hide.word.text) else {
+        s.hide.message = Some("Only whole words are ever counted, never anything with digits or symbols. Try just the word.".into());
+        return;
+    };
+    s.hide.word = TextEdit::new("");
+    s.hide.message = Some("Hiding…".into());
+    s.send_words(words::Command::Hide(entry));
+}
+
+/// Under the Words page: `caption` and a button that swaps it for the form to hide a word.
+fn hide_bar(s: &State, caption: String, m: &Mono) -> El {
+    let small = |b: El| b.h(26.0).px(10.0).radius(6.0);
+    let bar = row().key("words/bar").w_full().h(26.0).gap(8.0).items_center();
+    if !s.hide.open {
+        return bar
+            .child(text(caption).key("words/caption").font(SMALL).color(m.dim).shrink().truncate())
+            .child(el().grow(1.0))
+            .child(small(button("words/hide", "Hide a word…", m, |s: &mut State, tx: &mut Tx| {
+                s.hide.open = true;
+                tx.focus("words/hide/input", false);
+            })));
+    }
+    let hint = s.hide.message.clone().unwrap_or_else(|| match s.hide.count {
+        0 => "Sentences with a hidden word are never shown or counted.".into(),
+        n => format!("{n} hidden. Sentences with a hidden word are never shown or counted."),
+    });
+    let input = text_input(&s.hide.word, BODY)
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key("words/hide/input")
+        .label("Word to hide")
+        .placeholder("Word to hide", m.label)
+        .color(m.text)
+        .w(200.0)
+        .h(26.0)
+        .px(8.0)
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .on_edit(|s: &mut State| &mut s.hide.word)
+        .on_submit(|s: &mut State, _| hide_word(s))
+        .secure();
+    let mut bar = bar
+        .child(input)
+        .child(small(button("words/hide/add", "Hide", m, hide_word)))
+        .child(text(hint).key("words/hide/message").font(SMALL).color(m.dim).shrink().truncate())
+        .child(el().grow(1.0));
+    if s.hide.count > 0 {
+        bar = bar.child(small(button("words/hide/clear", if s.hide.confirm { "Press again to unhide" } else { "Unhide all" }, m, |s: &mut State| {
+            s.hide.message = None;
+            if s.hide.confirm {
+                s.send_words(words::Command::UnhideAll);
+            }
+            s.hide.confirm = !s.hide.confirm;
+        })));
+    }
+    bar.child(small(button("words/hide/done", "Done", m, |s: &mut State| s.hide.close())))
+}
+
 /// The Words page: the most-typed words, what follows them, and repeated phrases and
 /// sentences. Explains Advanced Tracking while it's off.
 fn words_page(s: &State, m: &Mono) -> El {
@@ -1877,9 +1967,30 @@ fn words_page(s: &State, m: &Mono) -> El {
             )
             .child(button("words/turn-on", "Turn on advanced tracking", m, |s: &mut State| s.set_advanced(true)));
     }
+    if s.hide.locked {
+        return col()
+            .key("words/locked")
+            .w(560.0)
+            .gap(12.0)
+            .items_center()
+            .child(text("Couldn't read your hidden words").font(STAT).color(m.text))
+            .child(
+                text("Nothing is counted or shown until they can be read, in case it's one of them. keypulse keeps trying; restarting it may help.")
+                    .font(BODY)
+                    .color(m.dim)
+                    .wrap(),
+            )
+            .child(button("words/hide/clear", if s.hide.confirm { "Press again to unhide" } else { "Unhide all" }, m, |s: &mut State| {
+                if s.hide.confirm {
+                    s.send_words(words::Command::UnhideAll);
+                }
+                s.hide.confirm = !s.hide.confirm;
+            }));
+    }
     if w.maps.is_empty() {
         return col()
             .key("words/empty")
+            .w(800.0)
             .gap(8.0)
             .items_center()
             .child(text("Listening…").font(STAT).color(m.text))
@@ -1887,7 +1998,9 @@ fn words_page(s: &State, m: &Mono) -> El {
                 text("Words show up here as you finish sentences: after Enter, a full stop, or a pause.")
                     .font(BODY)
                     .color(m.dim),
-            );
+            )
+            .child(el().h(12.0))
+            .child(hide_bar(s, String::new(), m));
     }
     let pick = s.word_pick.as_ref().and_then(|word| w.maps.iter().position(|m| &m.word == word)).unwrap_or(0);
     col()
@@ -1903,7 +2016,7 @@ fn words_page(s: &State, m: &Mono) -> El {
                 .child(word_map(&w.maps[pick], m))
                 .child(phrases(w, m)),
         )
-        .child(text(words_caption(w)).key("words/caption").font(SMALL).color(m.dim))
+        .child(hide_bar(s, words_caption(w), m))
 }
 
 /// The Apps page: the keys pressed in each app over the picked range of days, busiest first,
@@ -2626,6 +2739,13 @@ pub fn scene_words(s: &mut State) {
     s.words = WordView::demo();
 }
 
+pub fn scene_words_hide(s: &mut State) {
+    scene_words(s);
+    s.hide.open = true;
+    s.hide.count = 2;
+    s.hide.word = TextEdit::new("example");
+}
+
 pub fn scene_apps(s: &mut State) {
     scene_lit(s);
     s.config.track_apps = true;
@@ -2866,6 +2986,49 @@ mod tests {
         assert_eq!(rt.state.word_pick.as_ref(), Some(&third));
         assert!(rt.find("words/next/0").is_some());
         assert!(rt.find("words/sentences/0").is_some());
+    }
+
+    #[test]
+    fn hides_a_word_typed_on_the_words_page() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        rt.state.word_commands = Some(tx);
+        scene_words(&mut rt.state);
+        rt.frame(0.0);
+        press(&mut rt, "words/hide");
+        assert_eq!(rt.presented_focus_key(), Some("words/hide/input"));
+        assert!(rt.find("words/hide/clear").is_none(), "nothing to unhide");
+        press(&mut rt, "words/hide/add");
+        assert!(rx.try_recv().is_err(), "nothing typed");
+
+        rt.update(|s, _| s.hide.word = TextEdit::new("hunter2"));
+        press(&mut rt, "words/hide/add");
+        assert!(rx.try_recv().is_err(), "never counted, so there's nothing to hide");
+        assert!(rt.state.hide.message.is_some());
+
+        rt.update(|s, _| s.hide.word = TextEdit::new("Horse"));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "words/hide/input");
+        key(&mut rt, rune::Key::Enter);
+        assert!(matches!(rx.try_recv(), Ok(words::Command::Hide(w)) if w == "horse"));
+        assert!(rt.state.hide.word.text.is_empty(), "not left in the box");
+
+        rt.update(|s, _| s.hide.count = 1);
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "words/hide/clear");
+        assert!(rx.try_recv().is_err(), "the first press only asks");
+        press(&mut rt, "words/hide/clear");
+        assert!(matches!(rx.try_recv(), Ok(words::Command::UnhideAll)));
+
+        rt.update(|s, _| s.hide.word = TextEdit::new("half typed"));
+        press(&mut rt, "tab/keys");
+        assert!(!rt.state.hide.open && rt.state.hide.word.text.is_empty(), "leaving drops what was typed");
+        assert_eq!(rt.state.hide.count, 1);
+
+        // An unreadable list shows no words at all.
+        rt.update(|s, _| s.hide.locked = true);
+        press(&mut rt, "tab/words");
+        assert!(rt.find("words/locked").is_some() && rt.find("words/top/0").is_none());
     }
 
     #[test]

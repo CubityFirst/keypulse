@@ -82,6 +82,8 @@ pub struct State {
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
     pub word_pick: Option<String>,
+    /// Hiding words from the Words page.
+    pub hide: view::HideForm,
     /// Who the token belongs to, and their picture once decoded.
     pub account: Option<store::Account>,
     pub avatar: Option<rune::Pixels>,
@@ -138,6 +140,7 @@ impl State {
             range_to: TextEdit::new(""),
             words: WordView::default(),
             word_pick: None,
+            hide: view::HideForm::default(),
             account: None,
             avatar: None,
             identity_hovered: false,
@@ -310,6 +313,7 @@ fn main() {
             ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),
             ("words", view::scene_words),
+            ("words-hide", view::scene_words_hide),
             ("words-off", view::scene_words_off),
             ("apps", view::scene_apps),
             ("apps-off", view::scene_apps_off),
