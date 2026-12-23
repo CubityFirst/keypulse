@@ -11,7 +11,7 @@ hot = ["rune/hot"]
 
 [dependencies]
 # Rune is pre-release: pin a `dev` revision and bump it deliberately.
-rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", features = ["native-file-dialog"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"
