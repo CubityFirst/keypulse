@@ -1,5 +1,6 @@
 //! Counts per local calendar day, so the keyboard heatmap can show today, yesterday, the last
-//! week or month, or any span of days ([`Range`]).
+//! week or month, or any span of days ([`Range`]), and the Trends page can chart them
+//! ([`crate::trends`]).
 //!
 //! The sync thread credits whatever was counted since its last look to the current day
 //! ([`DayLog::credit`]), so counts land on the day they happened even when a batch spans
@@ -17,6 +18,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::input;
 use crate::stats::Tally;
 
 /// Days since 1970-01-01.
@@ -107,7 +109,10 @@ pub struct DayLog {
 
 impl DayLog {
     /// `pending` is what the counters were restored with: it was credited before it was saved.
-    pub fn new(saved: DaysSaved, pending: Tally, today: Day) -> Self {
+    /// Password managers counted by versions up to 0.1.7 are dropped, and gone from the file at
+    /// the next save.
+    pub fn new(mut saved: DaysSaved, pending: Tally, today: Day) -> Self {
+        let unsaved = forget_private_apps(&mut saved);
         let mut past: BTreeMap<Day, Tally> = saved.days.into_iter().filter_map(|(day, tally)| Some((parse(&day)?, tally))).collect();
         let current = past.remove(&today).unwrap_or_default();
         let mut apps_past: BTreeMap<Day, AppCounts> = saved.apps.into_iter().filter_map(|(day, apps)| Some((parse(&day)?, apps))).collect();
@@ -123,7 +128,7 @@ impl DayLog {
             app_keys_past: Arc::new(app_keys_past),
             app_keys_current,
             mark: pending,
-            unsaved: false,
+            unsaved,
         }
     }
 
@@ -244,6 +249,22 @@ impl DayLog {
             app_keys_current: self.app_keys_current.clone(),
         }
     }
+}
+
+/// Drops password managers from the keys per app, and days left with no app; `true` if there
+/// were any.
+fn forget_private_apps(saved: &mut DaysSaved) -> bool {
+    let mut found = false;
+    let mut keep = |app: &str| {
+        let private = input::is_private_app(app);
+        found |= private;
+        !private
+    };
+    saved.apps.values_mut().for_each(|day| day.retain(|app, _| keep(app)));
+    saved.app_keys.values_mut().for_each(|day| day.retain(|app, _| keep(app)));
+    saved.apps.retain(|_, day| !day.is_empty());
+    saved.app_keys.retain(|_, day| !day.is_empty());
+    found
 }
 
 /// Apps with any keys, busiest first; ties go alphabetically.
@@ -395,7 +416,9 @@ impl DaysView {
             tally.mouse.distance_px = 400_000 * scale;
             tally
         };
-        let past: BTreeMap<Day, Tally> = (1..40).map(|ago| (today - ago, day_tally(3 + (ago as u64 * 7) % 11))).collect();
+        // A little over a year for the Trends page, with days off so streaks end.
+        let past: BTreeMap<Day, Tally> =
+            (1..400).filter(|ago| *ago != 12 && ago % 31 != 0).map(|ago| (today - ago, day_tally(3 + (ago as u64 * 7) % 11))).collect();
         let mut lifetime = day_tally(600);
         past.values().for_each(|t| lifetime.add(t));
         let app_weights: &[(&str, u64)] = &[
@@ -679,6 +702,25 @@ mod tests {
         log.clear_apps();
         assert!(!log.view(Tally::default()).has_app_keys());
         assert!(!serde_json::to_string(&log.to_saved()).unwrap().contains("app_keys"), "no app_keys field when none are kept");
+    }
+
+    #[test]
+    fn password_managers_kept_by_older_versions_are_dropped() {
+        let saved = DaysSaved {
+            apps: [
+                ("1970-01-11".to_owned(), apps(&[("1password.exe", 12), ("code.exe", 5)])),
+                ("1970-01-12".to_owned(), apps(&[("bitwarden.exe", 9)])),
+            ]
+            .into(),
+            app_keys: [("1970-01-11".to_owned(), app_keys(&[("1password.exe", "KeyH", 2), ("code.exe", "KeyA", 5)]))].into(),
+            ..DaysSaved::default()
+        };
+        let mut log = DayLog::new(saved, Tally::default(), 11);
+        assert!(log.take_unsaved(), "so the file is rewritten without them");
+        assert_eq!(log.view(Tally::default()).apps(None), [("code.exe".to_owned(), 5)]);
+        let json = serde_json::to_string(&log.to_saved()).unwrap();
+        assert!(!json.contains("1password") && !json.contains("bitwarden"), "{json}");
+        assert!(!DayLog::new(log.to_saved(), Tally::default(), 11).take_unsaved(), "nothing left to drop");
     }
 
     #[test]

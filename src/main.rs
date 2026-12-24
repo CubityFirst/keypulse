@@ -6,7 +6,7 @@
 //! sentences you type, which stay on this computer ([`words`]).
 //!
 //! It also keeps click and hover heatmaps for each display, and counts per day for the keyboard
-//! heatmap's date ranges, which stay on this computer too.
+//! heatmap's date ranges and the Trends page, which stay on this computer too.
 //!
 //! Closing the window keeps counting in the tray; quit from the tray menu.
 
@@ -24,6 +24,7 @@ mod palette;
 mod stats;
 mod store;
 mod sync;
+mod trends;
 mod update;
 mod view;
 mod words;
@@ -56,7 +57,7 @@ pub struct State {
     pub word_commands: Option<Sender<words::Command>>,
     pub config: Config,
     pub has_token: bool,
-    /// The keyboard, the Screen heatmaps, or the Words or Apps page.
+    /// The keyboard, the Screen heatmaps, or the Trends, Words or Apps page.
     pub page: Page,
     pub heat: HeatView,
     /// Which heatmap the Screen page draws over the displays.
@@ -78,6 +79,9 @@ pub struct State {
     /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
     pub range_from: TextEdit,
     pub range_to: TextEdit,
+    /// Which days the Trends page covers (Custom shares the dates above), and what it counts.
+    pub trend_span: trends::Span,
+    pub trend_metric: trends::Metric,
     /// What Advanced Tracking has counted.
     pub words: WordView,
     /// The top word the word map follows; the most-typed one when unset or no longer listed.
@@ -138,6 +142,8 @@ impl State {
             heat_menu: None,
             range_from: TextEdit::new(""),
             range_to: TextEdit::new(""),
+            trend_span: trends::Span::default(),
+            trend_metric: trends::Metric::default(),
             words: WordView::default(),
             word_pick: None,
             hide: view::HideForm::default(),
@@ -304,6 +310,11 @@ fn main() {
             ("keys-heat-menu", view::scene_keys_heat_menu),
             ("keys-magma", view::scene_keys_magma),
             ("custom-range", view::scene_custom_range),
+            ("trends", view::scene_trends),
+            ("trends-week", view::scene_trends_week),
+            ("trends-year", view::scene_trends_year),
+            ("trends-custom", view::scene_trends_custom),
+            ("trends-empty", view::scene_trends_empty),
             ("privacy", view::scene_privacy),
             ("settings", view::scene_settings),
             ("settings-advanced", view::scene_settings_advanced),

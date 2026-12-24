@@ -5,6 +5,7 @@
 //! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap and
 //! the Apps page.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::connect::{self, Outcome};
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
-use crate::history::{self, DayLog, DaysView};
+use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
 use crate::keyboard::KEYS;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
@@ -226,6 +227,7 @@ impl Engine {
         if self.saved.batch_started_at == 0 {
             self.saved.batch_started_at = now_ms();
         }
+        forget_private_apps(&mut self.saved);
         loop {
             match self.commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown(done)) => {
@@ -364,21 +366,15 @@ impl Engine {
     /// Turns the hook's per-window counts into per-app counts on the pending batch, and on
     /// today for the Apps page, with which keys they were for the keyboard heatmap (kept here,
     /// never uploaded). Runs every tick, so the windows are almost always still open when
-    /// they're resolved.
+    /// they're resolved. Password managers are left out.
     fn collect_apps(&mut self) {
         let windows = self.shared.windows.drain();
         if windows.is_empty() || !self.config.track_apps {
             return;
         }
-        let mut names = std::collections::HashMap::new();
-        let mut apps = history::AppCounts::new();
-        let mut keys = history::AppKeys::new();
-        for ((window, key), n) in windows {
-            let app: &String = names.entry(window).or_insert_with(|| input::window_app(window).unwrap_or_else(|| "unknown".into()));
-            *apps.entry(app.clone()).or_default() += n;
-            if let Some(key) = key.and_then(|i| KEYS.get(i)) {
-                *keys.entry(app.clone()).or_default().entry(key.code.to_owned()).or_default() += n;
-            }
+        let (apps, keys) = count_apps(windows, input::window_app);
+        if apps.is_empty() {
+            return;
         }
         for (app, &n) in &apps {
             *self.saved.pending_apps.entry(app.clone()).or_default() += n;
@@ -879,6 +875,33 @@ impl Engine {
     }
 }
 
+/// Turns counts per window and key into keys per app and which keys they were, with `resolve`
+/// naming each window's app. Password managers are left out of both.
+fn count_apps(windows: HashMap<(usize, Option<usize>), u64>, resolve: impl Fn(usize) -> Option<String>) -> (AppCounts, AppKeys) {
+    let mut names = HashMap::new();
+    let mut apps = AppCounts::new();
+    let mut keys = AppKeys::new();
+    for ((window, key), n) in windows {
+        let app: &String = names.entry(window).or_insert_with(|| resolve(window).unwrap_or_else(|| "unknown".into()));
+        if input::is_private_app(app) {
+            continue;
+        }
+        *apps.entry(app.clone()).or_default() += n;
+        if let Some(key) = key.and_then(|i| KEYS.get(i)) {
+            *keys.entry(app.clone()).or_default().entry(key.code.to_owned()).or_default() += n;
+        }
+    }
+    (apps, keys)
+}
+
+/// Drops password managers from app counts still waiting to upload: versions up to 0.1.7
+/// counted them. ([`DayLog::new`] drops them from the days kept here.)
+fn forget_private_apps(saved: &mut Saved) {
+    for apps in saved.outbox.iter_mut().map(|batch| &mut batch.apps).chain([&mut saved.pending_apps]) {
+        apps.retain(|app, _| !input::is_private_app(app));
+    }
+}
+
 fn minutes_label(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
@@ -898,5 +921,38 @@ mod tests {
         assert_eq!(seal_reason(10, six_hours, &config), Some(SealReason::Interval));
         // The threshold wins when both apply.
         assert_eq!(seal_reason(50_000, six_hours, &config), Some(SealReason::Threshold));
+    }
+
+    #[test]
+    fn password_managers_are_never_credited_to_an_app() {
+        let key = crate::keyboard::index_of("KeyA");
+        let windows = [((1, key), 3), ((1, None), 1), ((2, key), 8), ((3, key), 2)].into();
+        let (apps, keys) = count_apps(windows, |window| match window {
+            1 => Some("code.exe".into()),
+            2 => Some("keepassxc.exe".into()),
+            _ => None,
+        });
+        assert_eq!(apps, [("code.exe".to_owned(), 4), ("unknown".to_owned(), 2)].into());
+        assert_eq!(keys.keys().collect::<Vec<_>>(), ["code.exe", "unknown"]);
+        assert_eq!(keys["code.exe"]["KeyA"], 3);
+
+        // Counted by an older version and not uploaded yet: dropped, and the rest still goes.
+        let counted: AppCounts = [("1password.exe".to_owned(), 9), ("code.exe".to_owned(), 4)].into();
+        let mut saved = Saved { pending_apps: counted.clone(), ..Saved::default() };
+        saved.outbox.push(Batch {
+            id: "b".into(),
+            device_id: "d".into(),
+            device_name: "pc".into(),
+            app_version: "0.1.7".into(),
+            started_at: 1,
+            ended_at: 2,
+            reason: SealReason::Manual,
+            tally: Default::default(),
+            apps: counted,
+        });
+        forget_private_apps(&mut saved);
+        for apps in [&saved.pending_apps, &saved.outbox[0].apps] {
+            assert_eq!(apps, &[("code.exe".to_owned(), 4)].into());
+        }
     }
 }
