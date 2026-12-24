@@ -5,6 +5,9 @@
 //! With Advanced Tracking turned on in Settings, it also counts the words, phrases and
 //! sentences you type, which stay on this computer ([`words`]).
 //!
+//! With shortcut counting turned on, it counts combinations such as Ctrl+C, which stay on this
+//! computer as well ([`shortcuts`]).
+//!
 //! It also keeps click and hover heatmaps for each display, and counts per day for the keyboard
 //! heatmap's date ranges and the Trends page, which stay on this computer too.
 //!
@@ -22,6 +25,7 @@ mod input;
 mod install;
 mod keyboard;
 mod palette;
+mod shortcuts;
 mod stats;
 mod store;
 mod sync;
@@ -58,7 +62,7 @@ pub struct State {
     pub word_commands: Option<Sender<words::Command>>,
     pub config: Config,
     pub has_token: bool,
-    /// The keyboard, the Screen heatmaps, or the Trends, Words or Apps page.
+    /// The keyboard, the Screen heatmaps, or the Trends, Words, Shortcuts or Apps page.
     pub page: Page,
     pub heat: HeatView,
     /// Which heatmap the Screen page draws over the displays.
@@ -243,6 +247,13 @@ impl State {
         self.send(Command::ExcludeApps(self.config.excluded_apps.clone()));
     }
 
+    /// Turns shortcut counting on or off straight away, and saves that setting alone.
+    pub fn set_track_shortcuts(&mut self, on: bool) {
+        self.config.track_shortcuts = on;
+        self.shared.track_shortcuts.store(on, Relaxed);
+        self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
+    }
+
     /// Turns Privacy Mode on or off straight away, and saves that setting alone.
     pub fn set_privacy(&mut self, on: bool) {
         self.config.privacy_mode = on;
@@ -297,6 +308,7 @@ fn main() {
     shared.advanced.store(config.advanced_tracking, Relaxed);
     shared.track_apps.store(config.track_apps, Relaxed);
     shared.set_excluded(config.excluded_apps.clone());
+    shared.track_shortcuts.store(config.track_shortcuts, Relaxed);
 
     let mut lifetime = saved.lifetime.clone();
     lifetime.add(&saved.pending);
@@ -343,6 +355,10 @@ fn main() {
             ("words", view::scene_words),
             ("words-hide", view::scene_words_hide),
             ("words-off", view::scene_words_off),
+            ("shortcuts", view::scene_shortcuts),
+            ("shortcuts-few", view::scene_shortcuts_few),
+            ("shortcuts-empty", view::scene_shortcuts_empty),
+            ("shortcuts-off", view::scene_shortcuts_off),
             ("apps", view::scene_apps),
             ("apps-off", view::scene_apps_off),
             ("clicks", view::scene_clicks),

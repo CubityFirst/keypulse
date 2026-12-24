@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::exclude::ExcludedApps;
 use crate::keyboard::{GLOW_COUNT, KEYS, MouseButton, OTHER};
+use crate::shortcuts::Pressed;
 
 /// Counts since the last batch was sealed. Every field is a relaxed atomic: the hook thread is
 /// the only writer, and a reader that races it at most moves one event into the next batch.
@@ -288,6 +289,9 @@ pub struct Shared {
     pub windows: WindowCounts,
     /// The apps left out of app tracking and Advanced Tracking. Never read on the hook thread.
     excluded: RwLock<ExcludedApps>,
+    /// Whether shortcuts are counted (Settings, off by default).
+    pub track_shortcuts: AtomicBool,
+    pub shortcuts: Pressed,
 }
 
 impl Default for Shared {
@@ -302,6 +306,8 @@ impl Default for Shared {
             track_apps: AtomicBool::new(false),
             windows: WindowCounts::default(),
             excluded: RwLock::default(),
+            track_shortcuts: AtomicBool::new(false),
+            shortcuts: Pressed::default(),
         }
     }
 }

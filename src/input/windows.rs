@@ -7,6 +7,8 @@
 //! With app tracking on, a counted press also reads the foreground window handle (a cheap
 //! user32 call) and notes it with the key; resolving it to an app name happens later on the
 //! sync thread.
+//! With shortcut counting on, a counted press also reads which modifiers are held, and, only when
+//! Ctrl, Alt or Win is, the foreground window and its keyboard layout.
 
 #![allow(unsafe_code)]
 
@@ -94,6 +96,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     {
                         // SAFETY: no arguments; returns null when no window has focus.
                         input.typed_in(unsafe { GetForegroundWindow() } as usize, press);
+                    }
+                    if let Some(press) = counted
+                        && input.tracks_shortcuts()
+                    {
+                        input.shortcut(press, vk, super::text_windows::held_modifiers, super::text_windows::foreground);
                     }
                     // Repeats too: holding Backspace deletes many characters.
                     if let Some(generation) = input.text_generation() {

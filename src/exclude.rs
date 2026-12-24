@@ -1,7 +1,7 @@
 //! The apps you've chosen to leave out (Settings › Excluded apps), on top of the password
 //! managers that always are ([`input::PRIVATE_APPS`]).
 //!
-//! An excluded app is left out of app tracking and Advanced Tracking. Its presses still count
+//! An excluded app is left out of app tracking, Advanced Tracking and shortcut counting. Its presses still count
 //! towards the totals, the counts per day and the heatmaps: leaving them out of those would mean
 //! the input hook working out which app is in front on every press and click, and Windows drops
 //! a hook that's slow.

@@ -366,26 +366,22 @@ fn place(size: Size, key: &KeyDef) -> Option<(f32, f32, f32)> {
 /// drawn, and hit, on top of the empty corner of their bounds.
 pub fn board(layout: Layout) -> Board {
     let iso = layout.shape == Shape::Iso;
-    let labels = legend_labels(layout.legend);
     let mut caps = Vec::with_capacity(KEYS.len() + 1);
     for (i, key) in KEYS.iter().enumerate() {
         if key.code == "IntlBackslash" && !iso {
             continue;
         }
         let Some((x, y, w)) = place(layout.size, key) else { continue };
-        let mut cap = Cap { key: i, label: key.label, x, y, w, h: key.h, notch: 0.0 };
+        let mut cap = Cap { key: i, label: label(layout, i), x, y, w, h: key.h, notch: 0.0 };
         if iso {
             // Enter grows down into the home row, Backslash takes its old place there, and the
-            // left Shift shortens to make room for IntlBackslash. UK punctuation by default.
+            // left Shift shortens to make room for IntlBackslash.
             match key.code {
                 "Enter" => cap = Cap { x: 13.5, y: R2, w: 1.5, h: 2.0, notch: 0.25, ..cap },
-                "Backslash" => cap = Cap { label: "#", x: 12.75, y: R3, w: 1.0, ..cap },
+                "Backslash" => cap = Cap { x: 12.75, y: R3, w: 1.0, ..cap },
                 "ShiftLeft" => cap.w = 1.25,
                 _ => {}
             }
-        }
-        if let Some(label) = labels.get(i).copied().flatten() {
-            cap.label = label;
         }
         if layout.split && !LEFT_HAND.contains(&key.code) {
             if key.code == "Space" {
@@ -410,6 +406,30 @@ pub fn board(layout: Layout) -> Board {
         Size::Sixty => 15.0,
     } + if layout.split { SPLIT_GAP } else { 0.0 };
     Board { caps, width, height: HEIGHT_U - top }
+}
+
+/// What's printed on `KEYS[i]` in `layout`; empty for Space.
+fn label(layout: Layout, i: usize) -> &'static str {
+    match legend_labels(layout.legend).get(i).copied().flatten() {
+        Some(label) => label,
+        // UK punctuation by default.
+        None if layout.shape == Shape::Iso && KEYS[i].code == "Backslash" => "#",
+        None => KEYS[i].label,
+    }
+}
+
+/// What to call `KEYS[i]` away from the board, where its label alone could mean another key:
+/// `A`, `Space`, `Num 1`. Works for keys the board's size leaves out too.
+pub fn key_name(layout: Layout, i: usize) -> String {
+    let label = label(layout, i);
+    match KEYS[i].code {
+        "Space" => "Space".into(),
+        "CapsLock" => "Caps Lock".into(),
+        "NumLock" => "Num Lock".into(),
+        "NumpadEnter" => "Num Enter".into(),
+        code if is_numpad(code) => format!("Num {label}"),
+        _ => label.into(),
+    }
 }
 
 /// Labels that replace the QWERTY ones, indexed like [`KEYS`].

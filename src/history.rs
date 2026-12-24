@@ -12,6 +12,9 @@
 //! page runs; older days are only on the site. Which keys were pressed in each app is kept as
 //! well, for the keyboard heatmap of one app. That starts later still, the first time a version
 //! with that picker runs, and is never uploaded.
+//!
+//! With shortcut counting on, how often each shortcut was pressed is kept per day as well
+//! ([`DayLog::credit_shortcuts`]), and never uploaded.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,6 +33,9 @@ pub type AppCounts = BTreeMap<String, u64>;
 /// Presses of each key per app: executable name, then `KeyboardEvent.code`. Only keys the
 /// keyboard draws.
 pub type AppKeys = BTreeMap<String, BTreeMap<String, u64>>;
+
+/// Presses per shortcut, as [`crate::shortcuts`] writes them: `Ctrl+KeyC`.
+pub type ShortcutCounts = BTreeMap<String, u64>;
 
 /// Which days the keyboard heatmap covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,7 +81,7 @@ impl Range {
 }
 
 /// The contents of `days.json`: one tally per day, the keys pressed per app each day, and
-/// which keys they were, all keyed `YYYY-MM-DD`.
+/// which keys they were, and the shortcuts pressed, all keyed `YYYY-MM-DD`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaysSaved {
@@ -84,6 +90,8 @@ pub struct DaysSaved {
     pub apps: BTreeMap<String, AppCounts>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub app_keys: BTreeMap<String, AppKeys>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, ShortcutCounts>,
 }
 
 /// Every day's counts, owned by the sync thread.
@@ -101,6 +109,10 @@ pub struct DayLog {
     app_keys_past: Arc<BTreeMap<Day, AppKeys>>,
     /// Which keys were pressed in each app today.
     app_keys_current: AppKeys,
+    /// Shortcuts pressed on every day but `today`, shared like `past`.
+    shortcuts_past: Arc<BTreeMap<Day, ShortcutCounts>>,
+    /// Shortcuts pressed today.
+    shortcuts_current: ShortcutCounts,
     /// How much of the pending counters has already been credited. The counters only grow
     /// until a batch is sealed, which resets them and this.
     mark: Tally,
@@ -119,6 +131,8 @@ impl DayLog {
         let apps_current = apps_past.remove(&today).unwrap_or_default();
         let mut app_keys_past: BTreeMap<Day, AppKeys> = saved.app_keys.into_iter().filter_map(|(day, keys)| Some((parse(&day)?, keys))).collect();
         let app_keys_current = app_keys_past.remove(&today).unwrap_or_default();
+        let mut shortcuts_past: BTreeMap<Day, ShortcutCounts> = saved.shortcuts.into_iter().filter_map(|(day, counts)| Some((parse(&day)?, counts))).collect();
+        let shortcuts_current = shortcuts_past.remove(&today).unwrap_or_default();
         Self {
             past: Arc::new(past),
             today,
@@ -127,6 +141,8 @@ impl DayLog {
             apps_current,
             app_keys_past: Arc::new(app_keys_past),
             app_keys_current,
+            shortcuts_past: Arc::new(shortcuts_past),
+            shortcuts_current,
             mark: pending,
             unsaved,
         }
@@ -155,6 +171,15 @@ impl DayLog {
             self.unsaved = true;
         }
         if add_app_keys(&mut self.app_keys_current, keys) {
+            self.unsaved = true;
+        }
+    }
+
+    /// Credits shortcuts pressed to `today`.
+    pub fn credit_shortcuts(&mut self, counts: &ShortcutCounts, today: Day) {
+        self.roll(today);
+        for (shortcut, &n) in counts.iter().filter(|(_, n)| **n > 0) {
+            *self.shortcuts_current.entry(shortcut.clone()).or_default() += n;
             self.unsaved = true;
         }
     }
@@ -194,12 +219,22 @@ impl DayLog {
             add_app_keys(app_keys_past.entry(self.today).or_default(), &done);
         }
         self.app_keys_current = app_keys_past.remove(&today).unwrap_or_default();
+        let done = std::mem::take(&mut self.shortcuts_current);
+        let shortcuts_past = Arc::make_mut(&mut self.shortcuts_past);
+        if !done.is_empty() {
+            let day = shortcuts_past.entry(self.today).or_default();
+            for (shortcut, n) in done {
+                *day.entry(shortcut).or_default() += n;
+            }
+        }
+        self.shortcuts_current = shortcuts_past.remove(&today).unwrap_or_default();
         self.today = today;
         self.unsaved = true;
     }
 
     /// Forgets every day's counts (resetting the lifetime totals). Call after sealing, so the
-    /// counters start from zero too. The keys per app are kept; [`DayLog::clear_apps`] forgets them.
+    /// counters start from zero too. The keys per app and the shortcuts are kept;
+    /// [`DayLog::clear_apps`] and [`DayLog::clear_shortcuts`] forget them.
     pub fn clear(&mut self) {
         self.past = Arc::default();
         self.current = Tally::default();
@@ -222,6 +257,13 @@ impl DayLog {
         self.unsaved |= counts || keys;
     }
 
+    /// Forgets every day's shortcuts.
+    pub fn clear_shortcuts(&mut self) {
+        self.shortcuts_past = Arc::default();
+        self.shortcuts_current = ShortcutCounts::default();
+        self.unsaved = true;
+    }
+
     /// Takes the unsaved flag: `true` if anything changed since the last call.
     pub fn take_unsaved(&mut self) -> bool {
         std::mem::take(&mut self.unsaved)
@@ -240,7 +282,11 @@ impl DayLog {
         if !self.app_keys_current.is_empty() {
             app_keys.insert(format(self.today), self.app_keys_current.clone());
         }
-        DaysSaved { days, apps, app_keys }
+        let mut shortcuts: BTreeMap<String, ShortcutCounts> = self.shortcuts_past.iter().map(|(&day, counts)| (format(day), counts.clone())).collect();
+        if !self.shortcuts_current.is_empty() {
+            shortcuts.insert(format(self.today), self.shortcuts_current.clone());
+        }
+        DaysSaved { days, apps, app_keys, shortcuts }
     }
 
     /// What the window needs; `lifetime` is every count ever, pending ones included.
@@ -254,6 +300,8 @@ impl DayLog {
             apps_current: self.apps_current.clone(),
             app_keys_past: self.app_keys_past.clone(),
             app_keys_current: self.app_keys_current.clone(),
+            shortcuts_past: self.shortcuts_past.clone(),
+            shortcuts_current: self.shortcuts_current.clone(),
         }
     }
 }
@@ -288,11 +336,11 @@ fn forget_app<V: Clone>(past: &mut Arc<BTreeMap<Day, BTreeMap<String, V>>>, curr
     found
 }
 
-/// Apps with any keys, busiest first; ties go alphabetically.
-fn busiest(apps: AppCounts) -> Vec<(String, u64)> {
-    let mut apps: Vec<(String, u64)> = apps.into_iter().filter(|(_, n)| *n > 0).collect();
-    apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    apps
+/// Apps (or shortcuts) counted at all, busiest first; ties go alphabetically.
+fn busiest(counts: BTreeMap<String, u64>) -> Vec<(String, u64)> {
+    let mut counts: Vec<(String, u64)> = counts.into_iter().filter(|(_, n)| *n > 0).collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
 }
 
 /// Adds `more` into `into`, skipping zeros; `true` if anything was added.
@@ -327,6 +375,9 @@ pub struct DaysView {
     /// Which keys were pressed in each app on every day but today, and today so far.
     pub app_keys_past: Arc<BTreeMap<Day, AppKeys>>,
     pub app_keys_current: AppKeys,
+    /// Shortcuts pressed on every day but today, and today so far.
+    pub shortcuts_past: Arc<BTreeMap<Day, ShortcutCounts>>,
+    pub shortcuts_current: ShortcutCounts,
 }
 
 impl PartialEq for DaysView {
@@ -339,6 +390,8 @@ impl PartialEq for DaysView {
             && self.apps_current == other.apps_current
             && Arc::ptr_eq(&self.app_keys_past, &other.app_keys_past)
             && self.app_keys_current == other.app_keys_current
+            && Arc::ptr_eq(&self.shortcuts_past, &other.shortcuts_past)
+            && self.shortcuts_current == other.shortcuts_current
     }
 }
 
@@ -422,6 +475,25 @@ impl DaysView {
         !self.app_keys_current.is_empty() || !self.app_keys_past.is_empty()
     }
 
+    /// Shortcuts pressed in `span` (first and last day), or on every day kept with `None`, most
+    /// pressed first; ties go alphabetically.
+    pub fn shortcuts(&self, span: Option<(Day, Day)>) -> Vec<(String, u64)> {
+        let (first, last) = span.unwrap_or((Day::MIN, Day::MAX));
+        let today = (first..=last).contains(&self.today).then_some(&self.shortcuts_current);
+        let mut sum = ShortcutCounts::new();
+        for counts in self.shortcuts_past.range(first..=last).map(|(_, c)| c).chain(today) {
+            for (shortcut, &n) in counts {
+                *sum.entry(shortcut.clone()).or_default() += n;
+            }
+        }
+        busiest(sum)
+    }
+
+    /// Whether any shortcuts were ever kept.
+    pub fn has_shortcuts(&self) -> bool {
+        !self.shortcuts_current.is_empty() || !self.shortcuts_past.is_empty()
+    }
+
     /// Made-up days of typing, for headless renders (`--scene lit`).
     pub fn demo(today: Day) -> Self {
         use crate::keyboard::KEYS;
@@ -478,6 +550,14 @@ impl DaysView {
                 .collect()
         };
         let app_keys_past: BTreeMap<Day, AppKeys> = (1..40).map(|ago| (today - ago, day_app_keys(3 + (ago as u64 * 7) % 11))).collect();
+        let shortcut_weights: &[(&str, u64)] = &[
+            ("Ctrl+KeyC", 96), ("Ctrl+KeyV", 88), ("Alt+Tab", 71), ("Ctrl+KeyS", 52), ("Ctrl+KeyZ", 37), ("Ctrl+Backspace", 29),
+            ("Ctrl+KeyT", 21), ("Ctrl+KeyW", 19), ("Ctrl+KeyF", 16), ("Win+Shift+KeyS", 13), ("Ctrl+KeyA", 12), ("Ctrl+Shift+KeyP", 11),
+            ("Ctrl+KeyX", 9), ("Ctrl+ArrowRight", 8), ("Win+KeyE", 7), ("Ctrl+Shift+KeyT", 6), ("Ctrl+Slash", 5), ("Alt+F4", 4),
+            ("Win+Ctrl+Alt+Shift+PageDown", 3), ("Ctrl+Shift+Escape", 2), ("Ctrl+Numpad0", 1), ("Win+KeyL", 1), ("Ctrl+Space", 1),
+        ];
+        let day_shortcuts = |scale: u64| -> ShortcutCounts { shortcut_weights.iter().map(|&(id, w)| (id.to_owned(), w * scale / 3)).collect() };
+        let shortcuts_past: BTreeMap<Day, ShortcutCounts> = (1..40).map(|ago| (today - ago, day_shortcuts(3 + (ago as u64 * 7) % 11))).collect();
         Self {
             past: Arc::new(past),
             today,
@@ -487,6 +567,8 @@ impl DaysView {
             apps_current: day_apps(4),
             app_keys_past: Arc::new(app_keys_past),
             app_keys_current: day_app_keys(4),
+            shortcuts_past: Arc::new(shortcuts_past),
+            shortcuts_current: day_shortcuts(4),
         }
     }
 }
@@ -765,6 +847,48 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_land_on_their_day_and_add_up_over_a_range() {
+        let shortcuts = |list: &[(&str, u64)]| -> ShortcutCounts { list.iter().map(|&(id, n)| (id.to_owned(), n)).collect() };
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 10);
+        log.credit_shortcuts(&shortcuts(&[("Ctrl+KeyC", 4), ("Alt+Tab", 2)]), 10);
+        assert!(log.take_unsaved());
+        log.credit_shortcuts(&shortcuts(&[("Ctrl+KeyV", 0)]), 10);
+        assert!(!log.take_unsaved(), "zeros change nothing");
+        // Midnight, by way of the keyboard counts, then the clock set back a day and forward again.
+        log.credit(&keys("KeyA", 1), 11);
+        log.credit_shortcuts(&shortcuts(&[("Alt+Tab", 7)]), 11);
+        log.credit_shortcuts(&shortcuts(&[("Ctrl+KeyC", 1)]), 10);
+        log.credit_shortcuts(&shortcuts(&[("Alt+Tab", 1)]), 11);
+
+        let view = log.view(Tally::default());
+        assert!(view.has_shortcuts());
+        let ranked = |list: &[(&str, u64)]| list.iter().map(|&(id, n)| (id.to_owned(), n)).collect::<Vec<_>>();
+        assert_eq!(view.shortcuts(Some((10, 10))), ranked(&[("Ctrl+KeyC", 5), ("Alt+Tab", 2)]));
+        assert_eq!(view.shortcuts(Some((11, 11))), ranked(&[("Alt+Tab", 8)]));
+        assert_eq!(view.shortcuts(Range::Week.span(11, (0, 0))), ranked(&[("Alt+Tab", 10), ("Ctrl+KeyC", 5)]));
+        assert_eq!(view.shortcuts(None), view.shortcuts(Some((10, 11))), "all time is every day kept");
+        assert!(view.shortcuts(Some((1, 5))).is_empty());
+
+        // Saved and restored as they were.
+        let json = serde_json::to_string(&log.to_saved()).unwrap();
+        let restored = DayLog::new(serde_json::from_str(&json).unwrap(), Tally::default(), 11).view(Tally::default());
+        assert_eq!(restored.shortcuts(None), view.shortcuts(None));
+        assert_eq!(restored.shortcuts_current, shortcuts(&[("Alt+Tab", 8)]));
+
+        // Resetting the totals or clearing app history keeps them; clearing them keeps the rest.
+        log.clear();
+        log.clear_apps();
+        assert!(log.view(Tally::default()).has_shortcuts());
+        log.credit(&keys("KeyA", 4), 11);
+        log.clear_shortcuts();
+        assert!(log.take_unsaved());
+        let view = log.view(Tally::default());
+        assert!(!view.has_shortcuts() && view.shortcuts(None).is_empty());
+        assert_eq!(view.current.keys["KeyA"], 3);
+        assert!(!serde_json::to_string(&log.to_saved()).unwrap().contains("shortcuts"), "no shortcuts field when none are kept");
+    }
+
+    #[test]
     fn password_managers_kept_by_older_versions_are_dropped() {
         let saved = DaysSaved {
             apps: [
@@ -790,5 +914,6 @@ mod tests {
         assert_eq!(view.past[&10].keys["KeyA"], 1);
         assert!(!view.has_apps());
         assert!(!view.has_app_keys());
+        assert!(!view.has_shortcuts());
     }
 }
