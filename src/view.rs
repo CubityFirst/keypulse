@@ -16,6 +16,7 @@ use rune::{
 
 use crate::State;
 use crate::account;
+use crate::backup::{self, Backup, Table};
 use crate::connect;
 use crate::exclude::ExcludedApps;
 use crate::heatmap::{self, Display, desktop_bounds};
@@ -250,6 +251,7 @@ fn tabs(s: &State, m: &Mono) -> El {
                     s.settings_tab = t;
                     s.settings_message = None;
                     s.confirm_clear = None;
+                    s.data.close();
                     s.exclude = ExcludeForm::default();
                 }
             })
@@ -261,6 +263,7 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
             .child(settings_tab(SettingsTab::Keyboard, "settings/tab/keyboard", "Keyboard"))
             .child(settings_tab(SettingsTab::Exclude, "settings/tab/exclude", "Excluded apps"))
+            .child(settings_tab(SettingsTab::Data, "settings/tab/data", "Data"))
             .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
     let page_tab = |page: Page, key: &'static str, label: &'static str| tab(key, label, s.page == page, m, move |s: &mut State| {
@@ -1444,6 +1447,7 @@ fn close_settings(s: &mut State) {
     s.settings_open = false;
     s.settings_message = None;
     s.confirm_clear = None;
+    s.data.close();
     let config = s.config.clone();
     s.reset_form(config);
 }
@@ -1485,6 +1489,8 @@ pub enum SettingsTab {
     Keyboard,
     /// Apps left out of app tracking and Advanced Tracking.
     Exclude,
+    /// Exporting, backing up and restoring what's been counted.
+    Data,
     /// Clearing what's been counted on this computer.
     Danger,
 }
@@ -1496,6 +1502,7 @@ fn settings(s: &State, m: &Mono, solid: bool) -> El {
         SettingsTab::General => general_tab(s, m),
         SettingsTab::Keyboard => keyboard_tab(s, m),
         SettingsTab::Exclude => exclude_tab(s, m),
+        SettingsTab::Data => data_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
     };
     col().key("settings").w(800.0).child(panel)
@@ -1719,6 +1726,210 @@ fn update_row(s: &State, m: &Mono) -> El {
         (None, None) => String::new(),
     };
     line.child(text(text_now).key("settings/message").font(BODY).color(m.dim).shrink().truncate())
+}
+
+/// The Data tab's choices.
+#[derive(Default)]
+pub struct DataForm {
+    /// Whether a backup takes the words, phrases and sentences too. Off until ticked each time
+    /// settings is opened: the file is readable.
+    pub include_words: bool,
+    /// A checked backup, while asking whether to restore it.
+    pub offer: Option<RestoreOffer>,
+    /// Whether there's a copy of what the last restore replaced.
+    pub can_undo: bool,
+}
+
+impl DataForm {
+    fn close(&mut self) {
+        self.include_words = false;
+        self.offer = None;
+    }
+}
+
+/// A backup that could be restored.
+pub struct RestoreOffer {
+    pub backup: Arc<Backup>,
+    /// Whether to replace the words, phrases and sentences too, when it has some.
+    pub words: bool,
+    /// It's the copy of what the last restore replaced.
+    pub undo: bool,
+}
+
+/// Exporting, backing up and restoring; or, once a backup was picked, asking before it replaces
+/// what's here.
+fn data_tab(s: &State, m: &Mono) -> El {
+    if let Some(offer) = &s.data.offer {
+        return restore_question(s, offer, m);
+    }
+    let line = |title: &'static str, detail: &'static str| {
+        row().w_full().h(32.0).gap(12.0).items_center().child(
+            col()
+                .gap(3.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(title).font(LABEL).color(m.text))
+                .child(text(detail).font(SMALL).color(m.dim).truncate()),
+        )
+    };
+    let mut apps = line("Keys per app", if s.days.has_apps() { "A CSV with a row per app per day: how many keys, not which." } else { "Nothing to export: no keys per app are kept." });
+    if s.days.has_apps() {
+        apps = apps.child(button("settings/data/apps", "Export CSV…", m, |s: &mut State, tx: &mut Tx| export(s, Table::Apps, tx)));
+    }
+    let mut restore = line("Restore", "Checks a backup, then asks before replacing anything.");
+    if s.data.can_undo {
+        restore = restore.child(button("settings/data/undo", "Undo last restore…", m, |s: &mut State| {
+            s.settings_message = Some("Checking the copy…".into());
+            s.send(Command::CheckBackup(None));
+        }));
+    }
+    let mut rows = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            line("Counts per day", "A CSV with a row per day: keys, clicks, scroll and mouse travel.")
+                .child(button("settings/data/days", "Export CSV…", m, |s: &mut State, tx: &mut Tx| export(s, Table::Days, tx))),
+        )
+        .child(apps)
+        .child(
+            line("Back up", "Totals, days, shortcuts, heatmaps and settings in one file. Your sign-in and hidden words are never in it.")
+                .child(button("settings/data/back-up", "Back up…", m, back_up)),
+        );
+    if s.words.words_total > 0 {
+        rows = rows.child(
+            row()
+                .gap(12.0)
+                .items_center()
+                .h(20.0)
+                .child(checkbox("settings/data/words", "Include words, phrases and sentences", s.data.include_words, m, |s: &mut State| {
+                    s.data.include_words = !s.data.include_words;
+                }))
+                .child(text("Anyone who opens the file can read what you typed.").font(SMALL).color(if s.data.include_words { m.text } else { m.dim })),
+        );
+    }
+    panel("settings/data", "Data")
+        .gap(8.0)
+        .child(rows.child(restore.child(button("settings/data/restore", "Restore…", m, pick_backup))))
+        .child(el().grow(1.0))
+        .child(message_row(s, m))
+}
+
+/// What a backup holds and what restoring it does, with the button that does it.
+fn restore_question(s: &State, offer: &RestoreOffer, m: &Mono) -> El {
+    let c = &offer.backup.contents;
+    let title = if offer.undo { "Bring back what was here before the last restore?" } else { "Replace what's on this computer with this backup?" };
+    let from = if c.config.device_id == s.config.device_id { "this computer".to_owned() } else { c.config.device_name.clone() };
+    let days = match c.days_kept() {
+        Some((1, day, _)) => format!("1 day, {day}"),
+        Some((n, first, last)) => format!("{} days, {first} to {last}", group(n as u64)),
+        None => "no counts per day".into(),
+    };
+    let about = format!("Made on {} on {from}. {} and {days}.", offer.backup.made_on, presses(c.lifetime.keys_total, "key", "keys"));
+    let line = |body: String| text(body).w_full().wrap().font(SMALL).color(m.dim);
+    let mut page = panel("settings/restore", "Restore")
+        .gap(10.0)
+        .child(text(title).font(LABEL).color(m.text))
+        .child(text(about).key("settings/restore/about").font(BODY).color(m.text).truncate())
+        .child(line(format!(
+            "Replaces totals, days, app history, shortcuts, heatmaps, display settings and push timing. The {} counted here are copied first, so you can undo it.",
+            presses(s.snapshot.lifetime_keys, "key", "keys"),
+        )))
+        .child(line("Your sign-in, device name, server, tracking switches, excluded apps and hidden words stay as they are. Counts waiting to upload still upload, once.".into()));
+    if c.words.is_some() {
+        page = page.child(checkbox("settings/restore/words", "Also replace the words, phrases and sentences counted here", offer.words, m, |s: &mut State| {
+            if let Some(offer) = &mut s.data.offer {
+                offer.words = !offer.words;
+            }
+        }));
+    }
+    if c.hidden_words > s.hide.count {
+        page = page.child(
+            text(format!(
+                "{} hidden when this was made, and {} here. The list isn't in the backup, so hide them again on the Words page.",
+                if c.hidden_words == 1 { "1 word was".to_owned() } else { format!("{} words were", c.hidden_words) },
+                if s.hide.count == 0 { "none are".to_owned() } else { format!("only {}", s.hide.count) },
+            ))
+            .key("settings/restore/hidden")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(m.text),
+        );
+    }
+    page.child(el().grow(1.0)).child(
+        row()
+            .gap(12.0)
+            .items_center()
+            .child(button("settings/restore/confirm", if offer.undo { "Bring it back" } else { "Replace and restore" }, m, restore_backup))
+            .child(button("settings/restore/cancel", "Cancel", m, |s: &mut State| s.data.offer = None)),
+    )
+}
+
+/// Asks where to save a CSV, then has the sync thread write it.
+fn export(s: &mut State, table: Table, tx: &mut Tx) {
+    let options = rune::FileDialogOptions { title: "Export CSV".into(), file_name: Some(table.file_name(s.days.today)), ..Default::default() }.filter("CSV", &["csv"]);
+    s.settings_message = None;
+    tx.save_file(options, move |s: &mut State, result, _| match result {
+        Ok(Some(path)) => {
+            s.settings_message = Some("Saving…".into());
+            s.send(Command::Export(table, path));
+        }
+        Ok(None) => {}
+        Err(err) => s.settings_message = Some(format!("Couldn't save the CSV: {err}")),
+    });
+}
+
+/// Asks where to save a backup, then has the sync thread write it, with the words thread's counts
+/// when they were asked for.
+fn back_up(s: &mut State, tx: &mut Tx) {
+    let options = rune::FileDialogOptions {
+        title: "Back up keypulse".into(),
+        file_name: Some(format!("keypulse-{}.{}", history::format(s.days.today), backup::EXTENSION)),
+        ..Default::default()
+    }
+    .filter("keypulse backup", &[backup::EXTENSION]);
+    let include_words = s.data.include_words;
+    s.settings_message = None;
+    tx.save_file(options, move |s: &mut State, result, _| match result {
+        Ok(Some(path)) => {
+            s.settings_message = Some("Backing up…".into());
+            let words = include_words.then(|| {
+                let (copy, words) = std::sync::mpsc::channel();
+                s.send_words(words::Command::Copy(copy));
+                words
+            });
+            s.send(Command::BackUp { path, words, hidden: s.hide.count });
+        }
+        Ok(None) => {}
+        Err(err) => s.settings_message = Some(format!("Couldn't back up: {err}")),
+    });
+}
+
+/// Asks for a backup to restore, then has it checked. Nothing changes until the question that
+/// follows is answered.
+fn pick_backup(s: &mut State, tx: &mut Tx) {
+    let options = rune::FileDialogOptions { title: "Restore a keypulse backup".into(), ..Default::default() }.filter("keypulse backup", &[backup::EXTENSION]);
+    s.settings_message = None;
+    tx.open_file(options, |s: &mut State, result, _| match result {
+        Ok(Some(path)) => {
+            s.settings_message = Some("Checking the backup…".into());
+            s.send(Command::CheckBackup(Some(path)));
+        }
+        Ok(None) => {}
+        Err(err) => s.settings_message = Some(format!("Couldn't open the file: {err}")),
+    });
+}
+
+/// Restores the backup that was offered.
+fn restore_backup(s: &mut State) {
+    let Some(offer) = s.data.offer.take() else { return };
+    let words = offer.backup.contents.words.clone().filter(|_| offer.words).map(|stats| {
+        let (theirs, ours) = words::restore(stats);
+        s.send_words(words::Command::Restore(theirs));
+        ours
+    });
+    s.settings_message = Some("Restoring…".into());
+    s.send(Command::Restore { backup: offer.backup, words, hidden: s.hide.count });
 }
 
 /// Data counted on this computer that can be cleared from here.
@@ -3214,7 +3425,7 @@ pub fn group(n: u64) -> String {
 const AVG_PPI: f64 = 110.0;
 
 /// Pointer travel in metres, on a display with [`AVG_PPI`].
-fn metres(px: u64) -> f64 {
+pub fn metres(px: u64) -> f64 {
     px as f64 * 0.0254 / AVG_PPI
 }
 
@@ -3403,6 +3614,23 @@ pub fn scene_settings_exclude_empty(s: &mut State) {
     scene_apps_off(s);
     s.settings_open = true;
     s.settings_tab = SettingsTab::Exclude;
+}
+
+pub fn scene_settings_data(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::Data;
+    s.words = WordView::demo();
+    s.data.include_words = true;
+    s.data.can_undo = true;
+}
+
+/// The question before a restore, at its fullest.
+pub fn scene_settings_restore(s: &mut State) {
+    scene_settings_data(s);
+    let mut contents = backup::Contents { lifetime: s.days.lifetime.clone(), words: Some(Default::default()), hidden_words: 3, ..Default::default() };
+    contents.config = Config { device_id: "other".into(), device_name: "Old laptop".into(), ..Config::default() };
+    contents.days.days = s.days.past.iter().map(|(&day, tally)| (history::format(day), tally.clone())).collect();
+    s.offer_restore(Ok(Arc::new(Backup { made_on: history::format(s.days.today), contents })), false);
 }
 
 pub fn scene_settings_danger(s: &mut State) {
@@ -4648,5 +4876,109 @@ mod tests {
         assert_eq!(duration(5), "5m");
         assert_eq!(duration(312), "5h 12m");
         assert_eq!(duration(3000), "2d 2h");
+    }
+
+    #[test]
+    fn data_tab_exports_and_backs_up() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (words_tx, words_rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        (rt.state.commands, rt.state.word_commands) = (Some(tx), Some(words_tx));
+        rt.state.open_settings(SettingsTab::Data);
+        rt.frame(0.0);
+        assert!(rt.find("settings/data/apps").is_none(), "no keys per app to export");
+        assert!(rt.find("settings/data/words").is_none(), "no words to include");
+        assert!(rt.find("settings/data/undo").is_none(), "nothing to undo");
+        let answer = |rt: &mut Runtime<State>, path: Option<&str>| {
+            let name = rt.file_dialog().and_then(|(_, o)| o.file_name.clone());
+            rt.resolve_file_dialog(path.map(Into::into)).unwrap();
+            rt.frame(1.0 / 60.0);
+            name.unwrap_or_default()
+        };
+
+        press(&mut rt, "settings/data/days");
+        assert!(answer(&mut rt, None).starts_with("keypulse-days-"));
+        assert!(rx.try_recv().is_err(), "cancelled");
+        press(&mut rt, "settings/data/days");
+        answer(&mut rt, Some("days.csv"));
+        assert!(matches!(rx.try_recv(), Ok(Command::Export(Table::Days, path)) if path == std::path::Path::new("days.csv")));
+
+        press(&mut rt, "settings/data/back-up");
+        assert!(answer(&mut rt, Some("a.keypulse-backup")).ends_with(".keypulse-backup"));
+        assert!(matches!(rx.try_recv(), Ok(Command::BackUp { words: None, .. })), "words are left out unless ticked");
+        assert!(words_rx.try_recv().is_err());
+
+        rt.update(|s, _| (s.words, s.days) = (WordView::demo(), DaysView::demo(20_000)));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "settings/data/apps");
+        answer(&mut rt, Some("apps.csv"));
+        assert!(matches!(rx.try_recv(), Ok(Command::Export(Table::Apps, _))));
+        press(&mut rt, "settings/data/words");
+        press(&mut rt, "settings/data/back-up");
+        answer(&mut rt, Some("b.keypulse-backup"));
+        assert!(matches!(rx.try_recv(), Ok(Command::BackUp { words: Some(_), .. })));
+        assert!(matches!(words_rx.try_recv(), Ok(words::Command::Copy(_))));
+        press(&mut rt, "settings/tab/general");
+        press(&mut rt, "settings/tab/data");
+        assert!(!rt.state.data.include_words, "asked for each time");
+    }
+
+    #[test]
+    fn restoring_asks_first_and_can_leave_the_words_alone() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (words_tx, words_rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        (rt.state.commands, rt.state.word_commands) = (Some(tx), Some(words_tx));
+        rt.state.open_settings(SettingsTab::Data);
+        rt.frame(0.0);
+        press(&mut rt, "settings/data/restore");
+        rt.resolve_file_dialog(Some("a.keypulse-backup".into())).unwrap();
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rx.try_recv(), Ok(Command::CheckBackup(Some(_)))));
+
+        rt.update(|s, _| s.offer_restore(Err("That isn't a keypulse backup.".into()), false));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings/restore/confirm").is_none(), "nothing to ask about");
+        assert_eq!(rt.state.settings_message.as_deref(), Some("That isn't a keypulse backup."));
+
+        let offer = |rt: &mut Runtime<State>, words: bool, hidden_words: usize| {
+            let contents = backup::Contents { words: words.then(Default::default), hidden_words, ..Default::default() };
+            rt.update(|s, _| s.offer_restore(Ok(Arc::new(Backup { made_on: "2026-12-24".into(), contents })), false));
+            rt.frame(1.0 / 60.0);
+        };
+        offer(&mut rt, false, 0);
+        assert!(rt.find("settings/restore/words").is_none() && rt.find("settings/restore/hidden").is_none());
+        press(&mut rt, "settings/restore/cancel");
+        assert!(rx.try_recv().is_err() && rt.state.data.offer.is_none());
+
+        offer(&mut rt, true, 2);
+        assert!(rt.find("settings/restore/hidden").is_some(), "more were hidden than are here");
+        press(&mut rt, "settings/restore/confirm");
+        assert!(matches!(rx.try_recv(), Ok(Command::Restore { words: Some(_), .. })));
+        assert!(matches!(words_rx.try_recv(), Ok(words::Command::Restore(_))));
+
+        offer(&mut rt, true, 0);
+        press(&mut rt, "settings/restore/words");
+        press(&mut rt, "settings/restore/confirm");
+        assert!(matches!(rx.try_recv(), Ok(Command::Restore { words: None, .. })));
+        assert!(words_rx.try_recv().is_err());
+
+        press(&mut rt, "settings/back");
+        rt.update(|s, _| s.offer_restore(Err("late".into()), false));
+        assert_eq!(rt.state.settings_message, None, "settings was left before the check finished");
+    }
+
+    #[test]
+    fn data_tab_fits_the_window() {
+        for scene in [scene_settings_data, scene_settings_restore] {
+            let mut rt = runtime();
+            scene(&mut rt.state);
+            rt.frame(0.0);
+            let (_, footer) = rt.find("footer").unwrap();
+            for key in ["settings/data/words", "settings/data/undo", "settings/data/restore", "settings/restore/hidden", "settings/restore/confirm"] {
+                let Some((x, y)) = rt.find(key) else { continue };
+                assert!(x > 0.0 && x < crate::WINDOW_SIZE.0 && y + 16.0 < footer - 16.0, "{key} at {x}, {y}, footer at {footer}");
+            }
+        }
     }
 }

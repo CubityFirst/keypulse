@@ -4,15 +4,18 @@
 //! `~/.config/keypulse` elsewhere); `KEYPULSE_DATA_DIR` overrides the location. Headless runs
 //! (`--snap`, tests) get a store with no directory and never touch disk.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backup::{self, Contents};
 use crate::exclude::ExcludedApps;
 use crate::heatmap::HeatSaved;
-use crate::history::DaysSaved;
+use crate::history::{self, DaysSaved};
 use crate::keyboard::Layout;
 use crate::palette::{Palette, Scale};
 use crate::stats::{Batch, Tally};
@@ -27,6 +30,19 @@ const TOKEN_SERVICE: &str = "app.keypulse.upload-token";
 
 /// Credential-store service name for the words hidden from Advanced Tracking.
 const HIDDEN_SERVICE: &str = "app.keypulse.hidden-words";
+
+/// A backup of what the last restore replaced.
+const BEFORE_RESTORE: &str = "before-restore.keypulse-backup";
+
+/// Held while [`BEFORE_RESTORE`] is written or edited: the sync and words threads both do.
+static BEFORE_RESTORE_LOCK: Mutex<()> = Mutex::new(());
+
+/// While this file exists, the files staged by [`Store::replace_all`] are complete and must
+/// replace the ones they're named after.
+const RESTORE_READY: &str = "restore.ready";
+
+/// The files a restore replaces.
+const RESTORED: [&str; 5] = ["config.json", "state.json", "days.json", "heatmap.json", "words.json"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,6 +107,22 @@ impl Config {
         let url = self.endpoint.trim();
         let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
         (url.starts_with("https://") && url.len() > 8 || local.iter().any(|p| url.starts_with(p))).then_some(url)
+    }
+
+    /// These settings after restoring a backup made with `from`. Anything not named here stays as
+    /// it is on this computer: its id, as two computers sharing one would sign each other out; the
+    /// server, as the upload token is sent there; and what's tracked and which apps are excluded, as that's
+    /// chosen here.
+    pub fn restoring(&self, from: &Config) -> Config {
+        Config {
+            push_every_keys: from.push_every_keys,
+            push_every_hours: from.push_every_hours,
+            privacy_mode: self.privacy_mode || from.privacy_mode, // never uncovers a name
+            keyboard: from.keyboard,
+            heat_palette: from.heat_palette,
+            heat_scale: from.heat_scale,
+            ..self.clone()
+        }
     }
 }
 
@@ -373,6 +405,84 @@ impl Store {
         })
     }
 
+    /// Replaces the files of a restore (each a name in [`RESTORED`] and its new contents) all
+    /// together: on an error none of them changed, and if keypulse stops partway,
+    /// [`Store::finish_restore`] does the rest when it next starts. Nothing else may write them
+    /// meanwhile.
+    pub fn replace_all(&self, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        // Anything staged before, finished or not, must not mix with these.
+        self.finish_restore();
+        let staged = || -> std::io::Result<()> {
+            if dir.join(RESTORE_READY).try_exists()? {
+                return Err(std::io::Error::other("an earlier restore hasn't finished"));
+            }
+            for (name, bytes) in files {
+                debug_assert!(RESTORED.contains(name), "{name}");
+                write_whole(&dir.join(format!("{name}.restore")), bytes)?;
+            }
+            write_whole(&dir.join(RESTORE_READY), b"")
+        }();
+        if let Err(err) = staged {
+            self.finish_restore(); // Not ready, so this only clears up.
+            return Err(format!("Couldn't write to the data folder: {err}."));
+        }
+        self.finish_restore();
+        Ok(())
+    }
+
+    /// Puts the files of a restore in place if they were all written, and otherwise clears up what
+    /// was. Call at startup before loading anything. A file that can't be replaced now is tried
+    /// again at the next start, unless it's saved before then.
+    pub fn finish_restore(&self) {
+        let Some(dir) = &self.dir else { return };
+        let ready = dir.join(RESTORE_READY);
+        let is_ready = ready.exists();
+        let mut done = true;
+        for name in RESTORED {
+            let staged = dir.join(format!("{name}.restore"));
+            if !staged.exists() {
+                continue;
+            }
+            let result = if is_ready { std::fs::rename(&staged, dir.join(name)) } else { std::fs::remove_file(&staged) };
+            if let Err(err) = result {
+                eprintln!("keypulse: couldn't finish restoring {name}: {err}");
+                done = false;
+            }
+        }
+        if is_ready && done {
+            let _ = std::fs::remove_file(ready);
+        }
+    }
+
+    /// Where the copy of what the last restore replaced is, if there is one.
+    pub fn before_restore(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(BEFORE_RESTORE)).filter(|path| path.exists())
+    }
+
+    /// Keeps `contents` as the copy of what a restore is about to replace.
+    pub fn save_before_restore(&self, contents: &Contents) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = backup::encode(contents, &history::format(history::today()))?;
+        std::fs::create_dir_all(dir).and_then(|()| write_whole(&dir.join(BEFORE_RESTORE), &file)).map_err(|err| format!("Couldn't keep a copy of what's here now: {err}."))
+    }
+
+    /// Takes something the user cleared or hid out of the copy from the last restore too, or it
+    /// would still be readable there and come back with an undo. If it can't be, the copy goes.
+    pub fn edit_before_restore(&self, edit: impl FnOnce(&mut Contents)) {
+        let Some(path) = self.before_restore() else { return };
+        let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let edited = backup::read(&path).and_then(|mut copy| {
+            edit(&mut copy.contents);
+            write_whole(&path, &backup::encode(&copy.contents, &copy.made_on)?).map_err(|err| err.to_string())
+        });
+        if let Err(err) = edited {
+            eprintln!("keypulse: removing {BEFORE_RESTORE}, which couldn't be edited: {err}");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
         let path = self.dir.as_ref()?.join(name);
         let bytes = std::fs::read(&path).ok()?;
@@ -399,12 +509,30 @@ impl Store {
             let tmp = dir.join(format!("{name}.tmp"));
             let bytes = if pretty { serde_json::to_vec_pretty(value)? } else { serde_json::to_vec(value)? };
             std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, dir.join(name))
+            std::fs::rename(&tmp, dir.join(name))?;
+            // A restore that couldn't put its own in place: this is newer, so it mustn't later.
+            let _ = std::fs::remove_file(dir.join(format!("{name}.restore")));
+            Ok(())
         })();
         if let Err(err) = result {
             eprintln!("keypulse: couldn't save {name}: {err}");
         }
     }
+}
+
+/// Writes `bytes` to `path` whole or not at all: to a file beside it first, flushed to the disk,
+/// which then takes its place.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let result = std::fs::File::create(&tmp)
+        .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -470,6 +598,59 @@ mod tests {
         assert_eq!((back.position, back.content_size, back.scale), (placement.position, placement.content_size, placement.scale));
         assert_eq!((back.maximized, back.restore), (true, placement.restore));
         assert!(store.take_window().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restore_finishes_at_the_next_start_or_never_began() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let get = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
+        put("state.json", "old");
+        put("days.json", "old");
+
+        // Stopped while the new files were being written: the old ones stay.
+        put("state.json.restore", "new");
+        store.finish_restore();
+        assert_eq!((get("state.json"), get("state.json.restore")), (Some("old".into()), None));
+
+        // Stopped after they all were, with one already in place: the rest follow.
+        put("state.json", "new");
+        put("days.json.restore", "new");
+        put(RESTORE_READY, "");
+        store.finish_restore();
+        assert_eq!((get("state.json"), get("days.json")), (Some("new".into()), Some("new".into())));
+        assert_eq!((get("days.json.restore"), get(RESTORE_READY)), (None, None));
+
+        // One that couldn't be put in place, saved again since: the later save wins.
+        put("state.json.restore", "restored");
+        put(RESTORE_READY, "");
+        store.save_saved(&Saved { batch_started_at: 7, ..Saved::default() });
+        store.finish_restore();
+        assert_eq!(store.load_saved().batch_started_at, 7);
+
+        store.replace_all(&[("state.json", b"{}".to_vec()), ("days.json", b"{}".to_vec())]).unwrap();
+        assert_eq!((get("state.json"), get("days.json")), (Some("{}".into()), Some("{}".into())));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "nothing left over");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clearing_reaches_the_copy_from_the_last_restore() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        store.edit_before_restore(|_| unreachable!("there's no copy"));
+        store.save_before_restore(&Contents { words: Some(WordStats::new(1)), hidden_words: 2, ..Contents::default() }).unwrap();
+        store.edit_before_restore(|copy| copy.words = None);
+        let copy = backup::read(&store.before_restore().unwrap()).unwrap().contents;
+        assert!(copy.words.is_none());
+        assert_eq!(copy.hidden_words, 2, "the rest stays");
+
+        std::fs::write(dir.join(BEFORE_RESTORE), "unreadable").unwrap();
+        store.edit_before_restore(|_| ());
+        assert!(store.before_restore().is_none(), "better gone than still holding what was cleared");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
