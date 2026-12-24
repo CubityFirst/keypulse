@@ -8,7 +8,8 @@
 //!
 //! With app tracking on (also off by default), each counted press also notes the foreground
 //! window and which key it was, which the sync thread later resolves to an app name with
-//! [`window_app`], leaving out password managers ([`PRIVATE_APPS`]).
+//! [`window_app`], leaving out password managers ([`PRIVATE_APPS`]) and the apps excluded in
+//! Settings ([`crate::exclude`]).
 //!
 //! Pointer positions go to the heatmaps ([`crate::heatmap`]), which bin them per display and
 //! keep them on this computer.
@@ -43,7 +44,12 @@ pub const PRIVATE_APPS: &[&str] = &[
     "roboform.exe",
 ];
 
-/// Whether `app` (executable name) is one of [`PRIVATE_APPS`].
+/// What presses in a window are counted under when its app can't be named, such as one that closed
+/// straight away.
+pub const UNKNOWN_APP: &str = "unknown";
+
+/// Whether `app` (executable name) is one of [`PRIVATE_APPS`]. To ask whether an app is left out,
+/// use [`Shared::excludes`], which knows the ones excluded in Settings too.
 pub fn is_private_app(app: &str) -> bool {
     PRIVATE_APPS.contains(&app)
 }
@@ -128,15 +134,16 @@ pub fn interpret(event: &TextEvent) -> Option<(Edit, Option<Stroke>)> {
     }
 }
 
-/// The executable name of a process, lower case.
-pub fn app_name(pid: u32) -> Option<String> {
+/// The executable name (lower case) of the app a [`Stroke`] was typed in, from its `pid` and
+/// `focus`. Store apps report the app itself, like [`window_app`].
+pub fn typed_app(pid: u32, focus: usize) -> Option<String> {
     #[cfg(windows)]
     {
-        text_windows::app_name(pid)
+        windows::typed_app(pid, focus)
     }
     #[cfg(not(windows))]
     {
-        let _ = pid;
+        let _ = (pid, focus);
         None
     }
 }

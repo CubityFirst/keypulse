@@ -2,12 +2,13 @@
 //! they drain into.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use rune::Live;
 use serde::{Deserialize, Serialize};
 
+use crate::exclude::ExcludedApps;
 use crate::keyboard::{GLOW_COUNT, KEYS, MouseButton, OTHER};
 
 /// Counts since the last batch was sealed. Every field is a relaxed atomic: the hook thread is
@@ -285,6 +286,8 @@ pub struct Shared {
     /// Whether counted presses are attributed to the foreground app (Settings, off by default).
     pub track_apps: AtomicBool,
     pub windows: WindowCounts,
+    /// The apps left out of app tracking and Advanced Tracking. Never read on the hook thread.
+    excluded: RwLock<ExcludedApps>,
 }
 
 impl Default for Shared {
@@ -298,11 +301,27 @@ impl Default for Shared {
             advanced_switch: Mutex::new(()),
             track_apps: AtomicBool::new(false),
             windows: WindowCounts::default(),
+            excluded: RwLock::default(),
         }
     }
 }
 
 impl Shared {
+    /// Whether `app` (executable name, lower case, or [`crate::input::UNKNOWN_APP`]) is left out of
+    /// everything kept per app: a password manager, or one excluded in Settings. Not for the hook
+    /// thread, which mustn't wait for a lock.
+    pub fn excludes(&self, app: &str) -> bool {
+        self.excluded.read().unwrap_or_else(PoisonError::into_inner).covers(app)
+    }
+
+    /// Replaces the excluded apps, from the very next press. Advanced Tracking drops what was
+    /// being typed and what it hasn't read yet, as when it's switched, in case it was in one.
+    pub fn set_excluded(&self, apps: ExcludedApps) {
+        let _switch = self.advanced_switch.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.excluded.write().unwrap_or_else(PoisonError::into_inner) = apps;
+        self.advanced_toggles.fetch_add(1, SeqCst);
+    }
+
     /// Lights a glow and holds it until [`Self::release`].
     pub fn press(&self, glow: usize) {
         if self.visible.load(Relaxed) {

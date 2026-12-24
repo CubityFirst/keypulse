@@ -215,6 +215,13 @@ impl DayLog {
         self.unsaved = true;
     }
 
+    /// Forgets `app` on every day: how many keys were pressed in it, and which.
+    pub fn forget_app(&mut self, app: &str) {
+        let counts = forget_app(&mut self.apps_past, &mut self.apps_current, app);
+        let keys = forget_app(&mut self.app_keys_past, &mut self.app_keys_current, app);
+        self.unsaved |= counts || keys;
+    }
+
     /// Takes the unsaved flag: `true` if anything changed since the last call.
     pub fn take_unsaved(&mut self) -> bool {
         std::mem::take(&mut self.unsaved)
@@ -264,6 +271,20 @@ fn forget_private_apps(saved: &mut DaysSaved) -> bool {
     saved.app_keys.values_mut().for_each(|day| day.retain(|app, _| keep(app)));
     saved.apps.retain(|_, day| !day.is_empty());
     saved.app_keys.retain(|_, day| !day.is_empty());
+    found
+}
+
+/// Drops `app` from what's kept per app on every day, and days left with no app; `true` if it was
+/// there.
+fn forget_app<V: Clone>(past: &mut Arc<BTreeMap<Day, BTreeMap<String, V>>>, current: &mut BTreeMap<String, V>, app: &str) -> bool {
+    let mut found = current.remove(app).is_some();
+    if past.values().any(|day| day.contains_key(app)) {
+        found = true;
+        Arc::make_mut(past).retain(|_, day| {
+            day.remove(app);
+            !day.is_empty()
+        });
+    }
     found
 }
 
@@ -347,6 +368,19 @@ impl DaysView {
             }
         }
         busiest(sum)
+    }
+
+    /// How many of `app`'s keys are kept, over every day; `None` when nothing is.
+    pub fn kept(&self, app: &str) -> Option<u64> {
+        let counts = self.apps_past.values().chain([&self.apps_current]).filter_map(|day| day.get(app)).sum::<u64>();
+        // Counted together, but either could be missing from an edited file.
+        Some(counts.max(self.app_tally(app, None).keys_total)).filter(|&n| n > 0)
+    }
+
+    /// Drops `app` from this copy; [`DayLog::forget_app`] forgets it for good.
+    pub fn forget_app(&mut self, app: &str) {
+        forget_app(&mut self.apps_past, &mut self.apps_current, app);
+        forget_app(&mut self.app_keys_past, &mut self.app_keys_current, app);
     }
 
     /// Whether any app's keys were ever kept.
@@ -702,6 +736,32 @@ mod tests {
         log.clear_apps();
         assert!(!log.view(Tally::default()).has_app_keys());
         assert!(!serde_json::to_string(&log.to_saved()).unwrap().contains("app_keys"), "no app_keys field when none are kept");
+    }
+
+    #[test]
+    fn one_app_can_be_forgotten_on_every_day() {
+        let mut log = DayLog::new(DaysSaved::default(), Tally::default(), 10);
+        log.credit(&keys("KeyA", 9), 10);
+        log.credit_apps(&apps(&[("game.exe", 3)]), &app_keys(&[("game.exe", "KeyW", 3)]), 10);
+        log.credit_apps(&apps(&[("game.exe", 4), ("code.exe", 2)]), &app_keys(&[("game.exe", "KeyW", 4), ("code.exe", "KeyA", 2)]), 11);
+        let mut shown = log.view(Tally::default());
+        assert_eq!((shown.kept("game.exe"), shown.kept("other.exe")), (Some(7), None));
+        log.take_unsaved();
+        log.forget_app("other.exe");
+        assert!(!log.take_unsaved(), "nothing was kept for it");
+
+        log.forget_app("game.exe");
+        assert!(log.take_unsaved());
+        let json = serde_json::to_string(&log.to_saved()).unwrap();
+        assert!(!json.contains("game.exe") && json.contains("code.exe"), "{json}");
+        let view = log.view(Tally::default());
+        assert_eq!(view.kept("game.exe"), None);
+        assert!(view.apps_past.is_empty(), "a day with no other app goes too");
+        assert_eq!(view.past[&10].keys["KeyA"], 9, "the keyboard's counts stay");
+
+        assert_eq!(shown.kept("game.exe"), Some(7), "the window has its own copy");
+        shown.forget_app("game.exe");
+        assert_eq!((shown.kept("game.exe"), shown.kept("code.exe")), (None, Some(2)));
     }
 
     #[test]

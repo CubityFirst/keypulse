@@ -15,6 +15,7 @@
 
 mod account;
 mod connect;
+mod exclude;
 mod heatmap;
 mod history;
 mod input;
@@ -88,6 +89,8 @@ pub struct State {
     pub word_pick: Option<String>,
     /// Hiding words from the Words page.
     pub hide: view::HideForm,
+    /// Excluding apps, in settings.
+    pub exclude: view::ExcludeForm,
     /// Who the token belongs to, and their picture once decoded.
     pub account: Option<store::Account>,
     pub avatar: Option<rune::Pixels>,
@@ -96,7 +99,7 @@ pub struct State {
     /// The pointer is over "Signed in as …" on the Account tab, so Privacy Mode shows it.
     pub signed_in_hovered: bool,
     pub settings_open: bool,
-    /// Which settings tab shows in the header: Account, General or Danger zone.
+    /// Which settings tab shows in the header.
     pub settings_tab: SettingsTab,
     /// Whether the Account tab shows the upload token and ingest URL.
     pub advanced_setup: bool,
@@ -147,6 +150,7 @@ impl State {
             words: WordView::default(),
             word_pick: None,
             hide: view::HideForm::default(),
+            exclude: view::ExcludeForm::default(),
             account: None,
             avatar: None,
             identity_hovered: false,
@@ -231,6 +235,14 @@ impl State {
         self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
 
+    /// Leaves `app` (executable name) out of app tracking and Advanced Tracking from now on, or
+    /// stops leaving it out, and saves that alone. What was already kept for it stays.
+    pub fn exclude_app(&mut self, app: &str, on: bool) {
+        self.config.excluded_apps.set(app, on);
+        self.shared.set_excluded(self.config.excluded_apps.clone());
+        self.send(Command::ExcludeApps(self.config.excluded_apps.clone()));
+    }
+
     /// Turns Privacy Mode on or off straight away, and saves that setting alone.
     pub fn set_privacy(&mut self, on: bool) {
         self.config.privacy_mode = on;
@@ -284,6 +296,7 @@ fn main() {
     shared.counters.restore(&saved.pending);
     shared.advanced.store(config.advanced_tracking, Relaxed);
     shared.track_apps.store(config.track_apps, Relaxed);
+    shared.set_excluded(config.excluded_apps.clone());
 
     let mut lifetime = saved.lifetime.clone();
     lifetime.add(&saved.pending);
@@ -321,6 +334,10 @@ fn main() {
             ("settings-privacy", view::scene_settings_privacy),
             ("settings-general", view::scene_settings_general),
             ("settings-keyboard", view::scene_settings_keyboard),
+            ("settings-exclude", view::scene_settings_exclude),
+            ("settings-exclude-search", view::scene_settings_exclude_search),
+            ("settings-exclude-ask", view::scene_settings_exclude_ask),
+            ("settings-exclude-empty", view::scene_settings_exclude_empty),
             ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),
             ("words", view::scene_words),
