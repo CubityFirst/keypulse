@@ -9,14 +9,15 @@
 //! Only counts are kept, in `words.json` on this computer, and they are never uploaded.
 //! Backspace edits the sentence before it's counted, so typos you fix aren't recorded.
 //! Nothing is recorded from password fields that Windows can identify, from keypulse itself,
-//! or from password managers ([`input::PRIVATE_APPS`]). Tokens holding digits or symbols
+//! from password managers ([`input::PRIVATE_APPS`]), or from apps excluded in Settings
+//! ([`crate::exclude`]). Tokens holding digits or symbols
 //! (passwords, emails, URLs, code) and lone letters other than "a" and "I" (game keys,
 //! shortcuts) are never counted as words.
 //!
 //! Words you hide on the Words page ([`Hidden`]) are taken out of the counts, and a sentence
 //! holding one isn't counted at all, so the rest of a password it came from isn't either.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -723,7 +724,9 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     let mut locked = !load_hidden(&store, &mut collector, &handle);
     let mut last_unlock = Instant::now();
     let own_pid = std::process::id();
-    let mut apps: HashMap<u32, Option<String>> = HashMap::new();
+    // The app last typed in, by process and focused control. Only the last, as Windows reuses
+    // process ids: one remembered for longer could name an excluded app as something else.
+    let mut typed_in: Option<((u32, usize), String)> = None;
     let mut last_event = Instant::now();
     let mut seen_toggles = shared.advanced_toggles.load(Relaxed);
     let mut last_save = Instant::now();
@@ -753,12 +756,12 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                 } else if let Some((edit, stroke)) = input::interpret(&event) {
                     let private = match stroke {
                         Some(s) => {
-                            if apps.len() > 512 {
-                                apps.clear();
+                            let at = (s.pid, s.focus);
+                            if typed_in.as_ref().is_none_or(|(last, _)| *last != at) {
+                                typed_in = Some((at, input::typed_app(s.pid, s.focus).unwrap_or_else(|| input::UNKNOWN_APP.into())));
                             }
-                            let app = apps.entry(s.pid).or_insert_with(|| input::app_name(s.pid));
                             s.pid == own_pid
-                                || app.as_deref().is_some_and(input::is_private_app)
+                                || typed_in.as_ref().is_some_and(|(_, app)| shared.excludes(app))
                                 || input::is_password_field(s.focus)
                         }
                         None => false,

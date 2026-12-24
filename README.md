@@ -21,12 +21,13 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
 - **App tracking** (opt-in): keypresses per program (`code.exe`, …), on the **Apps** page over any range of days, and shown only to you on the site. The **Keys** page can also shade the keyboard for one app; which keys you press in each app stays on this computer. Password managers are never counted per app.
+- **Excluded apps**: pick programs in **Settings › Excluded apps**, or type a name such as `game.exe`, to leave them out of App tracking and Advanced tracking straight away, including counts still waiting to upload. The major password managers always are. Excluding an app offers to delete the history already kept for it on this computer, which can't be undone; counts already on the site stay there. Keys and clicks in excluded apps still count towards your totals, trends and heatmaps, just not under the app's name.
 
 Closing the window keeps keypulse running in the tray; choose **Quit** from the tray menu to stop it.
 
 ### Advanced tracking and privacy
 
-While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, classic Windows password boxes, IME input, any token with digits or symbols, single letters other than "a" and "I", and keys in an app where a letter key was just held down (games, where you hold W to walk). Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. To keep a word off the Words page, such as one from a password, press **Hide a word…** there: it's removed from the counts along with the sentences it was in, and sentences with it aren't counted from then on. The hidden words themselves are kept in Windows Credential Manager, not in a file, and are never shown. **Clear word data** in Settings erases everything counted, and keeps words hidden.
+While it's on, keystrokes are turned back into text in memory, and only lower-case word, phrase and sentence counts are saved, in `words.json`. The text itself is never saved and nothing is uploaded. Backspaced typos aren't counted. It skips keypulse itself, the major password managers, the apps you exclude in Settings, classic Windows password boxes, IME input, any token with digits or symbols, single letters other than "a" and "I", and keys in an app where a letter key was just held down (games, where you hold W to walk). Password fields in browsers and most modern apps **can't** be detected, though, so a letters-only password typed there would be counted as a word. To keep a word off the Words page, such as one from a password, press **Hide a word…** there: it's removed from the counts along with the sentences it was in, and sentences with it aren't counted from then on. The hidden words themselves are kept in Windows Credential Manager, not in a file, and are never shown. **Clear word data** in Settings erases everything counted, and keeps words hidden.
 
 ### Backups
 
@@ -40,9 +41,9 @@ A backup is not encrypted. The words, phrases and sentences from Advanced tracki
 
 **Restore** checks the file (a damaged one, or one from a newer keypulse, is refused), shows what's in it and asks before replacing anything. It replaces rather than merges, so what was counted since the backup goes from this computer, though not from the site. The files change all together or not at all, even if keypulse is stopped partway.
 
-- What it replaces is kept first in `before-restore.keypulse-backup`; **Undo last restore** brings it back. Only the latest is kept. Clearing something in the Danger zone, or hiding a word, takes it out of that copy too, but not out of backups you've saved.
+- What it replaces is kept first in `before-restore.keypulse-backup`; **Undo last restore** brings it back. Only the latest is kept. Clearing something in the Danger zone, hiding a word or forgetting an app takes it out of that copy too, but not out of backups you've saved.
 - Uploads aren't repeated. Backing up and restoring first seal what's pending into a batch, and the server ignores a batch it already has.
-- The computer keeps its own id, device name, server, sign-in and tracking switches, so a backup can be restored on a second computer. Batches the first one never uploaded are sent as the first one's.
+- The computer keeps its own id, device name, server, sign-in, tracking switches and excluded apps, so a backup can be restored on a second computer. Batches the first one never uploaded are sent as the first one's.
 - Words hidden on this computer are left out of the words restored. A backup can't bring the hidden list with it, so on another computer, or after deleting keypulse's data, hide them again: until then they count, and an older backup can bring them back. keypulse says so when a backup was made with more words hidden than there are here.
 
 ## Build
@@ -52,7 +53,7 @@ cargo run            # debug build, with Rune's headless tooling
 cargo run --release  # no console window
 rune dev             # hot-patches src/view.rs (needs rune-cli)
 cargo test
-cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, trends, trends-week, trends-year, trends-custom, trends-empty, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, settings-data, settings-restore, settings-danger, error, words, words-hide, words-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
+cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, trends, trends-week, trends-year, trends-custom, trends-empty, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, settings-exclude, settings-exclude-search, settings-exclude-ask, settings-exclude-empty, settings-data, settings-restore, settings-danger, error, words, words-hide, words-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
 ```
 
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
@@ -63,7 +64,7 @@ Bump `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows, and c
 
 ## Data
 
-Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), `days.json` (counts per local day, for the keyboard heatmap and Trends; never uploaded), `before-restore.keypulse-backup` (what the last restore replaced, words included if they were replaced), the cached account in `account.json` / `avatar.bin`, and the updater's state in `update.json`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
+Everything lives in `%APPDATA%\keypulse` (override with `KEYPULSE_DATA_DIR`): `config.json` (settings, including the apps you exclude), `state.json` (totals and the upload queue), `words.json` (Advanced tracking), `heatmap.json` (click and hover heatmaps), `days.json` (counts per local day, for the keyboard heatmap and Trends; never uploaded), `before-restore.keypulse-backup` (what the last restore replaced, words included if they were replaced), the cached account in `account.json` / `avatar.bin`, and the updater's state in `update.json`. For development, `KEYPULSE_ENDPOINT`, `KEYPULSE_TOKEN` and `KEYPULSE_PUSH_EVERY_KEYS` override the saved settings.
 
 The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented in [`worker/README.md`](worker/README.md).
 
@@ -80,6 +81,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | `src/keyboard.rs` | The 104-key layout and scan-code mapping. |
 | `src/stats.rs` | Lock-free counters, batches and key glows. |
 | `src/sync.rs` | Sealing batches, uploads, retries and saving state. |
+| `src/exclude.rs` | The apps left out of App tracking and Advanced tracking. |
 | `src/words.rs` | Advanced tracking's word, phrase and sentence counts. |
 | `src/account.rs` | `GET /v1/me` and the profile picture. |
 | `src/connect.rs` | Sign in with cubityfir.st. |

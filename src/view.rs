@@ -18,8 +18,10 @@ use crate::State;
 use crate::account;
 use crate::backup::{self, Backup, Table};
 use crate::connect;
+use crate::exclude::ExcludedApps;
 use crate::heatmap::{self, Display, desktop_bounds};
 use crate::history::{self, Day, DaysView, Range};
+use crate::input;
 use crate::install;
 use crate::palette::{self, Palette, Scale};
 use crate::keyboard::{self, Board, Cap, GLOW_WHEEL, KEYS, Layout, Legend, MouseButton, Shape, Size, glow_for_button, index_of};
@@ -246,6 +248,7 @@ fn tabs(s: &State, m: &Mono) -> El {
                     s.settings_message = None;
                     s.confirm_clear = None;
                     s.data.close();
+                    s.exclude = ExcludeForm::default();
                 }
             })
         };
@@ -255,6 +258,7 @@ fn tabs(s: &State, m: &Mono) -> El {
             .child(settings_tab(SettingsTab::Account, "settings/tab/account", "Account"))
             .child(settings_tab(SettingsTab::General, "settings/tab/general", "General"))
             .child(settings_tab(SettingsTab::Keyboard, "settings/tab/keyboard", "Keyboard"))
+            .child(settings_tab(SettingsTab::Exclude, "settings/tab/exclude", "Excluded apps"))
             .child(settings_tab(SettingsTab::Data, "settings/tab/data", "Data"))
             .child(settings_tab(SettingsTab::Danger, "settings/tab/danger", "Danger zone"));
     }
@@ -1423,6 +1427,7 @@ fn close_settings(s: &mut State) {
     if !s.settings_open {
         return;
     }
+    s.exclude = ExcludeForm::default();
     // Quietly, so a "Saved." never hides why settings stayed open. Account goes second, so its
     // problem is the one shown when both have one.
     // Signed out, the cadence is hidden, so a bad value typed before signing out can't hold it open.
@@ -1477,6 +1482,8 @@ pub enum SettingsTab {
     General,
     /// How the keyboard is drawn: full-size or tenkeyless, ANSI or ISO, split, and its labels.
     Keyboard,
+    /// Apps left out of app tracking and Advanced Tracking.
+    Exclude,
     /// Exporting, backing up and restoring what's been counted.
     Data,
     /// Clearing what's been counted on this computer.
@@ -1489,6 +1496,7 @@ fn settings(s: &State, m: &Mono, solid: bool) -> El {
         SettingsTab::Account => account_tab(s, m, solid),
         SettingsTab::General => general_tab(s, m),
         SettingsTab::Keyboard => keyboard_tab(s, m),
+        SettingsTab::Exclude => exclude_tab(s, m),
         SettingsTab::Data => data_tab(s, m),
         SettingsTab::Danger => danger_tab(s, m),
     };
@@ -1819,7 +1827,7 @@ fn restore_question(s: &State, offer: &RestoreOffer, m: &Mono) -> El {
             "Replaces totals, days, app history, heatmaps, display settings and push timing. The {} counted here are copied first, so you can undo it.",
             presses(s.snapshot.lifetime_keys, "key", "keys"),
         )))
-        .child(line("Your sign-in, device name, server, tracking switches and hidden words stay as they are here. Counts waiting to upload still upload, once.".into()));
+        .child(line("Your sign-in, device name, server, tracking switches, excluded apps and hidden words stay as they are. Counts waiting to upload still upload, once.".into()));
     if c.words.is_some() {
         page = page.child(checkbox("settings/restore/words", "Also replace the words, phrases and sentences counted here", offer.words, m, |s: &mut State| {
             if let Some(offer) = &mut s.data.offer {
@@ -2048,6 +2056,221 @@ fn clear(s: &mut State, danger: Danger) {
         }
     }
     s.settings_message = Some(danger.done().into());
+}
+
+/// Excluding apps, on the Excluded apps tab.
+#[derive(Default)]
+pub struct ExcludeForm {
+    /// What's typed in the box: part of an app's name, or a program name.
+    pub search: TextEdit,
+    /// The excluded app being asked about: whether to delete what was kept for it.
+    pub ask: Option<String>,
+}
+
+/// The apps offered for what's typed in the box, each with the keys kept for it: the ones typed
+/// in and not excluded yet, busiest first, and the typed program name itself. A full name
+/// (`game.exe`) comes first, so Enter never picks another app that only contains it.
+fn exclude_options(s: &State) -> Vec<(String, u64)> {
+    let typed = &s.exclude.search.text;
+    let search = typed.trim().to_lowercase();
+    let mut options = s.days.apps(None);
+    options.retain(|(app, _)| !s.config.excluded_apps.covers(app) && (search.is_empty() || app.contains(&search) || app_label(app).to_lowercase().contains(&search)));
+    if let Some(entry) = ExcludedApps::entry(typed)
+        && !s.config.excluded_apps.covers(&entry)
+    {
+        match options.iter().position(|(app, _)| *app == entry) {
+            Some(i) => options[..=i].rotate_right(1),
+            None if search.ends_with(".exe") => options.insert(0, (entry, 0)),
+            None => options.push((entry, 0)),
+        }
+    }
+    options
+}
+
+/// Excludes `app` straight away, then asks about what was already kept for it, if anything was.
+fn exclude(s: &mut State, app: &str, tx: &mut Tx) {
+    s.exclude_app(app, true);
+    s.exclude.search.clear(); // Not a new one, which would take the focus from the box.
+    if s.days.kept(app).is_some() {
+        s.settings_message = None;
+        ask_to_forget(s, app, tx);
+    } else {
+        s.settings_message = Some(format!("{} is excluded from now on.", app_label(app)));
+    }
+}
+
+/// Asks whether to delete what was kept for `app`, with the focus on keeping it.
+fn ask_to_forget(s: &mut State, app: &str, tx: &mut Tx) {
+    s.exclude.ask = Some(app.to_owned());
+    tx.focus("settings/exclude/keep", false);
+}
+
+/// Which apps are left out of app tracking and Advanced Tracking: the ones to pick from on the
+/// left, the ones picked on the right. Applies as soon as one is picked or removed.
+fn exclude_tab(s: &State, m: &Mono) -> El {
+    if let Some(app) = &s.exclude.ask {
+        return exclude_ask(s, app, m);
+    }
+    let input = text_input(&s.exclude.search, BODY)
+        .single_line()
+        .align_y(rune::Align::Center)
+        .key("settings/exclude/input")
+        .label("App to exclude")
+        .placeholder("Find an app, or type a program name like game.exe", m.label)
+        .color(m.text)
+        .w_full()
+        .h(28.0)
+        .px(10.0)
+        .radius(6.0)
+        .fill(m.key)
+        .border(1.0, m.edge)
+        .on_edit(|s: &mut State| &mut s.exclude.search)
+        .on_submit(|s: &mut State, tx: &mut Tx| {
+            if !s.exclude.search.text.trim().is_empty()
+                && let Some((app, _)) = exclude_options(s).into_iter().next()
+            {
+                exclude(s, &app, tx);
+            }
+        });
+    let list = |key: &'static str, label: &'static str| col().key(key).role("list").label(label).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).gap(1.0);
+    let line = |app: &str| {
+        let label = app_label(app);
+        let mut names = row().grow(1.0).min_w(0.0).gap(8.0).items_center().child(text(label.clone()).font(LABEL).color(m.text).truncate());
+        if label != app && app != input::UNKNOWN_APP {
+            names = names.child(text(app.to_owned()).font(SMALL).color(m.label).shrink().truncate());
+        }
+        row().w_full().h(EXCLUDE_ROW_H).pl(8.0).pr(4.0).gap(6.0).items_center().radius(5.0).child(names)
+    };
+    let small = |b: El| b.h(20.0).px(8.0).radius(5.0);
+
+    let options = exclude_options(s);
+    let mut seen = list("settings/exclude/seen", "Apps to exclude");
+    if options.is_empty() {
+        let hint = match ExcludedApps::entry(&s.exclude.search.text) {
+            Some(entry) if input::is_private_app(&entry) => format!("{} is a password manager, so it's always excluded.", app_label(&entry)),
+            Some(entry) => format!("{} is already excluded.", app_label(&entry)),
+            None if !s.exclude.search.text.trim().is_empty() => "That can't be a program name.".to_owned(),
+            None if s.config.track_apps => "Apps show up here as you type in them.".to_owned(),
+            None => "With app tracking on, apps show up here as you type in them.".to_owned(),
+        };
+        seen = seen.child(text(hint).key("settings/exclude/hint").font(SMALL).color(m.dim).px(8.0).py(6.0));
+    }
+    for (app, n) in options {
+        let mut option = line(&app)
+            .key(format!("settings/exclude/option/{app}"))
+            .role("button")
+            .label(format!("Exclude {}", app_label(&app)))
+            .focusable(true)
+            .hover_fill(m.key_hover);
+        if n > 0 {
+            option = option.child(text(format!("{} keys", group(n))).font(SMALL.mono()).color(m.label));
+        }
+        let option = option.child(text("Exclude").font(SMALL).color(m.dim).px(4.0));
+        seen = seen.child(option.on_press(move |s: &mut State, tx: &mut Tx| exclude(s, &app, tx)));
+    }
+
+    let mut picked = list("settings/exclude/picked", "Excluded apps");
+    if s.config.excluded_apps.is_empty() {
+        picked = picked.child(text("None picked yet.").key("settings/exclude/none").font(SMALL).color(m.dim).px(8.0).py(6.0));
+    }
+    for app in s.config.excluded_apps.iter() {
+        let mut entry = line(app).key(format!("settings/exclude/app/{app}")).role("listitem");
+        if s.days.kept(app).is_some() {
+            let app = app.to_owned();
+            entry = entry.child(
+                small(button("settings/exclude/forget", "Delete history…", m, {
+                    let app = app.clone();
+                    move |s: &mut State, tx: &mut Tx| {
+                        s.settings_message = None;
+                        ask_to_forget(s, &app, tx);
+                    }
+                }))
+                .key(format!("settings/exclude/forget/{app}"))
+                .label(format!("Delete {}'s history", app_label(&app))),
+            );
+        }
+        let app = app.to_owned();
+        let (key, label) = (format!("settings/exclude/remove/{app}"), format!("Stop excluding {}", app_label(&app)));
+        picked = picked.child(
+            entry.child(
+                small(button("settings/exclude/remove", "Remove", m, move |s: &mut State| {
+                    s.exclude_app(&app, false);
+                    s.settings_message = Some(format!("{} is no longer excluded.", app_label(&app)));
+                }))
+                .key(key)
+                .label(label),
+            ),
+        );
+    }
+
+    let column = || col().grow(1.0).flex_basis(0.0).min_w(0.0).h_full().gap(6.0);
+    let note = s.settings_message.clone().unwrap_or_else(|| "Always excluded: 1Password, Bitwarden, Dashlane, Enpass, KeePass, KeePassXC, Keeper, LastPass, NordPass, Proton Pass and RoboForm.".into());
+    panel("settings/exclude", "Excluded apps")
+        .gap(10.0)
+        .child(
+            text(
+                "keypulse doesn't count how many or which keys you press in these apps, or read words typed in them. \
+                 Their keys and clicks still count towards your totals, trends and heatmaps, just not under the app's name.",
+            )
+            .font(SMALL)
+            .color(m.dim)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(24.0)
+                .child(column().child(input).child(seen))
+                .child(column().child(row().h(28.0).pl(8.0).items_center().child(heading("EXCLUDED", m))).child(picked)),
+        )
+        .child(text(note).key("settings/message").font(SMALL).color(m.dim).truncate())
+}
+
+const EXCLUDE_ROW_H: f32 = 26.0;
+
+/// Whether to delete what was kept for `app`, just excluded or excluded a while ago. Leaving
+/// without answering keeps it.
+fn exclude_ask(s: &State, app: &str, m: &Mono) -> El {
+    let label = app_label(app);
+    let kept = group(s.days.kept(app).unwrap_or_default());
+    let mut detail = format!(
+        "keypulse has already kept {kept} keys pressed in it on this computer: how many each day, and which. \
+         Deleting them can't be undone. If you keep them, they stay on the Apps and Keys pages, and you can delete them later from this tab.\n\n\
+         Counts already on the website stay there either way. Any still waiting to upload won't be sent under its name."
+    );
+    if s.config.advanced_tracking || s.words.words_total > 0 {
+        detail.push_str(" Words already counted stay too, as they aren't kept per app.");
+    }
+    let (delete, keep) = (app.to_owned(), app.to_owned());
+    panel("settings/exclude", "Excluded apps").child(
+        col()
+            .key("settings/exclude/ask")
+            .role("group")
+            .label(format!("Delete {label}'s history?"))
+            .w(620.0)
+            .gap(14.0)
+            .child(text(format!("{label} is excluded. Delete its history too?")).font(STAT).color(m.text).truncate())
+            .child(text(detail).font(BODY).color(m.dim).wrap())
+            .child(
+                row()
+                    .gap(10.0)
+                    .child(button("settings/exclude/keep", "Keep its history", m, move |s: &mut State| {
+                        s.exclude.ask = None;
+                        s.settings_message = Some(format!("{} is excluded, and its history was kept.", app_label(&keep)));
+                    }))
+                    .child(button("settings/exclude/delete", "Delete its history", m, move |s: &mut State| {
+                        s.exclude.ask = None;
+                        s.send(Command::ForgetApp(delete.clone()));
+                        s.days.forget_app(&delete);
+                        if s.key_app.as_deref() == Some(delete.as_str()) {
+                            s.key_app = None;
+                        }
+                        s.settings_message = Some(format!("{} is excluded, and its history was deleted.", app_label(&delete)));
+                    })),
+            ),
+    )
 }
 
 /// The body of a settings tab. Every tab is as tall as the tallest, so switching doesn't move
@@ -2462,7 +2685,7 @@ fn apps_page(s: &State, m: &Mono) -> El {
                 text(
                     "Turn it on to see which programs you type in most, and each one's keys on the Keys page. keypulse counts \
                      the keys you press in each app, by program name. How many uploads, and only you can see it on the site; \
-                     which keys stays on this computer. Password managers are never counted.",
+                     which keys stays on this computer. Password managers, and apps you exclude in Settings, are never counted.",
                 )
                 .font(BODY)
                 .color(m.dim)
@@ -2578,7 +2801,7 @@ fn app_label(app: &str) -> String {
         "slack.exe" => "Slack",
         "windowsterminal.exe" => "Windows Terminal",
         "winword.exe" => "Word",
-        "unknown" => "Unknown",
+        input::UNKNOWN_APP => "Unknown",
         _ => return app.strip_suffix(".exe").unwrap_or(app).to_owned(),
     };
     known.to_owned()
@@ -3193,6 +3416,34 @@ pub fn scene_keys_wide(s: &mut State) {
     s.config.keyboard = Layout { size: Size::Full, shape: Shape::Iso, split: true, legend: Legend::Qwerty };
 }
 
+/// Two apps excluded, one of them with history kept.
+pub fn scene_settings_exclude(s: &mut State) {
+    scene_settings(s);
+    s.settings_tab = SettingsTab::Exclude;
+    s.config.track_apps = true;
+    for app in ["factorio.exe", "slack.exe"] {
+        s.exclude_app(app, true);
+    }
+}
+
+pub fn scene_settings_exclude_search(s: &mut State) {
+    scene_settings_exclude(s);
+    s.exclude.search = TextEdit::new("co");
+}
+
+pub fn scene_settings_exclude_ask(s: &mut State) {
+    scene_settings_exclude(s);
+    s.config.advanced_tracking = true;
+    s.exclude.ask = Some("slack.exe".into());
+}
+
+/// Nothing excluded, and no app typed in yet.
+pub fn scene_settings_exclude_empty(s: &mut State) {
+    scene_apps_off(s);
+    s.settings_open = true;
+    s.settings_tab = SettingsTab::Exclude;
+}
+
 pub fn scene_settings_data(s: &mut State) {
     scene_settings(s);
     s.settings_tab = SettingsTab::Data;
@@ -3724,6 +3975,108 @@ mod tests {
         rt.state.open_settings(SettingsTab::General);
         rt.frame(0.0);
         assert!(rt.find("settings/install-now").is_none());
+    }
+
+    #[test]
+    fn excluding_an_app_applies_at_once_and_asks_about_its_history() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut rt = runtime();
+        scene_settings_exclude(&mut rt.state);
+        rt.state.config.excluded_apps = ExcludedApps::default();
+        rt.state.key_app = Some("discord.exe".into());
+        rt.state.commands = Some(tx);
+        rt.frame(0.0);
+        assert!(rt.find("settings/exclude/none").is_some());
+
+        press(&mut rt, "settings/exclude/option/discord.exe");
+        assert!(rt.state.shared.excludes("discord.exe"), "before anything is answered");
+        assert!(matches!(rx.try_recv(), Ok(Command::ExcludeApps(apps)) if apps.covers("discord.exe")));
+        assert!(rt.find("settings/exclude/ask").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("settings/exclude/keep"), "Enter keeps it");
+        assert!(rt.accessibility_json().to_string().contains("can't be undone"));
+
+        press(&mut rt, "settings/exclude/keep");
+        assert!(rx.try_recv().is_err() && rt.state.days.kept("discord.exe").is_some(), "kept");
+        assert!(rt.find("settings/exclude/option/discord.exe").is_none(), "no longer offered");
+
+        // It can still be deleted later, and only that app's history goes.
+        press(&mut rt, "settings/exclude/forget/discord.exe");
+        press(&mut rt, "settings/exclude/delete");
+        assert!(matches!(rx.try_recv(), Ok(Command::ForgetApp(app)) if app == "discord.exe"));
+        assert_eq!(rt.state.days.kept("discord.exe"), None);
+        assert!(rt.state.days.kept("code.exe").is_some());
+        assert_eq!(rt.state.key_app, None, "the keyboard shows every app again");
+        assert!(rt.find("settings/exclude/forget/discord.exe").is_none());
+
+        press(&mut rt, "settings/exclude/remove/discord.exe");
+        assert!(!rt.state.shared.excludes("discord.exe"));
+        assert!(matches!(rx.try_recv(), Ok(Command::ExcludeApps(apps)) if apps.is_empty()));
+
+        // Leaving with the question open keeps the history.
+        press(&mut rt, "settings/exclude/option/code.exe");
+        press(&mut rt, "settings/tab/general");
+        press(&mut rt, "settings/tab/exclude");
+        assert!(rt.find("settings/exclude/ask").is_none() && rt.state.days.kept("code.exe").is_some());
+    }
+
+    #[test]
+    fn an_app_can_be_excluded_by_typing_its_name() {
+        let mut rt = runtime();
+        scene_settings_exclude(&mut rt.state);
+        rt.state.config.excluded_apps = ExcludedApps::default();
+        rt.frame(0.0);
+        let offered = |rt: &mut Runtime<State>, typed: &str| {
+            rt.state.exclude.search = TextEdit::new(typed);
+            exclude_options(&rt.state).into_iter().map(|(app, _)| app).collect::<Vec<_>>()
+        };
+        assert_eq!(offered(&mut rt, "vs co"), ["code.exe", "vs co.exe"], "by name");
+        assert_eq!(offered(&mut rt, "Discord"), ["discord.exe"]);
+        assert_eq!(offered(&mut rt, "ode.exe"), ["ode.exe", "code.exe"], "a full program name comes first");
+        assert!(offered(&mut rt, "KeePass").is_empty(), "always excluded");
+        assert!(offered(&mut rt, "a*b").is_empty());
+
+        press(&mut rt, "settings/exclude/input");
+        key(&mut rt, rune::Key::Enter);
+        assert!(rt.state.config.excluded_apps.is_empty(), "nothing to exclude");
+        rt.state.exclude.search.clear();
+        key(&mut rt, rune::Key::Enter);
+        assert!(rt.state.config.excluded_apps.is_empty(), "Enter in an empty box picks nothing");
+        key(&mut rt, rune::Key::Text("Game.exe".into()));
+        key(&mut rt, rune::Key::Enter);
+        assert_eq!(rt.state.config.excluded_apps.iter().collect::<Vec<_>>(), ["game.exe"]);
+        assert!(rt.state.exclude.search.text.is_empty());
+        assert!(rt.find("settings/exclude/ask").is_none(), "nothing was kept for it, so nothing to ask");
+        assert_eq!(rt.state.settings_message.as_deref(), Some("game is excluded from now on."));
+        key(&mut rt, rune::Key::Text("other".into()));
+        key(&mut rt, rune::Key::Enter);
+        assert!(rt.state.shared.excludes("other.exe"), "the box keeps the focus for the next one");
+    }
+
+    #[test]
+    fn password_managers_show_as_always_excluded() {
+        let mut rt = runtime();
+        rt.state.open_settings(SettingsTab::Exclude);
+        rt.frame(0.0);
+        let tree = rt.accessibility_json().to_string();
+        assert!(tree.contains("Always excluded"));
+        // The note names every one of them.
+        for app in input::PRIVATE_APPS {
+            assert!(tree.to_lowercase().contains(app.trim_end_matches(".exe")), "{app} isn't named");
+            assert!(rt.find(&format!("settings/exclude/remove/{app}")).is_none());
+        }
+    }
+
+    #[test]
+    fn exclude_tab_fits_the_window() {
+        for scene in [scene_settings_exclude, scene_settings_exclude_ask] {
+            let mut rt = runtime();
+            scene(&mut rt.state);
+            rt.frame(0.0);
+            let (_, footer) = rt.find("footer").unwrap();
+            for key in ["settings/message", "settings/exclude/delete"] {
+                assert!(rt.find(key).is_none_or(|(_, y)| y + 20.0 < footer), "{key} runs into the footer");
+            }
+        }
     }
 
     #[test]

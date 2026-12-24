@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::backup::{self, Contents};
+use crate::exclude::ExcludedApps;
 use crate::heatmap::HeatSaved;
 use crate::history::{self, DaysSaved};
 use crate::keyboard::Layout;
@@ -57,6 +58,9 @@ pub struct Config {
     pub advanced_tracking: bool,
     /// Upload how many keys were pressed in each app (by executable name). Off by default.
     pub track_apps: bool,
+    /// Apps left out of app tracking and Advanced Tracking, besides password managers.
+    #[serde(deserialize_with = "crate::keyboard::or_default")]
+    pub excluded_apps: ExcludedApps,
     /// Privacy Mode: blur the name and email (footer and Account tab) until the pointer is over them.
     pub privacy_mode: bool,
     /// How the on-screen keyboard is drawn (size, shape, split and labels). Kept on this computer.
@@ -80,6 +84,7 @@ impl Default for Config {
             push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
             advanced_tracking: false,
             track_apps: false,
+            excluded_apps: ExcludedApps::default(),
             privacy_mode: false,
             keyboard: Layout::default(),
             heat_palette: Palette::Grayscale,
@@ -103,7 +108,8 @@ impl Config {
 
     /// These settings after restoring a backup made with `from`. Anything not named here stays as
     /// it is on this computer: its id, as two computers sharing one would sign each other out; the
-    /// server, as the upload token is sent there; and what's tracked, as that's opted into here.
+    /// server, as the upload token is sent there; and what's tracked and which apps are excluded, as that's
+    /// chosen here.
     pub fn restoring(&self, from: &Config) -> Config {
         Config {
             push_every_keys: from.push_every_keys,
@@ -555,6 +561,21 @@ mod tests {
         assert_eq!(store.load_saved().batch_started_at, 0);
         assert!(dir.join("state.json.bad").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn excluded_apps_are_saved_with_the_settings() {
+        let mut config = Config { track_apps: true, ..Config::default() };
+        config.excluded_apps.set("game.exe", true);
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""excluded_apps":["game.exe"]"#), "{json}");
+        assert_eq!(serde_json::from_str::<Config>(&json).unwrap(), config);
+
+        let read = |json: &str| serde_json::from_str::<Config>(json).unwrap();
+        assert!(read("{}").excluded_apps.is_empty(), "saved by an older version");
+        assert!(read(r#"{"excluded_apps":[" Game.EXE "]}"#).excluded_apps.covers("game.exe"), "edited by hand");
+        let odd = read(r#"{"track_apps":true,"excluded_apps":7}"#);
+        assert!(odd.track_apps && odd.excluded_apps.is_empty(), "one odd setting doesn't reset the rest");
     }
 
     #[test]

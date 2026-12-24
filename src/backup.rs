@@ -76,6 +76,15 @@ impl Contents {
         Some((days.len(), days.keys().next()?.clone(), days.keys().next_back()?.clone()))
     }
 
+    /// Drops everything kept per app for `app`.
+    pub fn forget_app(&mut self, app: &str) {
+        self.days.apps.values_mut().for_each(|day| _ = day.remove(app));
+        self.days.app_keys.values_mut().for_each(|day| _ = day.remove(app));
+        self.days.apps.retain(|_, day| !day.is_empty());
+        self.days.app_keys.retain(|_, day| !day.is_empty());
+        self.unsent.iter_mut().for_each(|batch| _ = batch.apps.remove(app));
+    }
+
     /// `current` (this computer's state, just sealed) after restoring this. Its upload queue
     /// stays, joined by batches from the backup that never uploaded. With app tracking off in
     /// `config` (this computer's), those go without their app names.
@@ -243,6 +252,30 @@ mod tests {
         let newer = text.replacen(concat!("\"app_version\":\"", env!("CARGO_PKG_VERSION")), "\"app_version\":\"99.0.0", 1);
         assert!(refused(newer.as_bytes()).contains("newer keypulse (99.0.0)"));
         assert!(version("0.1.10") > version("0.1.9"));
+    }
+
+    #[test]
+    fn an_app_can_be_forgotten() {
+        let apps = |names: &[&str]| names.iter().map(|&name| (name.to_owned(), 2)).collect::<std::collections::BTreeMap<_, _>>();
+        let mut contents = Contents::default();
+        contents.days.apps = [("2026-01-02".to_owned(), apps(&["game.exe", "code.exe"])), ("2026-01-03".to_owned(), apps(&["game.exe"]))].into();
+        contents.days.app_keys = [("2026-01-02".to_owned(), [("game.exe".to_owned(), apps(&["KeyW"]))].into())].into();
+        contents.unsent.push(Batch {
+            id: "b".into(),
+            device_id: "d".into(),
+            device_name: "pc".into(),
+            app_version: "0.1.8".into(),
+            started_at: 1,
+            ended_at: 2,
+            reason: crate::stats::SealReason::Manual,
+            tally: tally(4),
+            apps: apps(&["game.exe", "code.exe"]),
+        });
+        contents.forget_app("game.exe");
+        let json = serde_json::to_string(&contents).unwrap();
+        assert!(!json.contains("game.exe") && json.contains("code.exe"), "{json}");
+        assert_eq!(contents.days.apps.len(), 1, "a day with no other app goes too");
+        assert_eq!(contents.unsent[0].tally, tally(4), "its keys still count");
     }
 
     #[test]
