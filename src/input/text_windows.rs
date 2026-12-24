@@ -1,5 +1,6 @@
 //! Advanced Tracking on Windows: what the keyboard hook records about a key press, and reading
-//! it back as text on the words thread.
+//! it back as text on the words thread. Also what shortcut counting needs from the OS: the
+//! modifiers held, and whether a combination types a character.
 //!
 //! The hook only captures cheap facts (virtual key, modifiers, keyboard layout, foreground
 //! process and focused control). The words thread turns them into characters with
@@ -17,6 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{Stroke, TextEvent};
+use crate::keyboard::KEYS;
+use crate::shortcuts::{self, Mods, Press};
 use crate::words::Edit;
 
 const VK_BACK: u16 = 0x08;
@@ -32,6 +35,7 @@ const VK_RWIN: u16 = 0x5C;
 const VK_LSHIFT: u16 = 0xA0;
 const VK_LCONTROL: u16 = 0xA2;
 const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
 const VK_PROCESSKEY: u16 = 0xE5;
 /// `ES_PASSWORD`: an edit control that shows bullets.
 const ES_PASSWORD: i32 = 0x20;
@@ -41,6 +45,22 @@ const NO_STATE_CHANGE: u32 = 0x4;
 fn down(vk: u16) -> bool {
     // SAFETY: GetAsyncKeyState takes any virtual-key code and only reads input state.
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+/// The modifiers held right now, from the OS's own key state. Called on the hook thread.
+pub fn held_modifiers() -> Mods {
+    Mods { win: down(VK_LWIN) || down(VK_RWIN), ctrl: down(VK_CONTROL), alt: down(VK_MENU), shift: down(VK_SHIFT), right_alt: down(VK_RMENU) }
+}
+
+/// The foreground window and its keyboard layout. Called on the hook thread.
+pub fn foreground() -> (usize, usize) {
+    // SAFETY: plain Win32 queries; a null process-id pointer is allowed, and a null window
+    // gives thread 0, whose layout is this thread's own.
+    unsafe {
+        let window = GetForegroundWindow();
+        let thread = GetWindowThreadProcessId(window, std::ptr::null_mut());
+        (window as usize, GetKeyboardLayout(thread) as usize)
+    }
 }
 
 /// Called on the hook thread for each key press, so it must stay quick: a handful of
@@ -80,8 +100,32 @@ pub fn capture(info: &KBDLLHOOKSTRUCT, repeat: bool) -> TextEvent {
 
 /// The characters a key press types on its keyboard layout, if any.
 fn chars(s: &Stroke) -> Option<String> {
+    // A dead key waits for the next one. Its accent is lost, the letter isn't.
+    translate((s.vk, s.scan), (s.shift, s.ctrl, s.alt), s.layout).filter(|(_, dead)| !dead).map(|(typed, _)| typed)
+}
+
+/// Whether a possible shortcut types something on its layout, as AltGr and Ctrl+Alt often do.
+pub fn types_text(p: &Press) -> bool {
+    let m = p.mods;
+    if !m.ctrl && !m.right_alt {
+        return false; // Alt and Win alone never type; they'd translate as the bare key.
+    }
+    if p.layout == 0 {
+        return m.alt; // Can't tell: leave it out if it could be typing.
+    }
+    // The right Alt without its Ctrl is still AltGr, if the layout has one.
+    let ctrl_alt = (m.shift, true, m.alt);
+    match translate((p.vk, KEYS[p.key].scan & 0xFF), ctrl_alt, p.layout) {
+        Some((typed, dead)) => dead || shortcuts::is_text(&typed, m),
+        None => false,
+    }
+}
+
+/// What a key (virtual key, scan code) types with Shift, Ctrl and Alt held or not, and whether
+/// it's a dead key. `None` when it types nothing.
+fn translate((vk, scan): (u16, u16), (shift, ctrl, alt): (bool, bool, bool), layout: usize) -> Option<(String, bool)> {
     let mut state = [0u8; 256];
-    for (on, keys) in [(s.shift, [VK_SHIFT, VK_LSHIFT]), (s.ctrl, [VK_CONTROL, VK_LCONTROL]), (s.alt, [VK_MENU, VK_LMENU])] {
+    for (on, keys) in [(shift, [VK_SHIFT, VK_LSHIFT]), (ctrl, [VK_CONTROL, VK_LCONTROL]), (alt, [VK_MENU, VK_LMENU])] {
         if on {
             keys.iter().for_each(|&k| state[k as usize] = 0x80);
         }
@@ -91,10 +135,13 @@ fn chars(s: &Stroke) -> Option<String> {
     // SAFETY: `state` is the 256-byte array ToUnicodeEx reads and `buf` holds `buf.len()`
     // UTF-16 units. NO_STATE_CHANGE keeps the call from touching shared keyboard state.
     let n = unsafe {
-        ToUnicodeEx(s.vk as u32, s.scan as u32, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, NO_STATE_CHANGE, s.layout as _)
+        ToUnicodeEx(vk as u32, scan as u32, state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, NO_STATE_CHANGE, layout as _)
     };
-    // Negative: a dead key, waiting for the next one. Its accent is lost, the letter isn't.
-    (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    match n {
+        0 => None,
+        n if n < 0 => Some((String::new(), true)),
+        n => Some((String::from_utf16_lossy(&buf[..buf.len().min(n as usize)]), false)),
+    }
 }
 
 /// Reads a key press as an edit, given the characters it types (if any).
@@ -206,6 +253,30 @@ mod tests {
             assert_eq!(chars(&key(0x41, 0x1E, false)).as_deref(), Some("a"));
             assert_eq!(chars(&key(0x41, 0x1E, true)).as_deref(), Some("A"));
             assert_eq!(chars(&key(0x31, 0x02, true)).as_deref(), Some("!"));
+        }
+    }
+
+    #[test]
+    fn shortcuts_that_type_on_the_current_layout_are_found() {
+        // SAFETY: GetKeyboardLayout(0) only reads this thread's layout.
+        let layout = unsafe { GetKeyboardLayout(0) } as usize;
+        let types = |code: &str, vk, mods, layout| types_text(&Press { key: crate::keyboard::index_of(code).unwrap(), vk, mods, window: 0, layout });
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let ctrl_alt = Mods { alt: true, ..ctrl };
+        assert!(!types("KeyC", 0x43, ctrl, layout), "Ctrl+C");
+        assert!(!types("KeyC", 0x43, Mods { shift: true, ..ctrl }, layout), "Ctrl+Shift+C");
+        assert!(!types("Space", 0x20, ctrl, layout), "Ctrl+Space");
+        assert!(!types("Backspace", 0x08, ctrl, layout), "Ctrl+Backspace");
+        assert!(!types("Tab", 0x09, Mods { alt: true, ..Mods::default() }, layout), "Alt+Tab");
+        assert!(!types("KeyD", 0x44, Mods { win: true, ..Mods::default() }, layout), "Win+D");
+        assert!(!types("F5", 0x74, ctrl_alt, layout), "Ctrl+Alt+F5");
+        assert!(types("KeyE", 0x45, ctrl_alt, 0), "an unknown layout may type with Ctrl+Alt");
+        let right_alt = Mods { alt: true, right_alt: true, ..Mods::default() };
+        match layout as u32 >> 16 {
+            0x0409 => assert!(!types("KeyE", 0x45, ctrl_alt, layout) && !types("KeyE", 0x45, right_alt, layout), "US: types nothing"),
+            // UK: Ctrl+Alt+4 is €.
+            0x0809 => assert!(types("Digit4", 0x34, ctrl_alt, layout) && types("Digit4", 0x34, right_alt, layout)),
+            _ => {}
         }
     }
 }
