@@ -633,6 +633,22 @@ impl Collector {
         self.dirty = true;
         self.version += 1;
     }
+
+    /// Swaps in the counts of a backup, less the hidden words, once the sync thread has replaced
+    /// the files. Whether it did; if not, nothing changes.
+    fn swap(&mut self, restore: Restore) -> bool {
+        let mut new = restore.stats;
+        new.drop_non_words();
+        new.forget(&self.hidden);
+        let swap = Swap { old: self.stats.clone(), new: new.clone() };
+        let done = restore.ready.send(Ok(swap)).is_ok() && restore.done.recv().is_ok();
+        if done {
+            self.stats = new;
+            self.dirty = true;
+            self.version += 1;
+        }
+        done
+    }
 }
 
 pub enum Command {
@@ -642,9 +658,43 @@ pub enum Command {
     Hide(String),
     /// Empty the hidden list, so those words count again from now on.
     UnhideAll,
+    /// Reply with the counts, for a backup.
+    Copy(Sender<Result<WordStats, String>>),
+    /// Swap in the counts of a backup, in step with the sync thread, which restores the rest.
+    Restore(Restore),
     /// Save and reply; sent on quit.
     Shutdown(Sender<()>),
 }
+
+/// The words thread's side of a restore. It says what there is and waits, so that nothing here is
+/// counted or saved while the sync thread replaces `words.json` with the other files.
+pub struct Restore {
+    pub stats: WordStats,
+    pub ready: Sender<Result<Swap, String>>,
+    /// Hears once the files are replaced. Closed without a word, nothing changed.
+    pub done: Receiver<()>,
+}
+
+/// The counts going out and coming in, both without the words hidden here.
+pub struct Swap {
+    pub old: WordStats,
+    pub new: WordStats,
+}
+
+/// The sync thread's ends of a [`Restore`].
+pub struct RestoreEnds {
+    pub ready: Receiver<Result<Swap, String>>,
+    pub done: Sender<()>,
+}
+
+/// Both sides of restoring `stats`.
+pub fn restore(stats: WordStats) -> (Restore, RestoreEnds) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    (Restore { stats, ready: ready_tx, done: done_rx }, RestoreEnds { ready: ready_rx, done: done_tx })
+}
+
+const HIDDEN_UNREADABLE: &str = "The words you've hidden can't be read, so they can't be left out.";
 
 const TICK: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
@@ -729,6 +779,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                 return;
             }
         }
+        let mut restoring = None;
         while let Ok(command) = commands.try_recv() {
             match command {
                 Command::Clear => {
@@ -736,6 +787,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                     while events.try_recv().is_ok() {}
                     collector.clear();
                     store.save_words(&collector.stats);
+                    store.edit_before_restore(|copy| copy.words = None);
                     collector.dirty = false;
                 }
                 Command::Hide(entry) => {
@@ -751,6 +803,11 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                         let saved = store.save_hidden(&collector.hidden);
                         let found = collector.stats.forget(&collector.hidden);
                         store.save_words(&collector.stats);
+                        store.edit_before_restore(|copy| {
+                            if let Some(words) = &mut copy.words {
+                                words.forget(&collector.hidden);
+                            }
+                        });
                         collector.dirty = false;
                         collector.version += 1;
                         last_publish = None;
@@ -779,6 +836,14 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                         s.hide.message = Some(result.err().unwrap_or_else(|| "Nothing is hidden now. Those words count again from here on.".into()));
                     });
                 }
+                Command::Copy(reply) => {
+                    let _ = reply.send(if locked { Err(HIDDEN_UNREADABLE.into()) } else { Ok(collector.stats.clone()) });
+                }
+                Command::Restore(restore) if locked => _ = restore.ready.send(Err(HIDDEN_UNREADABLE.into())),
+                Command::Restore(restore) => {
+                    collector.commit();
+                    restoring = Some(restore);
+                }
                 Command::Shutdown(done) => {
                     collector.commit();
                     store.save_words(&collector.stats);
@@ -791,6 +856,12 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
             collector.commit();
         }
         drop(switch);
+        // Without the switch, or flipping it would hold the window up until this is done.
+        if let Some(restore) = restoring
+            && collector.swap(restore)
+        {
+            last_publish = None;
+        }
         if collector.dirty && last_save.elapsed() >= SAVE_EVERY {
             store.save_words(&collector.stats);
             collector.dirty = false;
@@ -1150,5 +1221,35 @@ mod tests {
         s.count("hello there friend");
         let back: WordStats = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn restored_counts_leave_out_what_is_hidden_here() {
+        let mut backed_up = WordStats::new(5);
+        backed_up.count("my horse is here. all good now.");
+        let mut collector = Collector::new(WordStats::new(9));
+        collector.hidden = hiding(&["horse"]);
+        collector.stats.count("still here.");
+        let old = collector.stats.clone();
+
+        // The sync thread gives up: nothing changes.
+        let (theirs, ours) = restore(backed_up.clone());
+        drop(ours);
+        assert!(!collector.swap(theirs));
+        assert_eq!(collector.stats, old);
+
+        let (theirs, ours) = restore(backed_up);
+        let sync = std::thread::spawn(move || {
+            let swap = ours.ready.recv().unwrap().ok().unwrap();
+            ours.done.send(()).unwrap();
+            swap
+        });
+        assert!(collector.swap(theirs));
+        let swap = sync.join().unwrap();
+        assert_eq!((swap.old, &swap.new), (old, &collector.stats), "what the files get is what's kept");
+        assert_eq!(collector.stats.since, 5);
+        assert!(collector.stats.words.contains_key("good"));
+        let json = serde_json::to_string(&swap.new).unwrap();
+        assert!(!json.contains("horse") && !json.contains("my"), "{json}");
     }
 }

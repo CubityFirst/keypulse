@@ -82,7 +82,7 @@ impl Grid {
     }
 
     fn is_valid(&self) -> bool {
-        let n = self.cols * self.rows;
+        let n = self.cols.checked_mul(self.rows).unwrap_or(0);
         n > 0 && self.clicks.len() == n && self.dwell_ms.len() == n
     }
 
@@ -106,6 +106,13 @@ impl Grid {
 pub struct HeatSaved {
     /// Grids by display and resolution ([`Monitor::key`]), including displays not connected now.
     pub displays: BTreeMap<String, Grid>,
+}
+
+impl HeatSaved {
+    /// Zeroes one heatmap on every grid.
+    pub fn clear(&mut self, layer: Layer) {
+        self.displays.values_mut().for_each(|grid| grid.clear(layer));
+    }
 }
 
 /// One display as the window draws it.
@@ -169,6 +176,15 @@ impl Heatmap {
         &self.saved
     }
 
+    /// Swaps in the grids of a backup, keeping the displays connected now.
+    pub fn replace(&mut self, saved: HeatSaved) {
+        let monitors = std::mem::take(&mut self.monitors);
+        self.saved = Self::new(saved).saved;
+        self.set_monitors(monitors);
+        self.unsaved = true;
+        self.stale = true;
+    }
+
     /// Takes the unsaved flag: `true` if anything changed since the last call.
     pub fn take_unsaved(&mut self) -> bool {
         std::mem::take(&mut self.unsaved)
@@ -213,7 +229,7 @@ impl Heatmap {
 
     /// Zeroes one heatmap on every grid, including those of displays not connected now.
     pub fn clear(&mut self, layer: Layer) {
-        self.saved.displays.values_mut().for_each(|grid| grid.clear(layer));
+        self.saved.clear(layer);
         self.unsaved = true;
         self.stale = true;
     }

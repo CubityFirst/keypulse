@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 
 mod account;
+mod backup;
 mod connect;
 mod heatmap;
 mod history;
@@ -109,6 +110,8 @@ pub struct State {
     /// Where the window is, so Restart to update can open the new version in the same place.
     pub placement: Option<rune::WindowPlacement>,
     pub start_with_windows: rune::LoginItemStatus,
+    /// Backing up and restoring, on the Data tab.
+    pub data: view::DataForm,
     /// A Danger zone button pressed once; the next press clears that data.
     pub confirm_clear: Option<Danger>,
     pub settings_message: Option<String>,
@@ -159,6 +162,7 @@ impl State {
             updater: update::Updater::default(),
             placement: None,
             start_with_windows: rune::LoginItemStatus::Disabled,
+            data: view::DataForm::default(),
             confirm_clear: None,
             settings_message: None,
             sign_in: None,
@@ -231,6 +235,19 @@ impl State {
         self.send(Command::SaveSettings { config: self.config.clone(), token: None, quiet: true });
     }
 
+    /// Asks whether to restore a backup that was just checked, or says what's wrong with it.
+    /// `undo`: it's the copy of what the last restore replaced.
+    pub fn offer_restore(&mut self, checked: Result<Arc<backup::Backup>, String>, undo: bool) {
+        if !self.settings_open || self.settings_tab != SettingsTab::Data {
+            return; // Left before it was read: a question asked later would come out of nowhere.
+        }
+        self.settings_message = None;
+        match checked {
+            Ok(backup) => self.data.offer = Some(view::RestoreOffer { words: backup.contents.words.is_some(), backup, undo }),
+            Err(err) => self.settings_message = Some(err),
+        }
+    }
+
     /// Turns Privacy Mode on or off straight away, and saves that setting alone.
     pub fn set_privacy(&mut self, on: bool) {
         self.config.privacy_mode = on;
@@ -278,6 +295,7 @@ fn main() {
     }
     let installed = install::is_installed_copy();
     let offer_install = !headless && install::should_offer(&store);
+    store.finish_restore();
     let config = store.load_config();
     let saved = store.load_saved();
     let shared = Arc::new(Shared::default());
@@ -321,6 +339,8 @@ fn main() {
             ("settings-privacy", view::scene_settings_privacy),
             ("settings-general", view::scene_settings_general),
             ("settings-keyboard", view::scene_settings_keyboard),
+            ("settings-data", view::scene_settings_data),
+            ("settings-restore", view::scene_settings_restore),
             ("settings-danger", view::scene_settings_danger),
             ("error", view::scene_error),
             ("words", view::scene_words),

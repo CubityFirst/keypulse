@@ -16,13 +16,15 @@ use rune::AppHandle;
 
 use crate::State;
 use crate::account::{self, MeError, Rgba};
+use crate::backup::{self, Backup, Contents, Table};
 use crate::connect::{self, Outcome};
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
 use crate::keyboard::KEYS;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
-use crate::store::{Account, Config, Saved, Store};
+use crate::store::{Account, Config, Saved, Store, write_whole};
+use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
@@ -38,6 +40,8 @@ const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
 const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 /// How often the keyboard heatmap catches up while the window is open and keys are pressed.
 const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
+/// How long to wait for the words thread, which answers within a tick unless something is wrong.
+const WORDS_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub enum Command {
     PushNow,
@@ -58,6 +62,17 @@ pub enum Command {
     ResetTotals,
     /// Forget the keys per app kept for the Apps page. Uploads are untouched.
     ClearAppHistory,
+    /// Write a CSV of the counts per day to this file.
+    Export(Table, PathBuf),
+    /// Write a backup to this file. `words` brings a copy of Advanced Tracking's counts when
+    /// they're to be in it ([`words::Command::Copy`]); `hidden` is how many words are hidden.
+    BackUp { path: PathBuf, words: Option<Receiver<Result<WordStats, String>>>, hidden: usize },
+    /// Read and check a backup, then have the window ask whether to restore it. `None` is the
+    /// copy of what the last restore replaced.
+    CheckBackup(Option<PathBuf>),
+    /// Replace what's counted here with a checked backup. `words` is the words thread's side
+    /// ([`words::restore`]), when Advanced Tracking's counts are to be replaced too.
+    Restore { backup: Arc<Backup>, words: Option<words::RestoreEnds>, hidden: usize },
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -165,13 +180,33 @@ impl Engine {
         heat_events: Receiver<heatmap::Event>,
         days: DayLog,
     ) {
+        let engine = Self::new(shared, store, config, saved, handle, commands, input_error, heat, heat_events, days);
+        std::thread::Builder::new()
+            .name("keypulse-sync".into())
+            .spawn(move || engine.run())
+            .expect("spawn sync thread");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        shared: Arc<Shared>,
+        store: Store,
+        config: Config,
+        saved: Saved,
+        handle: AppHandle<State>,
+        commands: Receiver<Command>,
+        input_error: Option<String>,
+        heat: Heatmap,
+        heat_events: Receiver<heatmap::Event>,
+        days: DayLog,
+    ) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
             .http_status_as_error(false)
             .user_agent(concat!("keypulse/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        let engine = Self {
+        Self {
             shared,
             store,
             config,
@@ -202,11 +237,7 @@ impl Engine {
             days,
             last_days_publish: None,
             last_days_view: None,
-        };
-        std::thread::Builder::new()
-            .name("keypulse-sync".into())
-            .spawn(move || engine.run())
-            .expect("spawn sync thread");
+        }
     }
 
     fn run(mut self) {
@@ -224,6 +255,8 @@ impl Engine {
             }
         }
         self.publish_account(Some(avatar));
+        let can_undo = self.store.before_restore().is_some();
+        self.handle.update(move |s, _| s.data.can_undo = can_undo);
         if self.saved.batch_started_at == 0 {
             self.saved.batch_started_at = now_ms();
         }
@@ -245,6 +278,7 @@ impl Engine {
                     self.collect_heat(); // so what came before the press is cleared with it
                     self.heat.clear(layer);
                     self.save();
+                    self.store.edit_before_restore(|copy| copy.heat.clear(layer));
                 }
                 Ok(Command::SavePicture(picture, path)) => self.save_picture(picture, path),
                 Ok(Command::ResetTotals) => self.reset_totals(),
@@ -252,7 +286,15 @@ impl Engine {
                     self.collect_apps(); // so what came before the press is cleared with it
                     self.days.clear_apps();
                     self.save();
+                    self.store.edit_before_restore(|copy| {
+                        copy.days.apps.clear();
+                        copy.days.app_keys.clear();
+                    });
                 }
+                Ok(Command::Export(table, path)) => self.export(table, path),
+                Ok(Command::BackUp { path, words, hidden }) => self.back_up(path, words, hidden),
+                Ok(Command::CheckBackup(path)) => self.check_backup(path),
+                Ok(Command::Restore { backup, words, hidden }) => self.restore(&backup.contents, words, hidden),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.collect_heat();
@@ -422,6 +464,131 @@ impl Engine {
         self.saved.lifetime = Default::default();
         self.days.clear(); // or a week could add up to more than all time
         self.save();
+        self.store.edit_before_restore(|copy| {
+            copy.lifetime = Default::default();
+            copy.days.days.clear();
+        });
+    }
+
+    /// Runs `work`, which may be slow, on a thread of its own, then shows what it says in settings.
+    fn report(&self, work: impl FnOnce() -> String + Send + 'static) {
+        let handle = self.handle.clone();
+        std::thread::spawn(move || {
+            let message = work();
+            handle.update(move |s, _| s.settings_message = Some(message));
+        });
+    }
+
+    fn export(&mut self, table: Table, path: PathBuf) {
+        self.collect_apps();
+        self.days.credit(&self.shared.counters.snapshot(), history::today());
+        let days = self.days.view(Default::default());
+        self.report(move || match write_whole(&path, table.csv(&days).as_bytes()) {
+            Ok(()) => format!("Saved {}", path.display()),
+            Err(err) => format!("Couldn't save the CSV: {err}"),
+        });
+    }
+
+    fn back_up(&mut self, path: PathBuf, words: Option<Receiver<Result<WordStats, String>>>, hidden: usize) {
+        let words = match words.map(from_words).transpose() {
+            Ok(words) => words,
+            Err(err) => {
+                let message = format!("Nothing was backed up. {err}");
+                self.handle.update(move |s, _| s.settings_message = Some(message));
+                return;
+            }
+        };
+        let contents = self.contents(words, hidden);
+        self.report(move || {
+            let written = backup::encode(&contents, &history::format(history::today())).and_then(|file| write_whole(&path, &file).map_err(|err| err.to_string()));
+            match written {
+                Ok(()) => format!("Backed up to {}", path.display()),
+                Err(err) => format!("Couldn't back up: {err}"),
+            }
+        });
+    }
+
+    /// Everything a backup holds. What's pending is sealed into a batch first, and so has an id:
+    /// restored as pending, counts this computer went on to upload would be uploaded again.
+    fn contents(&mut self, words: Option<WordStats>, hidden_words: usize) -> Contents {
+        self.collect_apps();
+        self.collect_heat();
+        self.seal(SealReason::Manual);
+        Contents {
+            config: self.config.clone(),
+            lifetime: self.saved.lifetime.clone(),
+            unsent: self.saved.outbox.clone(),
+            days: self.days.to_saved(),
+            heat: self.heat.saved().clone(),
+            words,
+            hidden_words,
+        }
+    }
+
+    fn check_backup(&self, path: Option<PathBuf>) {
+        let undo = path.is_none();
+        let Some(path) = path.or_else(|| self.store.before_restore()) else { return };
+        let handle = self.handle.clone();
+        std::thread::spawn(move || {
+            let checked = backup::read(&path);
+            handle.update(move |s, _| s.offer_restore(checked.map(Arc::new), undo));
+        });
+    }
+
+    fn restore(&mut self, backup: &Contents, words: Option<words::RestoreEnds>, hidden: usize) {
+        let result = self.try_restore(backup, words, hidden);
+        let (config, can_undo) = (self.config.clone(), self.store.before_restore().is_some());
+        self.handle.update(move |s, _| {
+            s.data.can_undo = can_undo;
+            s.settings_message = Some(match result {
+                Ok(()) => {
+                    s.reset_form(config);
+                    "Restored. Undo last restore brings back what was here.".into()
+                }
+                Err(err) => format!("Nothing was replaced. {err}"),
+            });
+        });
+    }
+
+    /// Replaces what's counted here with `backup`, after keeping a copy of it. The files change
+    /// all together ([`Store::replace_all`]) and only then does anything in memory, so an error
+    /// leaves everything as it was.
+    fn try_restore(&mut self, backup: &Contents, words: Option<words::RestoreEnds>, hidden: usize) -> Result<(), String> {
+        // The words thread holds still until `done` is sent or dropped.
+        let (words, done) = match words {
+            Some(words::RestoreEnds { ready, done }) => (Some(from_words(ready)?), Some(done)),
+            None => (None, None),
+        };
+        let (old_words, new_words) = words.map(|w| (w.old, w.new)).unzip();
+        // This seals what's pending, so it still uploads and the counters start from zero, which
+        // is where the new days' mark starts too.
+        let before = self.contents(old_words, hidden);
+        self.store.save_before_restore(&before)?;
+
+        let config = self.config.restoring(&backup.config);
+        let mut saved = backup.restore_state(&self.saved, &config);
+        forget_private_apps(&mut saved);
+        let days = DayLog::new(backup.days.clone(), Default::default(), history::today());
+        let mut files = vec![
+            ("config.json", json(&config)?),
+            ("state.json", json(&saved)?),
+            ("days.json", json(&days.to_saved())?),
+            ("heatmap.json", json(&backup.heat)?),
+        ];
+        if let Some(words) = &new_words {
+            files.push(("words.json", json(words)?));
+        }
+        self.store.replace_all(&files)?;
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+        self.config = config;
+        self.saved = saved;
+        self.days = days;
+        self.heat.replace(backup.heat.clone());
+        self.last_heat_view = None;
+        self.dirty = true;
+        Ok(())
     }
 
     fn start_upload(&mut self) {
@@ -902,6 +1069,15 @@ fn forget_private_apps(saved: &mut Saved) {
     }
 }
 
+/// Waits for the words thread's answer.
+fn from_words<T>(answer: Receiver<Result<T, String>>) -> Result<T, String> {
+    answer.recv_timeout(WORDS_TIMEOUT).unwrap_or_else(|_| Err("The word counts couldn't be reached.".into()))
+}
+
+fn json(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(value).map_err(|err| err.to_string())
+}
+
 fn minutes_label(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
@@ -954,5 +1130,141 @@ mod tests {
         for apps in [&saved.pending_apps, &saved.outbox[0].apps] {
             assert_eq!(apps, &[("code.exe".to_owned(), 4)].into());
         }
+    }
+
+    /// An engine over its own data folder, loaded the way `main` does. Nothing in these tests
+    /// uploads, or goes near the credential store.
+    fn engine(dir: &std::path::Path) -> Engine {
+        let store = Store::at(dir.to_path_buf());
+        store.finish_restore();
+        let (config, saved) = (store.load_config(), store.load_saved());
+        let shared = Arc::new(Shared::default());
+        shared.counters.restore(&saved.pending);
+        let days = DayLog::new(store.load_days(), saved.pending.clone(), history::today());
+        let heat = Heatmap::new(store.load_heat());
+        let app = rune::App::new(rune::AppSpec::<State>::new("test", (100.0, 100.0), || unreachable!(), crate::view::view));
+        let (commands, events) = (std::sync::mpsc::channel().1, std::sync::mpsc::channel().1);
+        Engine::new(shared, store, config, saved, app.handle(), commands, None, heat, events, days)
+    }
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn type_keys(engine: &Engine, n: usize) {
+        (0..n).for_each(|_| engine.shared.counters.key(crate::keyboard::index_of("KeyA")));
+    }
+
+    /// Keys ever, and keys today, as the window shows them.
+    fn counted(engine: &mut Engine) -> (u64, u64) {
+        let pending = engine.shared.counters.snapshot();
+        engine.days.credit(&pending, history::today());
+        let today = engine.days.view(Default::default()).current.keys_total;
+        (engine.saved.lifetime.keys_total + pending.keys_total, today)
+    }
+
+    /// Every queued batch reaches the server.
+    fn upload(engine: &mut Engine) -> Vec<Batch> {
+        engine.saved.last_push_at = Some(now_ms());
+        std::mem::take(&mut engine.saved.outbox)
+    }
+
+    #[test]
+    fn restoring_never_counts_or_uploads_twice() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        type_keys(&e, 10);
+        assert_eq!(counted(&mut e), (10, 10));
+        let backup = e.contents(None, 0);
+        assert_eq!((backup.lifetime.keys_total, backup.unsent.len()), (10, 1), "what was pending has an id now");
+        let device = e.config.device_id.clone();
+
+        // The computer carries on: the backup's batch uploads, and 5 more keys are waiting.
+        let mut sent = upload(&mut e);
+        type_keys(&e, 5);
+        assert_eq!(counted(&mut e), (15, 15));
+
+        e.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(counted(&mut e), (10, 10), "back to the backup, for today as well");
+        type_keys(&e, 2);
+        assert_eq!(counted(&mut e), (12, 12), "and counting on from there");
+        e.seal(SealReason::Manual);
+        assert_eq!(counted(&mut e), (12, 12));
+        sent.extend(upload(&mut e));
+        assert_eq!(sent.iter().map(|b| b.tally.keys_total).collect::<Vec<_>>(), [10, 5, 2], "each key uploads once");
+
+        // The same after a restart.
+        type_keys(&e, 1);
+        e.save();
+        let mut e = engine(&dir);
+        assert_eq!(counted(&mut e), (13, 13));
+        assert_eq!(e.config.device_id, device);
+
+        // Undo brings back what was there before.
+        let undo = backup::read(&e.store.before_restore().unwrap()).unwrap().contents;
+        e.try_restore(&undo, None, 0).unwrap();
+        assert_eq!(counted(&mut e), (15, 15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restoring_on_another_computer_keeps_its_identity() {
+        let (old_dir, new_dir) = (temp_dir(), temp_dir());
+        let mut old = engine(&old_dir);
+        old.config.track_apps = true;
+        old.config.push_every_keys = 777;
+        old.config.endpoint = "https://elsewhere.example/v1/ingest".into();
+        type_keys(&old, 4);
+        old.saved.pending_apps = [("code.exe".to_owned(), 3), ("keepass.exe".to_owned(), 1)].into();
+        let backup = old.contents(None, 0);
+
+        let mut new = engine(&new_dir);
+        let config = new.config.clone();
+        assert_ne!(config.device_id, old.config.device_id);
+        new.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(new.config, Config { push_every_keys: 777, ..config.clone() }, "no new id, server or tracking");
+        assert_eq!(new.store.load_config(), new.config);
+        // What never uploaded goes up as the computer that counted it, without the app names, as
+        // tracking is off here.
+        let queued = &new.saved.outbox;
+        assert_eq!((queued.len(), &queued[0].device_id), (1, &old.config.device_id));
+        assert!(queued[0].apps.is_empty());
+        new.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(new.saved.outbox.len(), 1, "queued once, however often it's restored");
+
+        new.config.track_apps = true;
+        new.saved.outbox.clear();
+        new.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(new.saved.outbox[0].apps, [("code.exe".to_owned(), 3)].into(), "never a password manager");
+        for dir in [old_dir, new_dir] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_restore_that_fails_changes_nothing() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        type_keys(&e, 3);
+        let backup = e.contents(None, 0);
+        type_keys(&e, 4);
+        e.save();
+        // Something in the way of the last file but one.
+        std::fs::create_dir_all(dir.join("heatmap.json.restore")).unwrap();
+        assert!(e.try_restore(&backup, None, 0).is_err());
+        assert_eq!(counted(&mut e), (7, 7));
+        assert_eq!(e.store.load_days().days.values().map(|t| t.keys_total).sum::<u64>(), 7);
+        assert_eq!(counted(&mut engine(&dir)), (7, 7), "nor after a restart");
+
+        // The words thread can't leave out the hidden words, or is gone.
+        let (theirs, ours) = words::restore(WordStats::default());
+        theirs.ready.send(Err("no".into())).unwrap();
+        assert!(e.try_restore(&backup, Some(ours), 0).is_err());
+        assert!(theirs.done.recv().is_err(), "so it changes nothing either");
+        let (theirs, ours) = words::restore(WordStats::default());
+        drop(theirs);
+        assert!(e.try_restore(&backup, Some(ours), 0).is_err());
+        assert_eq!(counted(&mut e), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
