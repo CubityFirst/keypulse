@@ -17,6 +17,7 @@ use rune::AppHandle;
 use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::connect::{self, Outcome};
+use crate::exclude::ExcludedApps;
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
@@ -58,6 +59,11 @@ pub enum Command {
     ResetTotals,
     /// Forget the keys per app kept for the Apps page. Uploads are untouched.
     ClearAppHistory,
+    /// Save which apps are excluded, and take them out of what's waiting to upload. They're left
+    /// out from the moment [`Shared::set_excluded`] is called, before this arrives.
+    ExcludeApps(ExcludedApps),
+    /// Forget everything kept here per app for this one.
+    ForgetApp(String),
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -227,7 +233,7 @@ impl Engine {
         if self.saved.batch_started_at == 0 {
             self.saved.batch_started_at = now_ms();
         }
-        forget_private_apps(&mut self.saved);
+        forget_excluded(&mut self.saved, |app| self.shared.excludes(app));
         loop {
             match self.commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown(done)) => {
@@ -251,6 +257,19 @@ impl Engine {
                 Ok(Command::ClearAppHistory) => {
                     self.collect_apps(); // so what came before the press is cleared with it
                     self.days.clear_apps();
+                    self.save();
+                }
+                Ok(Command::ExcludeApps(apps)) => {
+                    self.config.excluded_apps = apps;
+                    self.store.save_config(&self.config);
+                    forget_excluded(&mut self.saved, |app| self.shared.excludes(app));
+                    self.save();
+                }
+                Ok(Command::ForgetApp(app)) => {
+                    self.days.forget_app(&app);
+                    for batch in &mut self.saved.rejected {
+                        batch.apps.remove(&app); // never uploaded, but kept in `state.json`
+                    }
                     self.save();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -366,13 +385,13 @@ impl Engine {
     /// Turns the hook's per-window counts into per-app counts on the pending batch, and on
     /// today for the Apps page, with which keys they were for the keyboard heatmap (kept here,
     /// never uploaded). Runs every tick, so the windows are almost always still open when
-    /// they're resolved. Password managers are left out.
+    /// they're resolved. Excluded apps are left out.
     fn collect_apps(&mut self) {
         let windows = self.shared.windows.drain();
         if windows.is_empty() || !self.config.track_apps {
             return;
         }
-        let (apps, keys) = count_apps(windows, input::window_app);
+        let (apps, keys) = count_apps(windows, input::window_app, |app| self.shared.excludes(app));
         if apps.is_empty() {
             return;
         }
@@ -530,6 +549,8 @@ impl Engine {
             let old = engine.config.clone();
             let message = format!("{err} Settings weren't saved.");
             engine.handle.update(move |s, _| {
+                // An app excluded in the meantime already applies; its command is on the way.
+                let old = Config { excluded_apps: s.config.excluded_apps.clone(), ..old };
                 s.reset_form(old);
                 s.settings_message = Some(message);
             });
@@ -876,14 +897,14 @@ impl Engine {
 }
 
 /// Turns counts per window and key into keys per app and which keys they were, with `resolve`
-/// naming each window's app. Password managers are left out of both.
-fn count_apps(windows: HashMap<(usize, Option<usize>), u64>, resolve: impl Fn(usize) -> Option<String>) -> (AppCounts, AppKeys) {
+/// naming each window's app. Apps that are `excluded` are left out of both.
+fn count_apps(windows: HashMap<(usize, Option<usize>), u64>, resolve: impl Fn(usize) -> Option<String>, excluded: impl Fn(&str) -> bool) -> (AppCounts, AppKeys) {
     let mut names = HashMap::new();
     let mut apps = AppCounts::new();
     let mut keys = AppKeys::new();
     for ((window, key), n) in windows {
-        let app: &String = names.entry(window).or_insert_with(|| resolve(window).unwrap_or_else(|| "unknown".into()));
-        if input::is_private_app(app) {
+        let app: &String = names.entry(window).or_insert_with(|| resolve(window).unwrap_or_else(|| input::UNKNOWN_APP.into()));
+        if excluded(app) {
             continue;
         }
         *apps.entry(app.clone()).or_default() += n;
@@ -894,11 +915,12 @@ fn count_apps(windows: HashMap<(usize, Option<usize>), u64>, resolve: impl Fn(us
     (apps, keys)
 }
 
-/// Drops password managers from app counts still waiting to upload: versions up to 0.1.7
-/// counted them. ([`DayLog::new`] drops them from the days kept here.)
-fn forget_private_apps(saved: &mut Saved) {
+/// Drops `excluded` apps from app counts still waiting to upload. Run at startup too: versions up
+/// to 0.1.7 counted password managers. ([`DayLog::new`] drops those from the days kept here; what's
+/// kept for an app you exclude only goes if you say so.)
+fn forget_excluded(saved: &mut Saved, excluded: impl Fn(&str) -> bool) {
     for apps in saved.outbox.iter_mut().map(|batch| &mut batch.apps).chain([&mut saved.pending_apps]) {
-        apps.retain(|app, _| !input::is_private_app(app));
+        apps.retain(|app, _| !excluded(app));
     }
 }
 
@@ -924,20 +946,25 @@ mod tests {
     }
 
     #[test]
-    fn password_managers_are_never_credited_to_an_app() {
+    fn excluded_apps_and_password_managers_are_never_credited() {
+        let shared = Shared::default();
+        let mut excluded = ExcludedApps::default();
+        excluded.set("game.exe", true);
+        shared.set_excluded(excluded);
         let key = crate::keyboard::index_of("KeyA");
-        let windows = [((1, key), 3), ((1, None), 1), ((2, key), 8), ((3, key), 2)].into();
+        let windows = [((1, key), 3), ((1, None), 1), ((2, key), 8), ((3, key), 2), ((4, key), 6)].into();
         let (apps, keys) = count_apps(windows, |window| match window {
             1 => Some("code.exe".into()),
             2 => Some("keepassxc.exe".into()),
+            4 => Some("game.exe".into()),
             _ => None,
-        });
+        }, |app| shared.excludes(app));
         assert_eq!(apps, [("code.exe".to_owned(), 4), ("unknown".to_owned(), 2)].into());
         assert_eq!(keys.keys().collect::<Vec<_>>(), ["code.exe", "unknown"]);
         assert_eq!(keys["code.exe"]["KeyA"], 3);
 
-        // Counted by an older version and not uploaded yet: dropped, and the rest still goes.
-        let counted: AppCounts = [("1password.exe".to_owned(), 9), ("code.exe".to_owned(), 4)].into();
+        // Counted before and not uploaded yet: dropped, and the rest still goes.
+        let counted: AppCounts = [("1password.exe".to_owned(), 9), ("game.exe".to_owned(), 5), ("code.exe".to_owned(), 4)].into();
         let mut saved = Saved { pending_apps: counted.clone(), ..Saved::default() };
         saved.outbox.push(Batch {
             id: "b".into(),
@@ -950,7 +977,7 @@ mod tests {
             tally: Default::default(),
             apps: counted,
         });
-        forget_private_apps(&mut saved);
+        forget_excluded(&mut saved, |app| shared.excludes(app));
         for apps in [&saved.pending_apps, &saved.outbox[0].apps] {
             assert_eq!(apps, &[("code.exe".to_owned(), 4)].into());
         }

@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EnumChildWindows, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, EnumChildWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
@@ -157,6 +157,18 @@ pub fn window_app(window: usize) -> Option<String> {
     Some(name)
 }
 
+/// The app typed in, given the foreground process and the focused control. A Store app's foreground
+/// process is its frame's, so its name comes from the control, or the window that's in.
+pub fn typed_app(pid: u32, focus: usize) -> Option<String> {
+    let name = process_name(pid)?;
+    if name != FRAME_HOST {
+        return Some(name);
+    }
+    // SAFETY: a stale or null handle just yields null.
+    let root = unsafe { GetAncestor(focus as HWND, GA_ROOT) } as usize;
+    [focus, root].into_iter().filter_map(window_app).find(|app| app != FRAME_HOST).or(Some(name))
+}
+
 fn window_pid(hwnd: HWND) -> Option<u32> {
     let mut pid = 0u32;
     // SAFETY: `pid` is a valid out pointer; a stale or null handle just yields 0.
@@ -234,5 +246,6 @@ mod tests {
         let name = process_name(std::process::id()).unwrap();
         assert!(name.starts_with("keypulse") && name.ends_with(".exe"), "{name}");
         assert_eq!(window_app(0), None);
+        assert_eq!(typed_app(std::process::id(), 0), Some(name), "only a Store app's frame needs the focused control");
     }
 }
