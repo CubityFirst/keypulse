@@ -61,6 +61,8 @@ pub struct Config {
     /// Apps left out of app tracking and Advanced Tracking, besides password managers.
     #[serde(deserialize_with = "crate::keyboard::or_default")]
     pub excluded_apps: ExcludedApps,
+    /// Count shortcuts such as Ctrl+C, on this computer only. Off by default.
+    pub track_shortcuts: bool,
     /// Privacy Mode: blur the name and email (footer and Account tab) until the pointer is over them.
     pub privacy_mode: bool,
     /// How the on-screen keyboard is drawn (size, shape, split and labels). Kept on this computer.
@@ -85,6 +87,7 @@ impl Default for Config {
             advanced_tracking: false,
             track_apps: false,
             excluded_apps: ExcludedApps::default(),
+            track_shortcuts: false,
             privacy_mode: false,
             keyboard: Layout::default(),
             heat_palette: Palette::Grayscale,

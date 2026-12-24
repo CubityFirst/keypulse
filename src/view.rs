@@ -1,6 +1,6 @@
 //! The window: lifetime stats, a keyboard and mouse shaded by how much each key was used over a
 //! picked range of days and glowing as they're pressed, a chart of the counts per day, click and hover heatmaps of every
-//! display, the words page (Advanced Tracking), the keys typed in each app, the push status, and settings. Under `rune dev`,
+//! display, the words page (Advanced Tracking), the shortcuts pressed most, the keys typed in each app, the push status, and settings. Under `rune dev`,
 //! function-body edits here hot-patch live.
 //!
 //! Glows are `Live<f32>` values the input thread sets directly, so a keypress repaints one key
@@ -25,6 +25,7 @@ use crate::input;
 use crate::install;
 use crate::palette::{self, Palette, Scale};
 use crate::keyboard::{self, Board, Cap, GLOW_WHEEL, KEYS, Layout, Legend, MouseButton, Shape, Size, glow_for_button, index_of};
+use crate::shortcuts;
 use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
@@ -66,6 +67,8 @@ pub enum Page {
     Screen,
     /// Advanced Tracking: the words, phrases and sentences you type most.
     Words,
+    /// The key combinations pressed most, over a range of days (shortcut counting).
+    Shortcuts,
     /// How many keys were pressed in each app, over a range of days (app tracking).
     Apps,
 }
@@ -185,6 +188,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Trends => trends_page(s, &m),
         Page::Screen => heatmap(s, &m),
         Page::Words => words_page(s, &m),
+        Page::Shortcuts => shortcuts_page(s, &m),
         Page::Apps => apps_page(s, &m),
     };
     let titlebar = row()
@@ -235,7 +239,7 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard, the Trends chart, the Screen heatmaps and the Words and Apps pages, after a gear that opens
+/// Switches the body between the keyboard, the Trends chart, the Screen heatmaps and the Words, Shortcuts and Apps pages, after a gear that opens
 /// settings. While settings is open it switches between the settings tabs, and the gear becomes a back
 /// arrow in the same spot.
 fn tabs(s: &State, m: &Mono) -> El {
@@ -278,6 +282,7 @@ fn tabs(s: &State, m: &Mono) -> El {
         .child(page_tab(Page::Trends, "tab/trends", "Trends"))
         .child(page_tab(Page::Screen, "tab/screen", "Screen"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
+        .child(page_tab(Page::Shortcuts, "tab/shortcuts", "Shortcuts"))
         .child(page_tab(Page::Apps, "tab/apps", "Apps"))
 }
 
@@ -1618,9 +1623,11 @@ fn advanced_setup_toggle(open: bool, m: &Mono) -> El {
 /// Switches that apply as soon as they're flipped.
 fn general_tab(s: &State, m: &Mono) -> El {
     panel("settings/general", "General")
+        .gap(14.0)
         .child(install_row(s, m))
         .child(advanced_row(s, m))
         .child(apps_row(s, m))
+        .child(shortcuts_row(s, m))
         .child(el().grow(1.0))
         .child(update_row(s, m))
 }
@@ -1785,7 +1792,7 @@ fn data_tab(s: &State, m: &Mono) -> El {
         )
         .child(apps)
         .child(
-            line("Back up", "Totals, days, heatmaps and settings in one file. Your sign-in and hidden words are never in it.")
+            line("Back up", "Totals, days, shortcuts, heatmaps and settings in one file. Your sign-in and hidden words are never in it.")
                 .child(button("settings/data/back-up", "Back up…", m, back_up)),
         );
     if s.words.words_total > 0 {
@@ -1824,7 +1831,7 @@ fn restore_question(s: &State, offer: &RestoreOffer, m: &Mono) -> El {
         .child(text(title).font(LABEL).color(m.text))
         .child(text(about).key("settings/restore/about").font(BODY).color(m.text).truncate())
         .child(line(format!(
-            "Replaces totals, days, app history, heatmaps, display settings and push timing. The {} counted here are copied first, so you can undo it.",
+            "Replaces totals, days, app history, shortcuts, heatmaps, display settings and push timing. The {} counted here are copied first, so you can undo it.",
             presses(s.snapshot.lifetime_keys, "key", "keys"),
         )))
         .child(line("Your sign-in, device name, server, tracking switches, excluded apps and hidden words stay as they are. Counts waiting to upload still upload, once.".into()));
@@ -1934,6 +1941,8 @@ pub enum Danger {
     Hover,
     /// Advanced Tracking's words, phrases and sentences.
     Words,
+    /// The shortcuts behind the Shortcuts page.
+    Shortcuts,
     /// The keys per app behind the Apps page.
     Apps,
 }
@@ -1945,6 +1954,7 @@ impl Danger {
             Danger::Clicks => "settings/danger/clicks",
             Danger::Hover => "settings/danger/hover",
             Danger::Words => "settings/danger/words",
+            Danger::Shortcuts => "settings/danger/shortcuts",
             Danger::Apps => "settings/danger/apps",
         }
     }
@@ -1955,6 +1965,7 @@ impl Danger {
             Danger::Clicks => "Click heatmap",
             Danger::Hover => "Hover heatmap",
             Danger::Words => "Word data",
+            Danger::Shortcuts => "Shortcuts",
             Danger::Apps => "App history",
         }
     }
@@ -1965,6 +1976,7 @@ impl Danger {
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
+            Danger::Shortcuts => "Forgets the shortcuts counted on the Shortcuts page.",
             Danger::Apps => "Forgets the keys per app on the Apps page.",
         }
     }
@@ -1974,6 +1986,7 @@ impl Danger {
             Danger::Totals => "Reset totals",
             Danger::Clicks | Danger::Hover => "Clear heatmap",
             Danger::Words => "Clear word data",
+            Danger::Shortcuts => "Clear shortcuts",
             Danger::Apps => "Clear app history",
         }
     }
@@ -1984,6 +1997,7 @@ impl Danger {
             Danger::Clicks => "Click heatmap cleared.",
             Danger::Hover => "Hover heatmap cleared.",
             Danger::Words => "Word data cleared.",
+            Danger::Shortcuts => "Shortcuts cleared.",
             Danger::Apps => "App history cleared.",
         }
     }
@@ -1991,15 +2005,15 @@ impl Danger {
 
 /// Clearing local data, one kind at a time. Each button asks once before it clears.
 fn danger_tab(s: &State, m: &Mono) -> El {
-    let mut rows = col().w_full().gap(8.0);
-    for danger in [Danger::Totals, Danger::Clicks, Danger::Hover, Danger::Words, Danger::Apps] {
+    let mut rows = col().w_full().gap(4.0);
+    for danger in [Danger::Totals, Danger::Clicks, Danger::Hover, Danger::Words, Danger::Shortcuts, Danger::Apps] {
         rows = rows.child(danger_row(danger, s, m));
     }
-    panel("settings/danger", "Danger zone").child(rows).child(
+    panel("settings/danger", "Danger zone").gap(8.0).child(rows).child(
         row()
             .gap(12.0)
             .items_center()
-            .h(32.0)
+            .h(28.0)
             .child(
                 text(s.settings_message.clone().unwrap_or_else(|| "Clears this computer's copy only. Anything already uploaded stays on the site.".into()))
                     .key("settings/message")
@@ -2015,18 +2029,18 @@ fn danger_row(danger: Danger, s: &State, m: &Mono) -> El {
     let asking = s.confirm_clear == Some(danger);
     row()
         .w_full()
-        .h(32.0)
+        .h(30.0)
         .gap(12.0)
         .items_center()
         .child(
             col()
-                .gap(3.0)
+                .gap(1.0)
                 .shrink()
                 .child(text(danger.title()).font(LABEL).color(m.text))
                 .child(text(danger.detail()).font(SMALL).color(m.dim).truncate()),
         )
         .child(el().grow(1.0))
-        .child(button(danger.key(), if asking { "Press again to clear" } else { danger.action() }, m, move |s: &mut State| clear(s, danger)))
+        .child(button(danger.key(), if asking { "Press again to clear" } else { danger.action() }, m, move |s: &mut State| clear(s, danger)).h(28.0))
 }
 
 /// Asks on the first press, and clears `danger` on the second.
@@ -2045,6 +2059,11 @@ fn clear(s: &mut State, danger: Danger) {
             s.send_words(words::Command::Clear);
             s.words = WordView::default();
             s.word_pick = None;
+        }
+        Danger::Shortcuts => {
+            s.send(Command::ClearShortcuts);
+            s.days.shortcuts_past = Arc::default();
+            s.days.shortcuts_current = Default::default();
         }
         Danger::Apps => {
             s.send(Command::ClearAppHistory);
@@ -2209,7 +2228,7 @@ fn exclude_tab(s: &State, m: &Mono) -> El {
         .gap(10.0)
         .child(
             text(
-                "keypulse doesn't count how many or which keys you press in these apps, or read words typed in them. \
+                "keypulse doesn't count how many or which keys, or which shortcuts, you press in these apps, or read words typed in them. \
                  Their keys and clicks still count towards your totals, trends and heatmaps, just not under the app's name.",
             )
             .font(SMALL)
@@ -2468,6 +2487,32 @@ fn apps_row(s: &State, m: &Mono) -> El {
         )
 }
 
+/// The shortcut-counting switch, which applies straight away.
+fn shortcuts_row(s: &State, m: &Mono) -> El {
+    let on = s.config.track_shortcuts;
+    row()
+        .key("settings/shortcuts")
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(switch("settings/shortcuts/switch", "Count keyboard shortcuts", on, m, |s: &mut State| {
+            let on = !s.config.track_shortcuts;
+            s.set_track_shortcuts(on);
+        }))
+        .child(
+            col()
+                .gap(3.0)
+                .shrink()
+                .child(text("Count keyboard shortcuts").font(LABEL).color(m.text))
+                .child(
+                    text("Counts combinations such as Ctrl+C and Alt+Tab that you press in any app, on this computer only.")
+                        .font(SMALL)
+                        .color(m.dim)
+                        .truncate(),
+                ),
+        )
+}
+
 /// The Privacy Mode switch, which applies straight away.
 fn privacy_row(s: &State, m: &Mono) -> El {
     let on = s.config.privacy_mode;
@@ -2669,6 +2714,133 @@ fn words_page(s: &State, m: &Mono) -> El {
                 .child(phrases(w, m)),
         )
         .child(hide_bar(s, words_caption(w), m))
+}
+
+/// The Shortcuts page: the key combinations pressed most over the picked range of days, with the
+/// range picker under them. Explains shortcut counting while it's off and nothing was kept.
+fn shortcuts_page(s: &State, m: &Mono) -> El {
+    let turn_on = |m: &Mono| button("shortcuts/turn-on", "Turn on shortcut counting", m, |s: &mut State| s.set_track_shortcuts(true));
+    if !s.config.track_shortcuts && !s.days.has_shortcuts() {
+        return col()
+            .key("shortcuts/off")
+            .w(560.0)
+            .gap(12.0)
+            .items_center()
+            .child(text("Shortcut counting is off").font(STAT).color(m.text))
+            .child(
+                text(
+                    "Turn it on to see the shortcuts you press most, such as Ctrl+C, Alt+Tab and Win+Shift+S. keypulse counts \
+                     each combination per day, in days.json on this computer. Nothing is uploaded. Ordinary typing, including \
+                     Shift and AltGr, is never counted as a shortcut. Password managers, and apps you exclude in Settings, are left out.",
+                )
+                .font(BODY)
+                .color(m.dim)
+                .wrap(),
+            )
+            .child(turn_on(m));
+    }
+    let counted = picked_span(s).map(|span| s.days.shortcuts(span)).unwrap_or_default();
+    let list = if counted.is_empty() {
+        let (title, detail) = if !s.config.track_shortcuts {
+            ("No shortcuts counted on these days", "Pick another range.")
+        } else if s.days.has_shortcuts() {
+            ("No shortcuts counted on these days", "Pick another range, or press some.")
+        } else {
+            ("Listening…", "Shortcuts show up here as you press them, in any app.")
+        };
+        col()
+            .key("shortcuts/empty")
+            // The list's size, so swapping one for the other moves nothing.
+            .size(SHORTCUTS_W, SHORTCUTS_H)
+            .gap(8.0)
+            .center()
+            .child(text(title).font(STAT).color(m.text))
+            .child(text(detail).font(BODY).color(m.dim))
+    } else {
+        shortcut_list(&counted, s, m)
+    };
+    let mut bar = range_bar(s, m);
+    if !s.config.track_shortcuts {
+        // What was kept still shows, so offer to start counting again beside it.
+        bar = bar.child(turn_on(m));
+    }
+    col().key("shortcuts-page").gap(14.0).items_center().child(list).child(bar)
+}
+
+/// The most shortcuts listed: two columns of ten.
+const SHORTCUT_ROWS: usize = 10;
+const SHORTCUT_COLUMNS: usize = 2;
+const SHORTCUT_ROW_H: f32 = 21.0;
+const SHORTCUTS_W: f32 = 1000.0;
+/// Tall enough for the heading and every row, so the range picker stays put.
+const SHORTCUTS_H: f32 = 15.0 + 6.0 + SHORTCUT_ROWS as f32 * SHORTCUT_ROW_H;
+const SHORTCUTS_GAP: f32 = 48.0;
+
+/// Shortcuts ranked down two columns, each key as the Keyboard setting labels it.
+fn shortcut_list(counted: &[(String, u64)], s: &State, m: &Mono) -> El {
+    let total: u64 = counted.iter().map(|(_, n)| n).sum::<u64>().max(1);
+    let most = counted[0].1.max(1);
+    let shown = &counted[..counted.len().min(SHORTCUT_ROWS * SHORTCUT_COLUMNS)];
+    let mut summary = format!("{} of {} shortcut{}", presses(total, "press", "presses"), counted.len(), if counted.len() == 1 { "" } else { "s" });
+    if shown.len() < counted.len() {
+        summary = format!("{summary} · top {} shown", shown.len());
+    }
+    if !s.config.track_shortcuts {
+        summary = format!("{summary} · shortcut counting is off");
+    }
+    let mut columns = row().w_full().gap(SHORTCUTS_GAP);
+    for (c, ranked) in shown.chunks(SHORTCUT_ROWS).enumerate() {
+        let mut column = col().key(format!("shortcuts/column/{c}")).w((SHORTCUTS_W - SHORTCUTS_GAP) / SHORTCUT_COLUMNS as f32);
+        for (i, (id, n)) in ranked.iter().enumerate() {
+            column = column.child(shortcut_row(c * SHORTCUT_ROWS + i, &shortcuts::key_names(id, s.config.keyboard), *n, most, total, m));
+        }
+        columns = columns.child(column);
+    }
+    col()
+        .key("shortcuts/list")
+        .role("list")
+        .label("Shortcuts")
+        .size(SHORTCUTS_W, SHORTCUTS_H)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .h(15.0)
+                .px(6.0)
+                .items_center()
+                .child(heading("SHORTCUTS YOU PRESS MOST", m))
+                .child(el().grow(1.0))
+                .child(text(summary).key("shortcuts/summary").font(SMALL).color(m.dim)),
+        )
+        .child(columns)
+}
+
+fn shortcut_row(i: usize, keys: &[String], n: u64, most: u64, total: u64, m: &Mono) -> El {
+    let share = n as f64 / total as f64 * 100.0;
+    let share = if share < 0.1 { format!("{share:.2}%") } else { format!("{share:.1}%") };
+    let help = format!("{}: {}, {share}", keys.join("+"), presses(n, "press", "presses"));
+    let mut caps = row().gap(3.0).items_center();
+    for key in keys {
+        caps = caps.child(el().h(17.0).min_w(17.0).px(5.0).center().radius(4.0).fill(m.key).border(1.0, m.edge).child(text(key.clone()).font(KEY_FONT).color(m.text)));
+    }
+    row()
+        .key(format!("shortcuts/row/{i}"))
+        .role("listitem")
+        .label(help.clone())
+        .help(help)
+        .w_full()
+        .h(SHORTCUT_ROW_H)
+        .px(6.0)
+        .gap(10.0)
+        .items_center()
+        .radius(5.0)
+        .hover_fill(m.key_hover)
+        .child(text((i + 1).to_string()).font(SMALL.mono()).color(m.label).w(18.0))
+        .child(caps)
+        .child(el().grow(1.0))
+        .child(bar(130.0, n as f32 / most as f32, m))
+        // Wide enough for a million, so the bars line up.
+        .child(row().w(66.0).child(el().grow(1.0)).child(text(group(n)).font(SMALL.mono()).color(m.label)))
 }
 
 /// The Apps page: the keys pressed in each app over the picked range of days, busiest first,
@@ -3481,6 +3653,33 @@ pub fn scene_words_hide(s: &mut State) {
     s.hide.word = TextEdit::new("example");
 }
 
+pub fn scene_shortcuts(s: &mut State) {
+    scene_lit(s);
+    s.config.track_shortcuts = true;
+    s.page = Page::Shortcuts;
+    s.range = Range::Month;
+}
+
+/// A quiet day, on an AZERTY keyboard, with counting since turned off.
+pub fn scene_shortcuts_few(s: &mut State) {
+    scene_shortcuts(s);
+    s.config.track_shortcuts = false;
+    s.config.keyboard = Layout { shape: Shape::Iso, legend: Legend::Azerty, ..Layout::default() };
+    s.range = Range::Today;
+    s.days.shortcuts_current = [("Ctrl+KeyC", 12), ("Ctrl+KeyQ", 7), ("Win+Shift+KeyS", 2), ("Ctrl+Digit1", 1)].map(|(id, n)| (id.to_owned(), n)).into();
+}
+
+pub fn scene_shortcuts_empty(s: &mut State) {
+    scene_shortcuts_off(s);
+    s.config.track_shortcuts = true;
+}
+
+pub fn scene_shortcuts_off(s: &mut State) {
+    scene_lit(s);
+    s.days = DaysView { shortcuts_past: Arc::default(), shortcuts_current: Default::default(), ..s.days.clone() };
+    s.page = Page::Shortcuts;
+}
+
 pub fn scene_apps(s: &mut State) {
     scene_lit(s);
     s.config.track_apps = true;
@@ -3694,6 +3893,82 @@ mod tests {
         assert_eq!(rt.state.key_app, None, "the keyboard shows every app again");
         press(&mut rt, "settings/back");
         assert!(rt.find("apps/off").is_some());
+    }
+
+    #[test]
+    fn shortcuts_tab_turns_counting_on_and_ranks_over_the_picked_range() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        assert!(!rt.state.config.track_shortcuts, "off by default");
+        press(&mut rt, "tab/shortcuts");
+        assert!(rt.find("shortcuts/off").is_some());
+        press(&mut rt, "shortcuts/turn-on");
+        assert!(rt.state.config.track_shortcuts);
+        assert!(rt.state.shared.track_shortcuts.load(Ordering::Relaxed));
+        assert!(rt.find("shortcuts/empty").is_some(), "listening until one is pressed");
+
+        rt.update(|s, _| s.days = DaysView::demo(history::from_civil(2026, 12, 18)));
+        rt.update(|s, _| s.days.shortcuts_current = [("Ctrl+KeyC".to_owned(), 3), ("Alt+Tab".to_owned(), 9)].into());
+        rt.frame(1.0 / 60.0);
+        let picker = rt.find("range/today").unwrap();
+        assert!(rt.find("shortcuts/row/1").is_some() && rt.find("shortcuts/row/2").is_none(), "only today's");
+        press(&mut rt, "range/month");
+        assert!(rt.find("shortcuts/row/19").is_some() && rt.find("shortcuts/row/20").is_none(), "the top 20");
+        assert_eq!(rt.find("range/today"), Some(picker), "the picker never moves");
+
+        // Turning it off keeps what was counted; the Danger zone clears it.
+        rt.update(|s, _| s.open_settings(SettingsTab::General));
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "settings/shortcuts/switch");
+        assert!(!rt.state.shared.track_shortcuts.load(Ordering::Relaxed));
+        press(&mut rt, "settings/back");
+        assert!(rt.find("shortcuts/row/0").is_some() && rt.find("shortcuts/turn-on").is_some());
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.update(|s, _| {
+            s.commands = Some(tx);
+            s.open_settings(SettingsTab::Danger);
+        });
+        rt.frame(1.0 / 60.0);
+        press(&mut rt, "settings/danger/shortcuts");
+        assert!(rt.state.days.has_shortcuts(), "the first press only asks");
+        press(&mut rt, "settings/danger/shortcuts");
+        assert!(matches!(rx.try_recv(), Ok(Command::ClearShortcuts)));
+        assert!(!rt.state.days.has_shortcuts() && rt.state.days.has_apps(), "nothing else is cleared");
+    }
+
+    #[test]
+    fn header_and_shortcuts_fit_the_window() {
+        let mut rt = runtime();
+        scene_shortcuts(&mut rt.state);
+        rt.state.range = Range::Custom;
+        // Years of heavy use.
+        rt.state.snapshot = Snapshot {
+            lifetime_keys: 99_999_999,
+            lifetime_clicks: 9_999_999,
+            lifetime_scroll: 9_999_999,
+            lifetime_distance_px: 9_000_000_000,
+            ..rt.state.snapshot.clone()
+        };
+        fill_custom_dates(&mut rt.state);
+        rt.frame(0.0);
+        let rect = |rt: &Runtime<State>, key: &str| {
+            let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+            e.unwrap_or_else(|| panic!("{key} missing")).rect
+        };
+        let (tabs, keys, travel) = (rect(&rt, "tabs"), rect(&rt, "stat/keys"), rect(&rt, "stat/travel"));
+        assert!(tabs[0] + tabs[2] + 12.0 <= keys[0], "tabs {tabs:?} run into the totals {keys:?}");
+        assert!(travel[0] + travel[2] <= crate::WINDOW_SIZE.0 - 27.0, "{travel:?}");
+        let (header, page, footer) = (rect(&rt, "header"), rect(&rt, "shortcuts-page"), rect(&rt, "footer"));
+        assert!(page[1] >= header[1] + header[3] && page[1] + page[3] <= footer[1], "{header:?} {page:?} {footer:?}");
+
+        // The settings tabs with a row for shortcuts still fit too.
+        for (tab, last) in [(SettingsTab::General, "settings/update"), (SettingsTab::Danger, "settings/message")] {
+            rt.update(|s, _| s.open_settings(tab));
+            rt.frame(1.0);
+            let (panel, last) = (rect(&rt, "settings"), rect(&rt, last));
+            assert!(last[1] + last[3] <= panel[1] + panel[3] + 0.5, "{tab:?}: {last:?} below {panel:?}");
+            assert!(panel[1] + panel[3] <= footer[1] && panel[1] >= header[1] + header[3], "{tab:?}: {panel:?}");
+        }
     }
 
     #[test]

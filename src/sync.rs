@@ -3,7 +3,7 @@
 //! window a [`Snapshot`]. An interval with nothing typed, clicked or scrolled pushes nothing.
 //! With app tracking on, it also resolves the hook's per-window counts to app names. It also
 //! keeps the click and hover heatmaps, and the counts per day behind the keyboard heatmap and
-//! the Apps page.
+//! the Shortcuts and Apps pages.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +23,7 @@ use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
 use crate::keyboard::KEYS;
+use crate::shortcuts;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store, write_whole};
 use crate::words::{self, WordStats};
@@ -79,6 +80,8 @@ pub enum Command {
     ExcludeApps(ExcludedApps),
     /// Forget everything kept here per app for this one.
     ForgetApp(String),
+    /// Forget the shortcuts counted. They're never uploaded.
+    ClearShortcuts,
     /// Save everything and reply; sent on quit.
     Shutdown(Sender<()>),
 }
@@ -271,6 +274,7 @@ impl Engine {
             match self.commands.recv_timeout(TICK) {
                 Ok(Command::Shutdown(done)) => {
                     self.collect_apps();
+                    self.collect_shortcuts();
                     self.collect_heat();
                     self.save();
                     let _ = done.send(());
@@ -315,6 +319,12 @@ impl Engine {
                     self.save();
                     self.store.edit_before_restore(|copy| copy.forget_app(&app));
                 }
+                Ok(Command::ClearShortcuts) => {
+                    self.collect_shortcuts(); // so what came before the press is cleared with it
+                    self.days.clear_shortcuts();
+                    self.save();
+                    self.store.edit_before_restore(|copy| copy.days.shortcuts.clear());
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     self.collect_heat();
@@ -331,6 +341,7 @@ impl Engine {
         self.shared.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
 
         self.collect_apps();
+        self.collect_shortcuts();
         let now = now_ms();
         let pending = self.shared.counters.keys_total();
         if let Some(reason) = seal_reason(pending, now - self.saved.batch_started_at, &self.config) {
@@ -445,6 +456,20 @@ impl Engine {
         self.dirty = true;
     }
 
+    /// Credits the shortcuts the hook noted to today, leaving out what typed a character or was
+    /// in an excluded app. Kept in `days.json` only: nothing here goes into a batch.
+    fn collect_shortcuts(&mut self) {
+        let pressed = self.shared.shortcuts.drain();
+        if pressed.is_empty() || !self.config.track_shortcuts {
+            return;
+        }
+        let counts = shortcuts::count(pressed, input::types_text, input::window_app, |app| self.shared.excludes(app));
+        if !counts.is_empty() {
+            self.days.credit_shortcuts(&counts, history::today());
+            self.dirty = true;
+        }
+    }
+
     /// Moves the pending counts into a batch on the outbox. With nothing counted it just
     /// restarts the clock.
     fn seal(&mut self, reason: SealReason) {
@@ -532,6 +557,7 @@ impl Engine {
     /// restored as pending, counts this computer went on to upload would be uploaded again.
     fn contents(&mut self, words: Option<WordStats>, hidden_words: usize) -> Contents {
         self.collect_apps();
+        self.collect_shortcuts();
         self.collect_heat();
         self.seal(SealReason::Manual);
         Contents {
@@ -757,6 +783,7 @@ impl Engine {
             self.reset_account(None);
         }
         self.shared.track_apps.store(config.track_apps, std::sync::atomic::Ordering::Relaxed);
+        self.shared.track_shortcuts.store(config.track_shortcuts, std::sync::atomic::Ordering::Relaxed);
         if self.config.track_apps && !config.track_apps {
             // Turning it off means no more app names leave this computer, including ones
             // already counted or sealed into batches that haven't uploaded yet.
@@ -1203,6 +1230,7 @@ mod tests {
         let mut e = engine(&dir);
         type_keys(&e, 10);
         assert_eq!(counted(&mut e), (10, 10));
+        e.days.credit_shortcuts(&[("Ctrl+KeyC".to_owned(), 3)].into(), history::today());
         let backup = e.contents(None, 0);
         assert_eq!((backup.lifetime.keys_total, backup.unsent.len()), (10, 1), "what was pending has an id now");
         let device = e.config.device_id.clone();
@@ -1212,7 +1240,9 @@ mod tests {
         type_keys(&e, 5);
         assert_eq!(counted(&mut e), (15, 15));
 
+        e.days.credit_shortcuts(&[("Ctrl+KeyC".to_owned(), 4)].into(), history::today());
         e.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(e.days.view(Default::default()).shortcuts(None), [("Ctrl+KeyC".to_owned(), 3)]);
         assert_eq!(counted(&mut e), (10, 10), "back to the backup, for today as well");
         type_keys(&e, 2);
         assert_eq!(counted(&mut e), (12, 12), "and counting on from there");

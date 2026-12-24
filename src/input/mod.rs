@@ -11,6 +11,10 @@
 //! [`window_app`], leaving out password managers ([`PRIVATE_APPS`]) and the apps excluded in
 //! Settings ([`crate::exclude`]).
 //!
+//! With shortcut counting on (also off by default), a press with Ctrl, Alt or Win held is noted
+//! for [`crate::shortcuts`], which counts it on this computer unless it typed a character or was
+//! in one of those apps.
+//!
 //! Pointer positions go to the heatmaps ([`crate::heatmap`]), which bin them per display and
 //! keep them on this computer.
 
@@ -20,6 +24,7 @@ use std::sync::mpsc::Sender;
 
 use crate::heatmap::{Event, LINGER_CAP_MS, Monitor};
 use crate::keyboard::{self, GLOW_WHEEL, MouseButton, glow_for_button};
+use crate::shortcuts::{self, Mods, Press};
 use crate::stats::Shared;
 use crate::words::Edit;
 
@@ -175,6 +180,18 @@ pub fn window_app(window: usize) -> Option<String> {
     }
 }
 
+/// Whether `press` types a character on its keyboard layout, so it isn't a shortcut.
+pub fn types_text(press: &Press) -> bool {
+    #[cfg(windows)]
+    {
+        text_windows::types_text(press)
+    }
+    #[cfg(not(windows))]
+    {
+        press.mods.ctrl && press.mods.alt
+    }
+}
+
 /// A press [`Input::key`] counted (not a release or an auto-repeat).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Counted {
@@ -297,6 +314,24 @@ impl Input {
         }
     }
 
+    /// Whether shortcuts should be counted.
+    pub fn tracks_shortcuts(&self) -> bool {
+        self.shared.track_shortcuts.load(Relaxed)
+    }
+
+    /// Notes a counted press of virtual key `vk` if it may be a shortcut. `held` reads the
+    /// modifiers from the OS: key events alone would leave one stuck when its release is missed.
+    /// `place` gives the foreground window and its keyboard layout, and is only asked for
+    /// presses worth noting.
+    pub fn shortcut(&self, press: Counted, vk: u16, held: impl FnOnce() -> Mods, place: impl FnOnce() -> (usize, usize)) {
+        let Some(key) = press.key.filter(|_| self.tracks_shortcuts()) else { return };
+        let mods = held();
+        if shortcuts::is_candidate(key, mods) {
+            let (window, layout) = place();
+            self.shared.shortcuts.add(Press { key, vk, mods, window, layout });
+        }
+    }
+
     /// A mouse button went down or up with the pointer at `(x, y)`.
     pub fn button(&self, button: MouseButton, down: bool, x: i32, y: i32) {
         let glow = glow_for_button(button);
@@ -399,6 +434,49 @@ mod tests {
         input.typed_in(0, a); // no foreground window
         let counts = input.shared.windows.drain();
         assert_eq!((counts[&(7, a.key)], counts[&(7, None)], counts[&(9, a.key)], counts.len()), (2, 1, 1, 3));
+    }
+
+    const CTRL: Mods = Mods { win: false, ctrl: true, alt: false, shift: false, right_alt: false };
+
+    /// Presses a key the way the hook does, with `held` as the OS's modifiers.
+    fn hook(input: &Input, scan: u16, vk: u16, held: Mods) {
+        if let Some(press) = input.key(true, scan, false, vk) {
+            input.shortcut(press, vk, || held, || (7, 0));
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_noted_only_while_counting_them() {
+        let input = input();
+        hook(&input, 0x2E, 0x43, CTRL);
+        assert!(input.shared.shortcuts.drain().is_empty(), "off by default");
+        input.key(false, 0x2E, false, 0x43);
+
+        input.shared.track_shortcuts.store(true, Relaxed);
+        hook(&input, 0x2E, 0x43, CTRL);
+        hook(&input, 0x2E, 0x43, CTRL); // auto-repeat
+        let noted = input.shared.shortcuts.drain();
+        let c = Press { key: keyboard::index_of("KeyC").unwrap(), vk: 0x43, mods: CTRL, window: 7, layout: 0 };
+        assert_eq!(noted, [(c, 1)].into());
+    }
+
+    #[test]
+    fn a_missed_key_up_never_turns_typing_into_shortcuts() {
+        let input = input();
+        input.shared.track_shortcuts.store(true, Relaxed);
+        // Win+L locks the screen: neither key's release reaches the hook. The same for Ctrl and
+        // Alt at a UAC prompt.
+        input.key(true, 0x5B, true, 0x5B);
+        input.key(true, 0x1D, false, 0xA2);
+        input.key(true, 0x38, false, 0xA4);
+        // Back at the desktop, the OS says nothing is held, or just Shift.
+        for (scan, vk) in [(0x23, 0x48), (0x12, 0x45), (0x26, 0x4C), (0x18, 0x4F)] {
+            hook(&input, scan, vk, Mods::default());
+            input.key(false, scan, false, vk);
+            hook(&input, scan, vk, Mods { shift: true, ..Mods::default() });
+            input.key(false, scan, false, vk);
+        }
+        assert!(input.shared.shortcuts.drain().is_empty());
     }
 
     #[test]
