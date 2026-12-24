@@ -19,6 +19,7 @@ use rune::login_item::LoginItemOptions;
 
 use crate::APP_ID;
 use crate::store::Store;
+use crate::words::Hidden;
 
 /// Launch argument for the Start with Windows entry: start in the tray, without a window.
 pub const BACKGROUND_ARG: &str = "--background";
@@ -81,9 +82,12 @@ pub fn run_if_asked() {
             eprintln!("keypulse: couldn't remove the startup entry: {err}");
         }
         if has("--purge") {
-            // Rune deletes the data folder; the token lives in Credential Manager.
-            if let Err(err) = Store::open(false).delete_token() {
-                eprintln!("keypulse: {err}");
+            // Rune deletes the data folder; the token and the hidden words live in Credential Manager.
+            let store = Store::open(false);
+            for result in [store.delete_token(), store.save_hidden(&Hidden::default())] {
+                if let Err(err) = result {
+                    eprintln!("keypulse: {err}");
+                }
             }
         } else if !has("--quiet") && ask_to_delete_data() {
             // Rune reads `--purge` from the command line, so run again with it.
@@ -307,7 +311,7 @@ fn ask_to_delete_data() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
     let dir = Store::open(false).dir().map(|d| d.display().to_string()).unwrap_or_default();
     let text = format!(
-        "Also delete your keypulse data?\n\nThis removes your counts, heatmaps and settings ({dir}) and signs this computer out. \
+        "Also delete your keypulse data?\n\nThis removes your counts, heatmaps, hidden words and settings ({dir}) and signs this computer out. \
          Counts already uploaded stay on keypulse.cubityfir.st.\n\nChoose No to keep them in case you install keypulse again."
     );
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();

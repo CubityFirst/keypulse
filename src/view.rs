@@ -1,5 +1,5 @@
 //! The window: lifetime stats, a keyboard and mouse shaded by how much each key was used over a
-//! picked range of days and glowing as they're pressed, click and hover heatmaps of every
+//! picked range of days and glowing as they're pressed, a chart of the counts per day, click and hover heatmaps of every
 //! display, the words page (Advanced Tracking), the keys typed in each app, the push status, and settings. Under `rune dev`,
 //! function-body edits here hot-patch live.
 //!
@@ -25,6 +25,7 @@ use crate::keyboard::{self, Board, Cap, GLOW_WHEEL, KEYS, Layout, Legend, MouseB
 use crate::stats::Tally;
 use crate::store::{Account, Config};
 use crate::sync::{Command, Snapshot};
+use crate::trends::{self, Metric, Span, Trend, Unit};
 use crate::update;
 use crate::words::{self, WordView};
 
@@ -56,6 +57,8 @@ pub enum Page {
     /// The keyboard and mouse, shaded by use over a range of days and lighting up as you press them.
     #[default]
     Keys,
+    /// A chart of the counts per day, with totals, the best day and streaks.
+    Trends,
     /// Every display, with where buttons were pressed or where the pointer rested drawn over it.
     Screen,
     /// Advanced Tracking: the words, phrases and sentences you type most.
@@ -176,6 +179,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
         _ if s.settings_open => settings(s, &m, cx.system_reduced_transparency()),
         Page::Keys => keys_page(s, &m),
+        Page::Trends => trends_page(s, &m),
         Page::Screen => heatmap(s, &m),
         Page::Words => words_page(s, &m),
         Page::Apps => apps_page(s, &m),
@@ -228,7 +232,7 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
 }
 
-/// Switches the body between the keyboard, the Screen heatmaps and the Words and Apps pages, after a gear that opens
+/// Switches the body between the keyboard, the Trends chart, the Screen heatmaps and the Words and Apps pages, after a gear that opens
 /// settings. While settings is open it switches between the settings tabs, and the gear becomes a back
 /// arrow in the same spot.
 fn tabs(s: &State, m: &Mono) -> El {
@@ -264,6 +268,7 @@ fn tabs(s: &State, m: &Mono) -> El {
         }))
         .child(el().w(6.0))
         .child(page_tab(Page::Keys, "tab/keys", "Keys"))
+        .child(page_tab(Page::Trends, "tab/trends", "Trends"))
         .child(page_tab(Page::Screen, "tab/screen", "Screen"))
         .child(page_tab(Page::Words, "tab/words", "Words"))
         .child(page_tab(Page::Apps, "tab/apps", "Apps"))
@@ -685,13 +690,15 @@ fn heat_menu(s: &State, menu: &HeatMenu, m: &Mono) -> El {
 /// isn't a real date.
 fn picked_span(s: &State) -> Result<Option<(Day, Day)>, ()> {
     let custom = match s.range {
-        Range::Custom => match (history::parse(&s.range_from.text), history::parse(&s.range_to.text)) {
-            (Some(from), Some(to)) => (from, to),
-            _ => return Err(()),
-        },
+        Range::Custom => typed_dates(s).ok_or(())?,
         _ => (0, 0),
     };
     Ok(s.range.span(s.days.today, custom))
+}
+
+/// The Custom range's dates, or `None` while either isn't a real date.
+fn typed_dates(s: &State) -> Option<(Day, Day)> {
+    Some((history::parse(&s.range_from.text)?, history::parse(&s.range_to.text)?))
 }
 
 /// How busy each of `counts` is next to the busiest, from 0 to 1, on `scale`'s curve.
@@ -866,12 +873,16 @@ fn range_bar(s: &State, m: &Mono) -> El {
     }
     let mut bar = row().key("range-bar").gap(12.0).items_center().child(chips);
     if s.range == Range::Custom {
-        bar = bar
-            .child(date_input("range/from", "From", &s.range_from, m, |s: &mut State| &mut s.range_from))
-            .child(text("to").font(SMALL).color(m.dim))
-            .child(date_input("range/to", "To", &s.range_to, m, |s: &mut State| &mut s.range_to));
+        bar = custom_dates(bar, s, m);
     }
     bar
+}
+
+/// Adds the Custom range's two date boxes to `bar`.
+fn custom_dates(bar: El, s: &State, m: &Mono) -> El {
+    bar.child(date_input("range/from", "From", &s.range_from, m, |s: &mut State| &mut s.range_from))
+        .child(text("to").font(SMALL).color(m.dim))
+        .child(date_input("range/to", "To", &s.range_to, m, |s: &mut State| &mut s.range_to))
 }
 
 fn range_key(range: Range) -> &'static str {
@@ -888,7 +899,14 @@ fn range_key(range: Range) -> &'static str {
 /// Picks a range. Custom starts on the last 7 days until other dates are typed.
 fn pick_range(s: &mut State, range: Range) {
     s.range = range;
-    if range == Range::Custom && s.range_from.text.is_empty() && s.range_to.text.is_empty() {
+    if range == Range::Custom {
+        fill_custom_dates(s);
+    }
+}
+
+/// Starts the Custom dates on the last 7 days, unless some were typed.
+fn fill_custom_dates(s: &mut State) {
+    if s.range_from.text.is_empty() && s.range_to.text.is_empty() {
         s.range_from = TextEdit::new(history::format(s.days.today - 6));
         s.range_to = TextEdit::new(history::format(s.days.today));
     }
@@ -910,6 +928,206 @@ fn date_input(key: &'static str, label: &'static str, edit: &TextEdit, m: &Mono,
         .fill(m.key)
         .border(1.0, m.edge)
         .on_edit(bind)
+}
+
+/// The Trends page is this wide; its chart is this tall, with values down the left and dates
+/// underneath.
+const TREND_W: f32 = 1000.0;
+const CHART_H: f32 = 132.0;
+const CHART_LEFT: f32 = 56.0;
+const CHART_DATES_H: f32 = 20.0;
+/// The widest a bar gets when there are only a few.
+const TREND_BAR_MAX: f32 = 44.0;
+/// About how many dates fit under the chart.
+const TREND_DATES: usize = 8;
+
+/// The Trends page: totals, the average and best day, and the streak, over a chart of the picked
+/// metric, with the range picker under it.
+fn trends_page(s: &State, m: &Mono) -> El {
+    let metric = s.trend_metric;
+    let custom = typed_dates(s);
+    let span = s.trend_span.days(&s.days, custom);
+    let trend = span.map(|span| (span, Trend::new(&s.days, span, metric))).filter(|(_, trend)| !trend.is_empty());
+
+    let mut chips = row().key("trends/range").role("tablist").label("Date range").gap(2.0);
+    for span in Span::EVERY {
+        chips = chips.child(tab(span_key(span), span.label(), s.trend_span == span, m, move |s: &mut State| {
+            s.trend_span = span;
+            if span == Span::Custom {
+                fill_custom_dates(s);
+            }
+        }));
+    }
+    let mut bar = row().key("trends/range-bar").gap(12.0).items_center().child(chips);
+    if s.trend_span == Span::Custom {
+        bar = custom_dates(bar, s, m);
+    }
+
+    let body = match &trend {
+        Some((span, trend)) => col()
+            .key("trends/body")
+            .w(TREND_W)
+            .gap(14.0)
+            .child(trend_summary(s, *span, trend, m))
+            .child(trend_chart(s, trend, m)),
+        None => {
+            let (title, detail) = if s.trend_span == Span::Custom && custom.is_none() {
+                ("That isn't a date", "Type dates like 2026-12-24.")
+            } else if s.days.past.is_empty() && s.days.current.is_empty() {
+                ("Listening…", "Days show up here as you type, click and scroll.")
+            } else {
+                ("Nothing counted on these days", "Pick another range.")
+            };
+            col()
+                .key("trends/empty")
+                // As big as the numbers and chart, so the range picker stays put.
+                .size(TREND_W, TREND_SUMMARY_H + 14.0 + CHART_H + CHART_DATES_H)
+                .gap(8.0)
+                .center()
+                .child(text(title).font(STAT).color(m.text))
+                .child(text(detail).font(BODY).color(m.dim))
+        }
+    };
+    col().key("trends").gap(14.0).items_center().child(body).child(bar)
+}
+
+const TREND_SUMMARY_H: f32 = 64.0;
+
+/// The numbers over the chart, what it counts, and how long each bar covers.
+fn trend_summary(s: &State, (first, last): (Day, Day), trend: &Trend, m: &Mono) -> El {
+    let (metric, today) = (s.trend_metric, s.days.today);
+    let block = |key: &'static str, label: &'static str, value: String, detail: String| {
+        col()
+            .key(key)
+            .w(184.0)
+            .gap(3.0)
+            .child(heading(label, m))
+            .child(text(value).font(STAT.mono()).color(m.text))
+            .child(text(detail).font(SMALL).color(m.dim).truncate())
+    };
+    let count = |n: u64, one: &str| format!("{} {one}{}", group(n), if n == 1 { "" } else { "s" });
+    let (best, best_day) = match trend.best {
+        Some((day, n)) => (metric_value(metric, n), trends::long_date(day, today)),
+        None => (metric_value(metric, 0), "None yet".to_owned()),
+    };
+    let (streak, longest) = trends::streaks(&s.days);
+    let mut metrics = row().key("trends/metric").role("tablist").label("Count").gap(2.0);
+    for of in Metric::EVERY {
+        metrics = metrics.child(tab(metric_key(of), of.label(), metric == of, m, move |s: &mut State| s.trend_metric = of));
+    }
+    row()
+        .key("trends/summary")
+        .w_full()
+        .h(TREND_SUMMARY_H)
+        .child(block("trends/total", "TOTAL", metric_value(metric, trend.total.get(metric)), trends::dates(first, last, today)))
+        .child(block("trends/average", "AVERAGE DAY", metric_value(metric, trend.average(metric)), format!("over {}", count(trend.active_days, "active day"))))
+        .child(block("trends/best", "BEST DAY", best, best_day))
+        .child(block("trends/streak", "STREAK", count(streak, "day"), format!("longest {}", count(longest, "day"))))
+        .child(el().grow(1.0))
+        .child(
+            col()
+                .gap(8.0)
+                .items_end()
+                .child(metrics)
+                .child(text(format!("One bar {}", trend.unit.label())).key("trends/unit").font(SMALL).color(m.dim).px(10.0)),
+        )
+}
+
+/// The picked metric as bars, one per day, week or month. Pointing at one shows every count.
+fn trend_chart(s: &State, trend: &Trend, m: &Mono) -> El {
+    let (metric, today) = (s.trend_metric, s.days.today);
+    let value = |n: u64| if metric == Metric::Travel { metres(n) } else { n as f64 };
+    let most = trend.bars.iter().map(|bar| value(bar.counts.get(metric))).fold(0.0, f64::max);
+    let height = |v: f64| if most > 0.0 { (v / most) as f32 * CHART_H } else { 0.0 };
+    let width = TREND_W - CHART_LEFT;
+    let mut chart = el()
+        .key("trends/chart")
+        .role("list")
+        .label(format!("{} {}", metric.label(), trend.unit.label()))
+        .size(TREND_W, CHART_H + CHART_DATES_H);
+    for tick in trends::ticks(most, metric != Metric::Travel) {
+        let y = CHART_H - height(tick);
+        let label = if metric == Metric::Travel { tick_metres(tick) } else { tick_count(tick) };
+        chart = chart
+            .child(el().absolute(CHART_LEFT, y).size(width, 1.0).fill(m.track))
+            .child(row().absolute(0.0, y - 7.0).size(CHART_LEFT - 8.0, 14.0).items_center().child(el().grow(1.0)).child(text(label).font(SMALL.mono()).color(m.label)));
+    }
+    let slot = width / trend.bars.len().max(1) as f32;
+    let bar_w = (slot - (slot * 0.25).clamp(1.0, 8.0)).clamp(1.0, TREND_BAR_MAX);
+    let every = trend.bars.len().div_ceil(TREND_DATES).max(1);
+    for (i, bar) in trend.bars.iter().enumerate() {
+        let x = CHART_LEFT + i as f32 * slot;
+        let n = bar.counts.get(metric);
+        let c = &bar.counts;
+        let help = format!(
+            "{}: {}, {}, {} scrolled, {} travelled",
+            trends::dates(bar.first, bar.last, today),
+            presses(c.keys, "key", "keys"),
+            presses(c.clicks, "click", "clicks"),
+            presses(c.scroll, "notch", "notches"),
+            travel(c.travel_px),
+        );
+        // The whole column answers to the pointer, so short bars are as easy to point at.
+        let mut column = el()
+            .key(format!("trends/bar/{i}"))
+            .role("listitem")
+            .label(help.clone())
+            .help(help)
+            .absolute(x, 0.0)
+            .size(slot, CHART_H)
+            .hover_fill(m.track);
+        if n > 0 {
+            let h = height(value(n)).max(2.0);
+            column = column.child(el().absolute((slot - bar_w) / 2.0, CHART_H - h).size(bar_w, h).radius((bar_w / 4.0).min(3.0)).fill(m.text));
+        }
+        chart = chart.child(column);
+        if i % every == 0 {
+            let label = match trend.unit {
+                Unit::Month => trends::month(bar.first),
+                Unit::Day if trend.bars.len() <= 7 => trends::long_date(bar.first, today),
+                _ => trends::short_date(bar.first, today),
+            };
+            chart = chart.child(el().absolute(x + slot / 2.0 - 50.0, CHART_H + 6.0).size(100.0, 14.0).center().child(text(label).font(SMALL).color(m.label)));
+        }
+    }
+    chart.child(el().absolute(CHART_LEFT, CHART_H).size(width, 1.0).fill(m.track))
+}
+
+fn metric_value(metric: Metric, n: u64) -> String {
+    if metric == Metric::Travel { travel(n) } else { group(n) }
+}
+
+/// A round count beside the chart: `500`, `20K`, `1.5M`.
+fn tick_count(n: f64) -> String {
+    match n {
+        1e6.. => format!("{}M", n / 1e6),
+        1e3.. => format!("{}K", n / 1e3),
+        _ => format!("{n}"),
+    }
+}
+
+fn tick_metres(n: f64) -> String {
+    if n >= 1000.0 { format!("{} km", n / 1000.0) } else { format!("{} m", (n * 100.0).round() / 100.0) }
+}
+
+fn span_key(span: Span) -> &'static str {
+    match span {
+        Span::Week => "trends/range/week",
+        Span::Month => "trends/range/month",
+        Span::Quarter => "trends/range/quarter",
+        Span::Year => "trends/range/year",
+        Span::All => "trends/range/all",
+        Span::Custom => "trends/range/custom",
+    }
+}
+
+fn metric_key(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Keys => "trends/metric/keys",
+        Metric::Clicks => "trends/metric/clicks",
+        Metric::Scroll => "trends/metric/scroll",
+        Metric::Travel => "trends/metric/travel",
+    }
 }
 
 /// The Screen page: every display, laid out as they're arranged, with the click or hover heatmap
@@ -2033,7 +2251,7 @@ fn apps_page(s: &State, m: &Mono) -> El {
                 text(
                     "Turn it on to see which programs you type in most, and each one's keys on the Keys page. keypulse counts \
                      the keys you press in each app, by program name. How many uploads, and only you can see it on the site; \
-                     which keys stays on this computer.",
+                     which keys stays on this computer. Password managers are never counted.",
                 )
                 .font(BODY)
                 .color(m.dim)
@@ -2596,9 +2814,18 @@ pub fn group(n: u64) -> String {
     out
 }
 
-/// Pointer travel at a nominal 96 pixels per inch.
+/// Pixels per inch assumed when turning pointer travel into a distance, a typical display's. The
+/// same as the site's (`AVG_PPI` in `worker/src/html.ts`), so both show the same distance.
+const AVG_PPI: f64 = 110.0;
+
+/// Pointer travel in metres, on a display with [`AVG_PPI`].
+fn metres(px: u64) -> f64 {
+    px as f64 * 0.0254 / AVG_PPI
+}
+
+/// Pointer travel as a distance.
 fn travel(px: u64) -> String {
-    let metres = px as f64 * 0.0254 / 96.0;
+    let metres = metres(px);
     if metres >= 1000.0 { format!("{:.2} km", metres / 1000.0) } else { format!("{metres:.0} m") }
 }
 
@@ -2674,6 +2901,35 @@ pub fn scene_custom_range(s: &mut State) {
     scene_lit(s);
     pick_range(s, Range::Custom);
     s.range_from = TextEdit::new("2026-11-01");
+}
+
+pub fn scene_trends(s: &mut State) {
+    scene_lit(s);
+    s.page = Page::Trends;
+}
+
+pub fn scene_trends_week(s: &mut State) {
+    scene_trends(s);
+    s.trend_span = Span::Week;
+    s.trend_metric = Metric::Travel;
+}
+
+pub fn scene_trends_year(s: &mut State) {
+    scene_trends(s);
+    s.trend_span = Span::Year;
+}
+
+pub fn scene_trends_custom(s: &mut State) {
+    scene_trends(s);
+    s.trend_span = Span::Custom;
+    s.trend_metric = Metric::Clicks;
+    s.range_from = TextEdit::new("2026-09-20");
+    s.range_to = TextEdit::new("2026-12-18");
+}
+
+pub fn scene_trends_empty(s: &mut State) {
+    scene_trends(s);
+    s.days = DaysView { today: s.days.today, ..DaysView::default() };
 }
 
 pub fn scene_privacy(s: &mut State) {
@@ -2959,6 +3215,65 @@ mod tests {
         assert_eq!(rt.state.key_app, None, "the keyboard shows every app again");
         press(&mut rt, "settings/back");
         assert!(rt.find("apps/off").is_some());
+    }
+
+    #[test]
+    fn trends_tab_charts_the_picked_metric_and_range() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        press(&mut rt, "tab/trends");
+        assert_eq!(rt.state.page, Page::Trends);
+        assert!(rt.find("trends/empty").is_some(), "nothing counted yet");
+
+        rt.update(|s, _| s.days = DaysView::demo(history::from_civil(2026, 12, 18)));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("trends/bar/29").is_some() && rt.find("trends/bar/30").is_none(), "a month to start with");
+        let picker = rt.find("trends/range/week").unwrap();
+        press(&mut rt, "trends/range/week");
+        assert!(rt.find("trends/bar/6").is_some() && rt.find("trends/bar/7").is_none());
+        press(&mut rt, "trends/metric/travel");
+        assert_eq!(rt.state.trend_metric, Metric::Travel);
+        press(&mut rt, "trends/range/year");
+        assert!(rt.find("trends/bar/52").is_some() && rt.find("trends/bar/53").is_none(), "a bar a week");
+
+        press(&mut rt, "trends/range/custom");
+        assert_eq!(rt.state.range_to.text, "2026-12-18", "starts on the last 7 days");
+        assert!(rt.find("trends/bar/6").is_some() && rt.find("trends/bar/7").is_none());
+        rt.update(|s, _| s.range_from = TextEdit::new("2026-12-3x"));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("trends/empty").is_some(), "not a date");
+        press(&mut rt, "trends/range/week");
+        rt.frame(2.0); // past the date boxes sliding away
+        assert_eq!(rt.find("trends/range/week"), Some(picker), "the picker never moves");
+        assert_eq!(rt.state.range, Range::default(), "the Keys page keeps its own range");
+    }
+
+    #[test]
+    fn trends_fit_the_window() {
+        for span in Span::EVERY {
+            let mut rt = runtime();
+            scene_trends_custom(&mut rt.state);
+            rt.state.trend_span = span;
+            rt.frame(0.0);
+            let rect = |key: &str| {
+                let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting);
+                e.unwrap_or_else(|| panic!("{key} missing")).rect
+            };
+            let (header, page, footer, chart) = (rect("header"), rect("trends"), rect("footer"), rect("trends/chart"));
+            assert!(page[1] >= header[1] + header[3] && page[1] + page[3] <= footer[1], "{span:?}: {header:?} {page:?} {footer:?}");
+            assert!(chart[0] >= 0.0 && chart[0] + chart[2] <= crate::WINDOW_SIZE.0, "{span:?}: {chart:?}");
+        }
+    }
+
+    #[test]
+    fn travel_matches_the_site() {
+        // The same distances as the site's `distance` test in worker/test/index.test.ts.
+        assert_eq!(travel(773_800), "179 m");
+        assert_eq!(travel(10_000_000), "2.31 km");
+        assert_eq!(tick_count(1_500.0), "1.5K");
+        assert_eq!(tick_count(20_000_000.0), "20M");
+        assert_eq!(tick_metres(500.0), "500 m");
+        assert_eq!(tick_metres(1_500.0), "1.5 km");
     }
 
     #[test]

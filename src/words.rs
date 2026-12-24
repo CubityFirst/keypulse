@@ -9,7 +9,7 @@
 //! Only counts are kept, in `words.json` on this computer, and they are never uploaded.
 //! Backspace edits the sentence before it's counted, so typos you fix aren't recorded.
 //! Nothing is recorded from password fields that Windows can identify, from keypulse itself,
-//! or from password managers ([`EXCLUDED_APPS`]). Tokens holding digits or symbols
+//! or from password managers ([`input::PRIVATE_APPS`]). Tokens holding digits or symbols
 //! (passwords, emails, URLs, code) and lone letters other than "a" and "I" (game keys,
 //! shortcuts) are never counted as words.
 //!
@@ -29,21 +29,6 @@ use crate::State;
 use crate::input::{self, TextEvent};
 use crate::stats::{Shared, now_ms};
 use crate::store::Store;
-
-/// Apps whose keystrokes are never read as text, by executable name (lower case).
-pub const EXCLUDED_APPS: &[&str] = &[
-    "1password.exe",
-    "bitwarden.exe",
-    "dashlane.exe",
-    "enpass.exe",
-    "keepass.exe",
-    "keepassxc.exe",
-    "keeper.exe",
-    "lastpass.exe",
-    "nordpass.exe",
-    "proton pass.exe",
-    "roboform.exe",
-];
 
 /// Punctuation that may open or close a word in prose. Any other symbol (`@alice`,
 /// `secret$`, `/admin`) keeps the token from being a word.
@@ -723,7 +708,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                             }
                             let app = apps.entry(s.pid).or_insert_with(|| input::app_name(s.pid));
                             s.pid == own_pid
-                                || app.as_deref().is_some_and(|a| EXCLUDED_APPS.contains(&a))
+                                || app.as_deref().is_some_and(input::is_private_app)
                                 || input::is_password_field(s.focus)
                         }
                         None => false,

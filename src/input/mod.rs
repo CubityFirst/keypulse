@@ -8,7 +8,7 @@
 //!
 //! With app tracking on (also off by default), each counted press also notes the foreground
 //! window and which key it was, which the sync thread later resolves to an app name with
-//! [`window_app`].
+//! [`window_app`], leaving out password managers ([`PRIVATE_APPS`]).
 //!
 //! Pointer positions go to the heatmaps ([`crate::heatmap`]), which bin them per display and
 //! keep them on this computer.
@@ -26,6 +26,27 @@ use crate::words::Edit;
 mod text_windows;
 #[cfg(windows)]
 mod windows;
+
+/// Password managers, by executable name (lower case). What's typed in them is never read as
+/// text or credited to an app: even counts per key would hint at a master password.
+pub const PRIVATE_APPS: &[&str] = &[
+    "1password.exe",
+    "bitwarden.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "keeper.exe",
+    "lastpass.exe",
+    "nordpass.exe",
+    "proton pass.exe",
+    "roboform.exe",
+];
+
+/// Whether `app` (executable name) is one of [`PRIVATE_APPS`].
+pub fn is_private_app(app: &str) -> bool {
+    PRIVATE_APPS.contains(&app)
+}
 
 /// Starts capturing keyboard and mouse input system-wide. While Advanced Tracking is on, key
 /// presses and clicks also go to `text`. Click positions and pointer rests go to `heat`.
