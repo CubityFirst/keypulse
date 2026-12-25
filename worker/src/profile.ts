@@ -9,7 +9,8 @@ import * as views from "./views.ts";
 
 export const HANDLE = /^[a-z0-9_]{3,30}$/;
 // Any single-segment /@… path is ours; invalid handles get the same 404 as private or unknown ones.
-export const PUBLIC_PATH = /^\/@([^/]*)$/;
+// Shared links sometimes gain a trailing slash or an encoded @.
+export const PUBLIC_PATH = /^\/(?:@|%40)([^/]*)\/?$/;
 export const VISIBILITIES = ["private", "counts", "heatmap"] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
 

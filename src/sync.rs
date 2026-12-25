@@ -30,11 +30,13 @@ use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the heatmaps are saved while they change. The file is about 1 MB, rewritten whole.
+const SAVE_HEAT_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often to re-check who the token belongs to, and how soon to retry after a failure.
-const ACCOUNT_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often to re-check who the token belongs to, and how soon to first retry after a failure.
+const ACCOUNT_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const ACCOUNT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often to look for displays being connected, moved or resized.
 const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
@@ -82,7 +84,10 @@ pub enum Command {
     ForgetApp(String),
     /// Forget the shortcuts counted. They're never uploaded.
     ClearShortcuts,
-    /// Save everything and reply; sent on quit.
+    /// Save everything, reply and carry on; sent when Windows is about to end the session, which
+    /// may yet be cancelled.
+    Save(Sender<()>),
+    /// Save everything, reply and stop; sent on quit.
     Shutdown(Sender<()>),
 }
 
@@ -139,11 +144,15 @@ pub struct Engine {
     dirty: bool,
     last_activity: u64,
     last_save: Instant,
+    /// When to save the heatmaps next, if they've changed.
+    next_heat_save: Instant,
     last_snapshot: Option<Snapshot>,
     /// Who the token belongs to, as last cached ([`account`]).
     account: Option<Account>,
     account_job: Option<Receiver<AccountCheck>>,
     next_account_check: Instant,
+    /// How long the next failed account check waits ([`back_off`]).
+    account_retry: Duration,
     heat: Heatmap,
     heat_events: Receiver<heatmap::Event>,
     last_monitor_scan: Option<Instant>,
@@ -234,10 +243,12 @@ impl Engine {
             dirty: false,
             last_activity: 0,
             last_save: Instant::now(),
+            next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
             account: None,
             account_job: None,
             next_account_check: Instant::now(),
+            account_retry: ACCOUNT_RETRY,
             heat,
             heat_events,
             last_monitor_scan: None,
@@ -270,13 +281,19 @@ impl Engine {
             self.saved.batch_started_at = now_ms();
         }
         forget_excluded(&mut self.saved, |app| self.shared.excludes(app));
+        self.serve();
+    }
+
+    /// Carries out commands and counts, until told to shut down.
+    fn serve(mut self) {
         loop {
             match self.commands.recv_timeout(TICK) {
+                Ok(Command::Save(done)) => {
+                    self.save_everything();
+                    let _ = done.send(());
+                }
                 Ok(Command::Shutdown(done)) => {
-                    self.collect_apps();
-                    self.collect_shortcuts();
-                    self.collect_heat();
-                    self.save();
+                    self.save_everything();
                     let _ = done.send(());
                     return;
                 }
@@ -367,7 +384,11 @@ impl Engine {
             self.dirty = true;
         }
         if self.dirty && self.last_save.elapsed() >= SAVE_EVERY {
-            self.save();
+            self.save_counts();
+        }
+        // Whether or not anything else changed, or the last of it would wait until something did.
+        if Instant::now() >= self.next_heat_save {
+            self.save_heat();
         }
         if visible {
             self.publish();
@@ -895,7 +916,7 @@ impl Engine {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.account_job = None;
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                self.next_account_check = Instant::now() + back_off(&mut self.account_retry, ACCOUNT_EVERY);
                 return;
             }
         };
@@ -914,11 +935,18 @@ impl Engine {
             }
             Err(MeError::Other(err)) => {
                 eprintln!("keypulse: account check failed: {err}");
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                // Often just offline, so wait no longer than an upload would.
+                self.next_account_check = Instant::now() + back_off(&mut self.account_retry, MAX_RETRY);
                 return;
             }
         };
-        self.next_account_check = Instant::now() + ACCOUNT_EVERY;
+        let wait = if matches!(check.picture, Some(Err(_))) {
+            back_off(&mut self.account_retry, ACCOUNT_EVERY)
+        } else {
+            self.account_retry = ACCOUNT_RETRY;
+            ACCOUNT_EVERY
+        };
+        self.next_account_check = Instant::now() + wait;
         fresh.token_fingerprint = self.token.as_deref().map(account::fingerprint);
         let old_source = self.account.as_ref().and_then(|a| a.avatar_source.clone());
         // `Some(new)` replaces the shown picture; `None` leaves it.
@@ -946,7 +974,6 @@ impl Engine {
             (Some(_), Some(Err(err))) => {
                 eprintln!("keypulse: {err}");
                 fresh.avatar_source = old_source;
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
             }
         }
         if self.account.as_ref() == Some(&fresh) && avatar.is_none() {
@@ -1012,6 +1039,7 @@ impl Engine {
     fn reset_account(&mut self, who: Option<Account>) {
         self.account_job = None;
         self.next_account_check = Instant::now();
+        self.account_retry = ACCOUNT_RETRY;
         let fingerprint = self.token.as_deref().map(account::fingerprint);
         let who = who.map(|who| Account { token_fingerprint: fingerprint.clone(), ..who });
         let same_person = match (&who, &self.account) {
@@ -1045,21 +1073,41 @@ impl Engine {
         });
     }
 
+    /// Saves, with what the hook has counted since the last tick.
+    fn save_everything(&mut self) {
+        self.collect_apps();
+        self.collect_shortcuts();
+        self.collect_heat();
+        self.save();
+    }
+
+    /// Saves everything that isn't saved yet. Only the regular saves in [`Self::tick`] do less.
     fn save(&mut self) {
+        self.save_counts();
+        self.save_heat();
+    }
+
+    /// Saves all but the heatmaps.
+    fn save_counts(&mut self) {
         // The days are credited up to exactly what's saved as pending, which the counters are
         // restored with at startup, so nothing is counted twice or missed.
         let pending = self.shared.counters.snapshot();
         self.days.credit(&pending, history::today());
         self.saved.pending = pending;
         self.store.save_saved(&self.saved);
-        if self.heat.take_unsaved() {
-            self.store.save_heat(self.heat.saved());
-        }
         if self.days.take_unsaved() {
             self.store.save_days(&self.days.to_saved());
         }
         self.dirty = false;
         self.last_save = Instant::now();
+    }
+
+    /// Saves the heatmaps, if they've changed.
+    fn save_heat(&mut self) {
+        if self.heat.take_unsaved() {
+            self.store.save_heat(self.heat.saved());
+            self.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
+        }
     }
 
     fn publish(&mut self) {
@@ -1128,6 +1176,13 @@ fn json(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|err| err.to_string())
 }
 
+/// How long to wait after a failure: `retry`, which doubles for the next one, up to `longest`.
+fn back_off(retry: &mut Duration, longest: Duration) -> Duration {
+    let wait = (*retry).min(longest);
+    *retry = (wait * 2).min(longest);
+    wait
+}
+
 fn minutes_label(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
@@ -1135,6 +1190,9 @@ fn minutes_label(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -1266,6 +1324,74 @@ mod tests {
     }
 
     #[test]
+    fn saving_for_a_sign_out_keeps_counting() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        let (commands, received) = std::sync::mpsc::channel();
+        e.commands = received;
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        let shared = e.shared.clone();
+        let thread = std::thread::spawn(move || e.serve());
+        // Types `n` keys, sends the command, and reads back what a restart would.
+        let saved = |n: usize, command: fn(Sender<()>) -> Command| {
+            (0..n).for_each(|_| shared.counters.key(crate::keyboard::index_of("KeyA")));
+            let (done, answer) = std::sync::mpsc::channel();
+            commands.send(command(done)).unwrap();
+            answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            counted(&mut engine(&dir))
+        };
+        assert_eq!(saved(3, Command::Save), (3, 3));
+        assert_eq!(saved(2, Command::Save), (5, 5), "the sign-out was cancelled, and another began");
+        assert_eq!(saved(1, Command::Shutdown), (6, 6));
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_regular_saves_hold_the_heatmaps_back() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        e.last_monitor_scan = Some(Instant::now()); // or the real displays would replace this one
+        e.heat.set_monitors(vec![heatmap::Monitor { device: "test".into(), x: 0, y: 0, w: 1920, h: 1080, primary: true }]);
+        let click = |e: &mut Engine| e.heat.record(heatmap::Event::Click { x: 5, y: 5 });
+        let clicks = |e: &Engine| e.store.load_heat().displays.values().flat_map(|grid| &grid.clicks).sum::<u64>();
+        let half_a_minute_ago = || Instant::now() - SAVE_EVERY;
+
+        click(&mut e);
+        type_keys(&e, 3);
+        e.last_save = half_a_minute_ago();
+        e.tick();
+        assert_eq!(counted(&mut engine(&dir)), (3, 3), "the counts and days are saved");
+        assert!(!dir.join("heatmap.json").exists(), "but not the heatmaps yet");
+        e.next_heat_save = Instant::now();
+        e.tick();
+        assert_eq!(clicks(&e), 1, "saved when their time is up, with nothing else to save");
+        let wait = e.next_heat_save - Instant::now();
+        assert!(wait > SAVE_HEAT_EVERY - Duration::from_secs(60) && wait <= SAVE_HEAT_EVERY);
+
+        for name in ["state.json", "days.json", "heatmap.json"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        (e.last_save, e.next_heat_save) = (half_a_minute_ago(), Instant::now());
+        e.tick();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing changed: only config.json is there");
+
+        // Any other save has them at once.
+        e.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
+        click(&mut e);
+        e.save();
+        assert_eq!(clicks(&e), 2);
+        click(&mut e);
+        e.seal(SealReason::Manual);
+        assert_eq!(clicks(&e), 3);
+        click(&mut e);
+        e.save_everything();
+        assert_eq!(clicks(&e), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn restoring_on_another_computer_keeps_its_identity() {
         let (old_dir, new_dir) = (temp_dir(), temp_dir());
         let mut old = engine(&old_dir);
@@ -1326,6 +1452,83 @@ mod tests {
         drop(theirs);
         assert!(e.try_restore(&backup, Some(ours), 0).is_err());
         assert_eq!(counted(&mut e), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that answers `/v1/me` with a picture it then hangs up on. Returns its address and
+    /// how many times it was asked who the token belongs to.
+    fn server_with_a_broken_picture() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let body = format!(r#"{{"name":"Ada","email":"ada@example.com","picture":"https://{address}/ada.png"}}"#);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = checks.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 2048];
+                let n = stream.read(&mut request).unwrap_or(0);
+                if request[..n].starts_with(b"GET /v1/me ") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        (address, checks)
+    }
+
+    /// Waits for the account check under way and returns how long until the next one, in minutes.
+    fn finish_check(engine: &mut Engine) -> u64 {
+        while engine.account_job.is_some() {
+            engine.poll_account();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (engine.next_account_check.saturating_duration_since(Instant::now()).as_secs_f64() / 60.0).round() as u64
+    }
+
+    #[test]
+    fn a_picture_that_never_loads_is_checked_less_and_less() {
+        let (address, checks) = server_with_a_broken_picture();
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.config.endpoint = format!("http://{address}/v1/ingest");
+        e.token = Some("kp_test".into());
+        // A week of checks, without the waiting.
+        let (mut minutes, mut waits) = (0, Vec::new());
+        while minutes < 7 * 24 * 60 {
+            e.next_account_check = Instant::now();
+            e.start_account_check();
+            waits.push(finish_check(&mut e));
+            minutes += waits[waits.len() - 1];
+        }
+        assert_eq!(waits[..9], [5, 10, 20, 40, 80, 160, 320, 360, 360]);
+        assert_eq!(checks.load(Ordering::Relaxed), 34, "2,016 when every retry was 5 minutes away");
+        e.start_account_check();
+        assert!(e.account_job.is_none(), "nothing is due yet");
+
+        // A new sign-in checks at once, and its retries start over.
+        e.token = Some("kp_new".into());
+        e.reset_account(None);
+        e.start_account_check();
+        assert!(e.account_job.is_some());
+        assert_eq!(finish_check(&mut e), 5);
+        assert_eq!(checks.load(Ordering::Relaxed), 35);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_account_checks_back_off_until_one_works() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        let mut answer = |me| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(AccountCheck { me, picture: None }).unwrap();
+            e.account_job = Some(rx);
+            finish_check(&mut e)
+        };
+        let waits: Vec<u64> = (0..5).map(|_| answer(Err(MeError::Other("offline".into())))).collect();
+        assert_eq!(waits, [5, 10, 20, 30, 30], "never longer than an upload waits");
+        assert_eq!(answer(Ok(Account::default())), 6 * 60);
+        assert_eq!(answer(Err(MeError::Other("offline".into()))), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

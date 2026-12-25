@@ -1,0 +1,65 @@
+name: Warm release cache
+
+# Compiles the app's dependencies on main, so a release only has to compile keypulse. A release can
+# read main's caches but not another release's, so they have to be saved from here.
+#
+# Runs when dependencies change. A version bump runs it too, but doesn't change the cache's key, so it
+# finds the cache and stops. GitHub deletes a cache nobody has read for 7 days: the schedule reads it
+# often enough to keep it, and builds it again if it's gone.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/warm-cache.yml
+  schedule:
+    - cron: "17 5 */4 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+# Part of the cache's key, like every CARGO_* variable: keep it the same as in release.yml.
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm:
+    name: warm ${{ matrix.cache }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The names are the shared-key of release.yml's test and build jobs.
+        include:
+          - cache: test
+            build: cargo test --locked --no-run
+          - cache: release
+            build: cargo build --release --locked
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # See release.yml's test job, which has to match.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
+
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          shared-key: ${{ matrix.cache }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ${{ matrix.build }}

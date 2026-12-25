@@ -515,6 +515,8 @@ pub struct Collector {
     last_ms: Option<u32>,
     /// Changed since the last save.
     pub dirty: bool,
+    /// When to save next, if there's anything to.
+    save_at: Instant,
     /// Bumped whenever the counts change, so the view is only rebuilt when it might differ.
     pub version: u64,
     /// Dropping the rest of an over-long token, up to the next space.
@@ -525,7 +527,7 @@ pub struct Collector {
 
 impl Collector {
     pub fn new(stats: WordStats) -> Self {
-        Self { stats, hidden: Hidden::default(), buffer: String::new(), context: None, last_ms: None, dirty: false, version: 0, skipping: false, game: None }
+        Self { stats, hidden: Hidden::default(), buffer: String::new(), context: None, last_ms: None, dirty: false, save_at: Instant::now() + SAVE_COUNTS_EVERY, version: 0, skipping: false, game: None }
     }
 
     pub fn feed(&mut self, typed: Typed) {
@@ -620,6 +622,45 @@ impl Collector {
         self.version += 1;
     }
 
+    /// The counts with the text typed so far in them, as [`Self::commit`] would leave them, for a
+    /// save that may be the last. The sentence itself carries on, in case it isn't.
+    fn if_ended_here(&self) -> WordStats {
+        let mut stats = self.stats.clone();
+        if !self.buffer.trim().is_empty() {
+            stats.record(&self.buffer, &self.hidden);
+        }
+        stats
+    }
+
+    /// Saves for a sign-out that may yet be cancelled ([`Self::if_ended_here`]).
+    fn save_as_if_ended(&mut self, store: &Store) {
+        store.save_words(&self.if_ended_here());
+        // A sentence still being typed is only counted in the file so far: the next save puts that
+        // right if keypulse carries on. Soon, but not before Windows has had time to end it.
+        self.dirty = !self.buffer.is_empty();
+        self.save_at = Instant::now() + CORRECT_AFTER;
+    }
+
+    /// The regular save.
+    fn save_if_due(&mut self, store: &Store) {
+        if self.dirty && Instant::now() >= self.save_at {
+            store.save_words(&self.stats);
+            self.dirty = false;
+            self.save_at = Instant::now() + SAVE_COUNTS_EVERY;
+        }
+    }
+
+    /// Swaps in the hidden list, and forgets what was counted of it. The file follows next tick.
+    fn set_hidden(&mut self, hidden: Hidden) {
+        self.hidden = hidden;
+        // In case keypulse closed between saving the list and the counts.
+        if self.stats.forget(&self.hidden) {
+            self.version += 1;
+            self.dirty = true;
+            self.save_at = Instant::now();
+        }
+    }
+
     /// Forgets the sentence in progress without counting it.
     pub fn discard(&mut self) {
         self.buffer.clear();
@@ -663,7 +704,10 @@ pub enum Command {
     Copy(Sender<Result<WordStats, String>>),
     /// Swap in the counts of a backup, in step with the sync thread, which restores the rest.
     Restore(Restore),
-    /// Save and reply; sent on quit.
+    /// Save, reply and carry on; sent when Windows is about to end the session, which may yet be
+    /// cancelled.
+    Save(Sender<()>),
+    /// Save, reply and stop; sent on quit.
     Shutdown(Sender<()>),
 }
 
@@ -698,7 +742,12 @@ pub fn restore(stats: WordStats) -> (Restore, RestoreEnds) {
 const HIDDEN_UNREADABLE: &str = "The words you've hidden can't be read, so they can't be left out.";
 
 const TICK: Duration = Duration::from_millis(200);
-const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the counts are saved while they change. The file can be 2 MB or more, rewritten whole.
+const SAVE_COUNTS_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How soon a save for a sign-out is put right, if the sign-out was cancelled.
+const CORRECT_AFTER: Duration = Duration::from_secs(30);
+/// How often to try reading the hidden list again, after it couldn't be.
+const UNLOCK_EVERY: Duration = Duration::from_secs(30);
 const PUBLISH_EVERY: Duration = Duration::from_secs(1);
 
 /// Starts the thread that reads keystrokes back into text and counts it.
@@ -721,15 +770,21 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     let mut collector = Collector::new(stats);
     collector.dirty = cleaned;
     // Until the hidden list can be read, nothing is counted or shown: it might be hidden.
-    let mut locked = !load_hidden(&store, &mut collector, &handle);
-    let mut last_unlock = Instant::now();
+    let tried = (!load_hidden(&store, &mut collector, &handle)).then(Instant::now);
+    serve(shared, store, handle, events, commands, collector, tried);
+}
+
+/// Counts and carries out commands, until told to shut down. `tried`: when the hidden list was
+/// last tried, if it couldn't be read yet.
+fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Receiver<TextEvent>, commands: Receiver<Command>, mut collector: Collector, tried: Option<Instant>) {
+    let mut locked = tried.is_some();
+    let mut last_unlock = tried.unwrap_or_else(Instant::now);
     let own_pid = std::process::id();
     // The app last typed in, by process and focused control. Only the last, as Windows reuses
     // process ids: one remembered for longer could name an excluded app as something else.
     let mut typed_in: Option<((u32, usize), String)> = None;
     let mut last_event = Instant::now();
     let mut seen_toggles = shared.advanced_toggles.load(Relaxed);
-    let mut last_save = Instant::now();
     let mut last_publish: Option<Instant> = None;
     let mut published: Option<u64> = None;
     loop {
@@ -740,7 +795,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         // check and a commit below.
         let switch = shared.advanced_switch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let toggles = shared.advanced_toggles.load(Relaxed);
-        if locked && last_unlock.elapsed() >= SAVE_EVERY {
+        if locked && last_unlock.elapsed() >= UNLOCK_EVERY {
             last_unlock = Instant::now();
             locked = !load_hidden(&store, &mut collector, &handle);
         }
@@ -847,6 +902,10 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                     collector.commit();
                     restoring = Some(restore);
                 }
+                Command::Save(done) => {
+                    collector.save_as_if_ended(&store);
+                    let _ = done.send(());
+                }
                 Command::Shutdown(done) => {
                     collector.commit();
                     store.save_words(&collector.stats);
@@ -865,11 +924,7 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
         {
             last_publish = None;
         }
-        if collector.dirty && last_save.elapsed() >= SAVE_EVERY {
-            store.save_words(&collector.stats);
-            collector.dirty = false;
-            last_save = Instant::now();
-        }
+        collector.save_if_due(&store);
         let visible = handle.is_visible() && handle.is_minimized() != Some(true);
         // Typing speed and accuracy change with every key, but only need refreshing with the
         // counts.
@@ -889,14 +944,7 @@ fn load_hidden(store: &Store, collector: &mut Collector, handle: &AppHandle<Stat
     let loaded = store.load_hidden();
     let ok = loaded.is_ok();
     match loaded {
-        Ok(hidden) => {
-            collector.hidden = hidden;
-            // In case keypulse closed between saving the list and the counts.
-            if collector.stats.forget(&collector.hidden) {
-                collector.dirty = true;
-                collector.version += 1;
-            }
-        }
+        Ok(hidden) => collector.set_hidden(hidden),
         Err(err) => eprintln!("keypulse: {err}"),
     }
     let count = collector.hidden.len();
@@ -1077,6 +1125,120 @@ mod tests {
         assert!(!c.stats.words.contains_key("teh"));
         assert!(!c.stats.words.contains_key("sta"));
         assert_eq!(c.stats.backspaces, 3);
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// The thread, with Advanced Tracking on and nothing more typed.
+    fn start(store: Store, collector: Collector, tried: Option<Instant>) -> (Sender<Command>, std::thread::JoinHandle<()>) {
+        let shared = Arc::new(Shared::default());
+        shared.advanced.store(true, Relaxed);
+        let app = rune::App::new(rune::AppSpec::<State>::new("test", (100.0, 100.0), || unreachable!(), crate::view::view));
+        let handle = app.handle();
+        let (commands, received) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let (_events, no_events) = std::sync::mpsc::channel();
+            serve(shared, store, handle, no_events, received, collector, tried);
+        });
+        (commands, thread)
+    }
+
+    fn stop(commands: Sender<Command>, thread: std::thread::JoinHandle<()>) {
+        let (done, _answer) = std::sync::mpsc::channel();
+        commands.send(Command::Shutdown(done)).unwrap();
+        thread.join().unwrap();
+    }
+
+    fn copy(commands: &Sender<Command>) -> Result<WordStats, String> {
+        let (reply, counts) = std::sync::mpsc::channel();
+        commands.send(Command::Copy(reply)).unwrap();
+        counts.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
+    #[test]
+    fn counts_are_saved_every_five_minutes() {
+        let dir = temp_dir();
+        let store = Store::at(dir.clone());
+        let secs = Duration::from_secs;
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "all good. ");
+        c.save_if_due(&store);
+        assert!(store.load_words().is_none(), "not yet");
+        // Moved up rather than waited for. Not into the past, which Windows can't count to just after it starts.
+        c.save_at = Instant::now();
+        c.save_if_due(&store);
+        assert_eq!(store.load_words().unwrap(), c.stats);
+        assert!(c.save_at > Instant::now() + secs(240) && c.save_at <= Instant::now() + SAVE_COUNTS_EVERY);
+        std::fs::remove_file(dir.join("words.json")).unwrap();
+        c.save_at = Instant::now();
+        c.save_if_due(&store);
+        assert!(store.load_words().is_none(), "nothing changed");
+
+        // Overdue when Windows signs out: the sentence it counts isn't taken out straight away.
+        type_text(&mut c, "see you so");
+        c.save_as_if_ended(&store);
+        c.save_if_due(&store);
+        assert_eq!(store.load_words().unwrap().sentences.len(), 2);
+        assert!(c.save_at <= Instant::now() + secs(30));
+        c.save_at = Instant::now();
+        c.save_if_due(&store);
+        assert_eq!(store.load_words().unwrap(), c.stats, "put right soon after, as it was cancelled");
+        assert_eq!(c.stats.sentences.len(), 1);
+
+        // Hidden before, but still in the counts: gone from the file at once.
+        c.set_hidden(hiding(&["good"]));
+        c.save_if_due(&store);
+        assert!(!store.load_words().unwrap().words.contains_key("good"));
+
+        // Clearing doesn't wait either.
+        type_text(&mut c, "on. ");
+        assert!(c.save_at > Instant::now() + secs(200));
+        let (commands, thread) = start(store.clone(), c, None);
+        commands.send(Command::Clear).unwrap();
+        copy(&commands).unwrap(); // so it's done
+        assert!(store.load_words().unwrap().words.is_empty());
+        stop(commands, thread);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unreadable_hidden_list_is_tried_again_after_30_seconds() {
+        for (waited, readable) in [(20, false), (30, true)] {
+            // With no data folder there's no hidden list to read, so trying works.
+            let tried = Instant::now() - Duration::from_secs(waited);
+            let (commands, thread) = start(Store::open(true), Collector::new(WordStats::new(0)), Some(tried));
+            assert_eq!(copy(&commands).is_ok(), readable, "{waited} s");
+            stop(commands, thread);
+        }
+    }
+
+    #[test]
+    fn saving_for_a_sign_out_leaves_the_sentence_being_typed() {
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "all good. see you so");
+        assert_eq!(c.if_ended_here().sentences["see you so"], 1);
+        type_text(&mut c, "on. ");
+        assert_eq!(c.stats.sentences.keys().collect::<Vec<_>>(), ["all good", "see you soon"], "the sign-out was cancelled");
+        type_text(&mut c, "bye for now");
+
+        let dir = temp_dir();
+        let store = Store::at(dir.clone());
+        let (commands, thread) = start(store.clone(), c, None);
+        let saved = |command: fn(Sender<()>) -> Command| {
+            let (done, answer) = std::sync::mpsc::channel();
+            commands.send(command(done)).unwrap();
+            answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            store.load_words().unwrap()
+        };
+        let first = saved(Command::Save);
+        assert_eq!(first.sentences["bye for now"], 1);
+        assert!(!copy(&commands).unwrap().words.contains_key("bye"), "not counted yet");
+        assert_eq!(saved(Command::Save), first);
+        assert_eq!(saved(Command::Shutdown), first, "counted once, however often it's saved");
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -12,7 +12,18 @@ import {
 	type Size,
 	board,
 } from "./keyboard.ts";
-import { AVG_PPI, type Raw, ago, compact, distance, full, html, isoDate, raw } from "./html.ts";
+import {
+	AVG_PPI,
+	type Raw,
+	ago,
+	compact,
+	distance,
+	full,
+	html,
+	isoDate,
+	raw,
+	rounded,
+} from "./html.ts";
 import type { ConnectParams } from "./appconnect.ts";
 import type { ProfileSettings } from "./profile.ts";
 import type { AppRow, Dashboard, DayRow, Device, PublicProfile, UploadToken } from "./stats.ts";
@@ -102,7 +113,8 @@ function initials(session: Session): string {
 		.replace(/@.*/, "")
 		.split(/[\s._-]+/)
 		.filter(Boolean);
-	return ((parts[0]?.[0] ?? "?") + (parts[1]?.[0] ?? "")).toUpperCase();
+	const first = (part = "") => [...part][0]; // a whole character, even an emoji
+	return ((first(parts[0]) ?? "?") + (first(parts[1]) ?? "")).toUpperCase();
 }
 
 function avatar(session: Session, size = "") {
@@ -466,8 +478,10 @@ function keyTable(counts: Map<string, number>, layout?: KeyboardLayout): Raw {
 function niceMax(v: number): { max: number; step: number } {
 	if (v <= 0) return { max: 4, step: 1 };
 	const rough = v / 4;
-	const mag = 10 ** Math.floor(Math.log10(rough));
-	const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= rough) ?? 10 * mag;
+	const mag = Math.max(1, 10 ** Math.floor(Math.log10(rough)));
+	const step =
+		[1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= rough && Number.isInteger(s)) ??
+		10 * mag; // whole key presses
 	return { max: Math.ceil(v / step) * step, step };
 }
 
@@ -1155,8 +1169,8 @@ export function publicProfile(
 			<p class="sub">All-time totals on keypulse, as of the latest upload.</p>
 		</div>
 		<div class="tiles">
-			${pub("Keys", compact(t.keys))} ${pub("Clicks", compact(t.clicks))}
-			${pub("Scroll notches", compact(t.scroll))}
+			${pub("Keys", rounded(t.keys))} ${pub("Clicks", rounded(t.clicks))}
+			${pub("Scroll notches", rounded(t.scroll))}
 			${pub("Mouse travel", distance(t.distance_px), `at an average ${AVG_PPI} PPI`)}
 		</div>
 		${

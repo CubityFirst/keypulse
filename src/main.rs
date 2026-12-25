@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
@@ -51,8 +51,11 @@ use crate::sync::{Command, Engine, Snapshot};
 use crate::view::{Danger, Page, SettingsTab};
 use crate::words::WordView;
 
+/// Tells one keypulse from another: a second copy with the same id hands over to the first.
 pub const APP_ID: &str = "app.keypulse";
 pub const WINDOW_SIZE: (f32, f32) = (1100.0, 460.0);
+/// How long signing out or shutting down waits for the counts to be saved.
+const SESSION_END_WAIT: Duration = Duration::from_secs(1);
 
 pub struct State {
     pub shared: Arc<Shared>,
@@ -222,6 +225,16 @@ impl State {
         }
     }
 
+    /// Has both threads save everything and carry on, and waits until they have.
+    fn save_everything(&self) {
+        let (done, saved) = mpsc::channel();
+        self.send(Command::Save(done.clone()));
+        self.send_words(words::Command::Save(done));
+        let deadline = Instant::now() + SESSION_END_WAIT;
+        // Ends once both have answered, as each drops its sender.
+        while saved.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok() {}
+    }
+
     /// Turns Advanced Tracking on or off straight away, and saves that setting alone.
     pub fn set_advanced(&mut self, on: bool) {
         self.config.advanced_tracking = on;
@@ -294,13 +307,20 @@ impl State {
 }
 
 
+/// [`APP_ID`], or in debug builds `KEYPULSE_APP_ID`, so a test copy can run beside the one in use.
+fn instance_id() -> String {
+    let other = if cfg!(debug_assertions) { std::env::var("KEYPULSE_APP_ID").ok() } else { None };
+    other.filter(|id| !id.is_empty()).unwrap_or_else(|| APP_ID.to_owned())
+}
+
 fn main() {
     update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
     install::run_if_asked(); // `--uninstall`: exits when done.
     let headless = rune::is_headless();
     if !headless {
-        rune::set_app_id(APP_ID);
-        if !rune::single_instance(APP_ID) {
+        let id = instance_id();
+        rune::set_app_id(&id);
+        if !rune::single_instance(&id) {
             return; // Already running: the first instance brought its window forward.
         }
         // Title bar, taskbar and Alt+Tab; must be set before the window opens.
@@ -308,7 +328,8 @@ fn main() {
             eprintln!("keypulse: {err}");
         }
         // Rune ends the process the moment the app quits unless told otherwise; the final save
-        // and the hand-over to an installed copy below `run()` need it to return.
+        // and the hand-over to an installed copy below `run()` need it to return. (When Windows
+        // signs out or shuts down it may not get that far, so `on_quit` saves as well.)
         rune::orderly_exit();
     }
 
@@ -394,6 +415,13 @@ fn main() {
     .on_placement(|s: &mut State, placement, _| {
         s.placement = Some(placement);
         false
+    })
+    .on_quit(|s: &mut State, _| {
+        // Windows may end the process once this returns, or cancel and leave it running. Any
+        // other quit saves after `run()`.
+        if rune::session_ending() {
+            s.save_everything();
+        }
     });
     // Restart to update saved where the window was; open the new version there.
     if let Some(placement) = store.take_window() {
@@ -418,7 +446,8 @@ fn main() {
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {
             // Closing the window hides it; counting carries on until Quit in the tray.
-            app = app.keep_running();
+            // Without a window there's nothing to draw, so the graphics memory goes until it's opened.
+            app = app.keep_running().release_gpu_when_closed();
             if install::launched_in_background() {
                 app = app.windowless(); // Started with Windows: stay in the tray.
             }
@@ -465,7 +494,7 @@ fn make_tray(handle: AppHandle<State>, commands: Sender<Command>) -> Option<Tray
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
     ];
-    let spec = TraySpec::new(APP_ID, "keypulse", tray_icon()).tooltip("keypulse — counting keys").menu(menu);
+    let spec = TraySpec::new(instance_id(), "keypulse", tray_icon()).tooltip("keypulse — counting keys").menu(menu);
     let result = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { token: Some(token) } => handle.activate(token),
         TrayEvent::Activate { token: None } => handle.open(),
@@ -503,6 +532,34 @@ fn tray_icon() -> TrayIcon {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_out_waits_for_both_threads_to_save() {
+        let (commands, sync) = mpsc::channel();
+        let (word_commands, words) = mpsc::channel();
+        let mut s = State::new(Arc::default(), Config::default(), Snapshot::default(), Some(commands));
+        s.word_commands = Some(word_commands);
+        let answered = Arc::new(AtomicBool::new(false));
+        let theirs = answered.clone();
+        let threads = std::thread::spawn(move || {
+            let Ok(Command::Save(sync_done)) = sync.recv() else { panic!("not a save") };
+            let Ok(words::Command::Save(words_done)) = words.recv() else { panic!("not a save") };
+            sync_done.send(()).unwrap();
+            drop(sync_done);
+            std::thread::sleep(Duration::from_millis(50));
+            theirs.store(true, Relaxed);
+            words_done.send(()).unwrap();
+        });
+        s.save_everything();
+        assert!(answered.load(Relaxed));
+        threads.join().unwrap();
+        // Both threads are gone now: nothing to wait for.
+        let started = Instant::now();
+        s.save_everything();
+        assert!(started.elapsed() < SESSION_END_WAIT);
+    }
+
     #[test]
     fn tray_icon_pngs_decode() {
         let icon = super::tray_icon();

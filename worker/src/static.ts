@@ -357,13 +357,15 @@ export const JS = String.raw`
 
 	// Copy buttons
 	for (const btn of document.querySelectorAll("[data-copy]")) {
+		const label = btn.textContent;
+		let reset;
 		btn.addEventListener("click", async () => {
 			const target = document.getElementById(btn.dataset.copy);
 			if (!target) return;
 			await navigator.clipboard.writeText(target.textContent.trim());
-			const old = btn.textContent;
 			btn.textContent = "Copied";
-			setTimeout(() => (btn.textContent = old), 1500);
+			clearTimeout(reset);
+			reset = setTimeout(() => (btn.textContent = label), 1500);
 		});
 	}
 
