@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn always_what_adding_it_all_up_again_gives() {
         for seed in 1..=60 {
-            let mut r = Random(seed * 0x9e37_79b9_7f4a_7c15);
+            let mut r = Random(0x9e37_79b9_7f4a_7c15 ^ seed);
             let sums = Sums::default();
             let mut today = 100;
             let mut log = DayLog::new(Default::default(), Tally::default(), today);
