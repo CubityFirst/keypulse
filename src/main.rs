@@ -446,7 +446,8 @@ fn main() {
         tray = make_tray(handle.clone(), command_tx.clone());
         if tray.is_some() {
             // Closing the window hides it; counting carries on until Quit in the tray.
-            app = app.keep_running();
+            // Without a window there's nothing to draw, so the graphics memory goes until it's opened.
+            app = app.keep_running().release_gpu_when_closed();
             if install::launched_in_background() {
                 app = app.windowless(); // Started with Windows: stay in the tray.
             }
