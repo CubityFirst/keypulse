@@ -8,7 +8,10 @@ export class Raw {
 export const raw = (s: string) => new Raw(s);
 
 export function escape(value: unknown): string {
-	return String(value)
+	const s = String(value);
+	// Nearly every value is a number or a plain word. Looking first is far cheaper than five replacements.
+	if (!/[&<>"']/.test(s)) return s;
+	return s
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
 		.replaceAll(">", "&gt;")
