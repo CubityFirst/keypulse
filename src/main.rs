@@ -330,6 +330,19 @@ fn instance_id() -> String {
     other.filter(|id| !id.is_empty()).unwrap_or_else(|| APP_ID.to_owned())
 }
 
+/// Keeps COM open on this thread, the window's, until the process ends. Rune opens it for each window and closes it with
+/// the window. When Windows signs out, that's while Windows waits for our answer, and COM's last close then waits for
+/// Windows in turn. This is never closed, so Rune's close is never the last. The kind of COM is the one Rune asks for.
+#[allow(unsafe_code)]
+fn keep_com_open() {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+    // SAFETY: opens COM for the calling thread; the reserved pointer must be null.
+    let result = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+    if result < 0 {
+        eprintln!("keypulse: couldn't open COM ({result:#x}); signing out may wait for the window");
+    }
+}
+
 fn main() {
     update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
     install::run_if_asked(); // `--uninstall`: exits when done.
@@ -348,6 +361,7 @@ fn main() {
         // and the hand-over to an installed copy below `run()` need it to return. (When Windows
         // signs out or shuts down it may not get that far, so `on_quit` saves as well.)
         rune::orderly_exit();
+        keep_com_open();
     }
 
     let store = Store::open(headless);
@@ -582,6 +596,26 @@ mod tests {
         let started = Instant::now();
         s.save_everything();
         assert!(started.elapsed() < SESSION_END_WAIT);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn com_stays_open_when_a_window_closes_it() {
+        use windows_sys::Win32::System::Com::{APTTYPE_CURRENT, CoGetApartmentType, CoInitializeEx, CoUninitialize};
+        std::thread::spawn(|| {
+            keep_com_open();
+            let (mut kind, mut qualifier) = (APTTYPE_CURRENT, 0);
+            // SAFETY: what Rune does for a window on its thread, asking for the same kind of COM (6), then a question.
+            let (opened, left) = unsafe {
+                let opened = CoInitializeEx(std::ptr::null(), 6);
+                CoUninitialize();
+                (opened, CoGetApartmentType(&mut kind, &mut qualifier))
+            };
+            assert_eq!(opened, 1, "S_FALSE: open already, and of the same kind");
+            assert_eq!(left, 0, "still open once the window's is closed");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
