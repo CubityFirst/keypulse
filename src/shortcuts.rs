@@ -1,5 +1,5 @@
 //! Shortcut counting: which key combinations are pressed most, such as Ctrl+C, Alt+Tab and
-//! Win+Shift+S. Off unless turned on, and kept on this computer in `days.json`.
+//! Win+Shift+S. Off unless turned on, and kept on this computer ([`crate::history`]).
 //!
 //! Only combinations that don't type anything count, so nothing here hints at what was written:
 //!

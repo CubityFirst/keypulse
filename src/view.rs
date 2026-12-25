@@ -2754,7 +2754,7 @@ fn shortcuts_page(s: &State, m: &Mono) -> El {
             .child(
                 text(
                     "Turn it on to see the shortcuts you press most, such as Ctrl+C, Alt+Tab and Win+Shift+S. keypulse counts \
-                     each combination per day, in days.json on this computer. Nothing is uploaded. Ordinary typing, including \
+                     each combination per day, on this computer only. Nothing is uploaded. Ordinary typing, including \
                      Shift and AltGr, is never counted as a shortcut. Password managers, and apps you exclude in Settings, are left out.",
                 )
                 .font(BODY)

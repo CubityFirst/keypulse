@@ -326,6 +326,9 @@ impl Engine {
                     let _ = done.send(());
                 }
                 Ok(Command::Shutdown(done)) => {
+                    // Versions up to 0.1.8 don't look for today in `state.json`, and installing one
+                    // goes through here. Written last, as it's slow after years of counting.
+                    self.days.file_today();
                     for _ in 0..LAST_SAVE_TRIES {
                         if self.save_everything() {
                             break;
@@ -547,7 +550,7 @@ impl Engine {
     }
 
     /// Credits the shortcuts the hook noted to today, leaving out what typed a character or was
-    /// in an excluded app. Kept in `days.json` only: nothing here goes into a batch.
+    /// in an excluded app. Kept with the counts per day only: nothing here goes into a batch.
     fn collect_shortcuts(&mut self) {
         let pressed = self.shared.shortcuts.drain();
         if pressed.is_empty() || !self.config.track_shortcuts {
@@ -706,7 +709,7 @@ impl Engine {
         let config = self.config.restoring(&backup.config);
         let mut saved = backup.restore_state(&self.saved, &config);
         forget_excluded(&mut saved, |app| self.shared.excludes(app));
-        let days = DayLog::new(backup.days.clone(), Default::default(), history::today());
+        let mut days = DayLog::new(backup.days.clone(), Default::default(), history::today());
         let mut files = vec![
             ("config.json", json(&self.store.without_overrides(&config))?),
             ("state.json", json(&saved)?),
@@ -718,7 +721,9 @@ impl Engine {
         if let Some(words) = &new_words {
             files.push(("words.json", json(words)?));
         }
-        self.store.replace_all(&files)?;
+        if !self.store.replace_all(&files)? {
+            days.file_today(); // `days.json` may be the one in use: the next save writes it.
+        }
         if let Some(done) = done {
             let _ = done.send(());
         }
@@ -1214,24 +1219,56 @@ impl Engine {
     /// Saves everything that isn't saved yet. Only the regular saves in [`Self::tick`] do less.
     /// What couldn't be is tried again at the next one; `false` if there was any.
     fn save(&mut self) -> bool {
-        let counts = self.save_counts();
-        self.save_heat() && counts
+        let state = self.save_state();
+        let heat = self.save_heat();
+        self.file_days(state) && heat
     }
 
     /// Saves all but the heatmaps.
     fn save_counts(&mut self) -> bool {
+        let state = self.save_state();
+        self.file_days(state)
+    }
+
+    /// Saves `state.json`, which holds today's counts too, and what's still to save of the
+    /// settings. Call [`Self::file_days`] next, with whether `state.json` was saved.
+    fn save_state(&mut self) -> bool {
         // The days are credited up to exactly what's saved as pending, which the counters are
         // restored with at startup, so nothing is counted twice or missed.
         let pending = self.shared.counters.snapshot();
         self.days.credit(&pending, history::today());
         self.saved.pending = pending;
-        let mut ok = !self.config_unsaved || self.save_config().is_ok();
-        if !self.store.save_saved(&self.saved) {
-            ok = false; // The days wait too: they'd hold presses that count again after a restart.
-        } else if self.days.take_unsaved() && !self.store.save_days(&self.days.to_saved()) {
-            self.days.still_unsaved();
-            ok = false;
+        self.saved.recent_days = self.days.unfiled();
+        if self.config_unsaved {
+            let _ = self.save_config(); // still marked if it fails
         }
+        // Something was cleared: it goes from both files at once, or a crash in between would
+        // bring some of it back.
+        if self.days.has_forgotten() {
+            let both = || self.store.replace_all(&[("state.json", json(&self.saved)?), ("days.json", json(&self.days.to_saved())?)]);
+            match both() {
+                Ok(true) => {
+                    self.days.filed();
+                    return true;
+                }
+                Ok(false) => {} // One is in use. Until it's written below, the next start would replace it.
+                Err(err) => eprintln!("keypulse: couldn't clear the saved counts all at once: {err}"),
+            }
+        }
+        self.store.save_saved(&self.saved)
+    }
+
+    /// Writes `days.json` if a day that's over changed. Only after `state.json`, so that whenever
+    /// keypulse stops each day is in one of them. `true` if everything is saved.
+    fn file_days(&mut self, state_saved: bool) -> bool {
+        let mut ok = state_saved;
+        if ok && self.days.needs_filing() {
+            ok = self.store.save_days(&self.days.to_saved());
+            if ok {
+                self.days.filed();
+            }
+        }
+        ok &= !self.config_unsaved;
         self.dirty = !ok;
         self.last_save = Instant::now();
         ok
@@ -1398,12 +1435,17 @@ mod tests {
     /// An engine over its own data folder, loaded the way `main` does. Nothing in these tests
     /// uploads, or goes near the credential store.
     fn engine(dir: &std::path::Path) -> Engine {
+        engine_on(dir, 0)
+    }
+
+    /// The same, started `ago` days from today (-1 is yesterday). Saving it brings it to today.
+    fn engine_on(dir: &std::path::Path, ago: history::Day) -> Engine {
         let store = Store::at(dir.to_path_buf());
         store.finish_restore();
-        let (config, saved) = (store.load_config(), store.load_saved());
+        let (config, mut saved) = (store.load_config(), store.load_saved());
         let shared = Arc::new(Shared::default());
         shared.counters.restore(&saved.pending);
-        let days = DayLog::new(store.load_days(), saved.pending.clone(), history::today());
+        let days = DayLog::load(store.load_days(), std::mem::take(&mut saved.recent_days), saved.pending.clone(), history::today() + ago);
         let heat = Heatmap::new(store.load_heat());
         let app = rune::App::new(rune::AppSpec::<State>::new("test", (100.0, 100.0), || unreachable!(), crate::view::view));
         let (commands, events) = (std::sync::mpsc::channel().1, std::sync::mpsc::channel().1);
@@ -1424,6 +1466,24 @@ mod tests {
         engine.days.credit(&pending, history::today());
         let today = engine.days.view(Default::default()).current.keys_total;
         (engine.saved.lifetime.keys_total + pending.keys_total, today)
+    }
+
+    /// Types `n` keys on the day `ago` days from today, as if the clock said so.
+    fn type_on(engine: &mut Engine, n: usize, ago: history::Day) {
+        type_keys(engine, n);
+        engine.days.credit(&engine.shared.counters.snapshot(), history::today() + ago);
+    }
+
+    /// Keys per day (0 is today) as a restart would find them on disk.
+    fn by_day(dir: &std::path::Path) -> Vec<(history::Day, u64)> {
+        let store = Store::at(dir.to_path_buf());
+        store.finish_restore();
+        let saved = store.load_saved();
+        per_day(&DayLog::load(store.load_days(), saved.recent_days, saved.pending, history::today()).to_saved())
+    }
+
+    fn per_day(days: &history::DaysSaved) -> Vec<(history::Day, u64)> {
+        days.days.iter().map(|(date, tally)| (history::parse(date).unwrap() - history::today(), tally.keys_total)).collect()
     }
 
     /// Every queued batch reaches the server.
@@ -1452,6 +1512,7 @@ mod tests {
         e.try_restore(&backup, None, 0).unwrap();
         assert_eq!(e.days.view(Default::default()).shortcuts(None), [("Ctrl+KeyC".to_owned(), 3)]);
         assert_eq!(counted(&mut e), (10, 10), "back to the backup, for today as well");
+        assert_eq!(counted(&mut engine(&dir)), (10, 10), "and if keypulse stops now");
         type_keys(&e, 2);
         assert_eq!(counted(&mut e), (12, 12), "and counting on from there");
         e.seal(SealReason::Manual);
@@ -1470,6 +1531,7 @@ mod tests {
         let undo = backup::read(&e.store.before_restore().unwrap()).unwrap().contents;
         e.try_restore(&undo, None, 0).unwrap();
         assert_eq!(counted(&mut e), (15, 15));
+        assert_eq!(counted(&mut engine(&dir)), (15, 15));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1632,7 +1694,9 @@ mod tests {
         };
         assert_eq!(saved(3, Command::Save), (3, 3));
         assert_eq!(saved(2, Command::Save), (5, 5), "the sign-out was cancelled, and another began");
+        assert!(!dir.join("days.json").exists(), "today is quick to save");
         assert_eq!(saved(1, Command::Shutdown), (6, 6));
+        assert_eq!(per_day(&Store::at(dir.clone()).load_days()), [(0, 6)], "where an older version looks");
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1660,7 +1724,8 @@ mod tests {
         let wait = e.next_heat_save - Instant::now();
         assert!(wait > SAVE_HEAT_EVERY - Duration::from_secs(60) && wait <= SAVE_HEAT_EVERY);
 
-        for name in ["state.json", "days.json", "heatmap.json"] {
+        assert!(!dir.join("days.json").exists(), "today is in state.json");
+        for name in ["state.json", "heatmap.json"] {
             std::fs::remove_file(dir.join(name)).unwrap();
         }
         (e.last_save, e.next_heat_save) = (half_a_minute_ago(), Instant::now());
@@ -1694,6 +1759,7 @@ mod tests {
     fn what_cant_be_saved_is_tried_again() {
         let dir = temp_dir();
         let mut e = engine(&dir);
+        type_on(&mut e, 4, -1);
         type_keys(&e, 5);
         let blocked = ["config.json", "days.json"].map(|name| dir.join(name));
         for path in &blocked {
@@ -1703,23 +1769,338 @@ mod tests {
         e.config.track_shortcuts = true;
         assert!(e.save_config().is_err());
         assert!(!e.save() && e.dirty);
+        assert_eq!(per_day(&e.store.load_saved().recent_days), [(-1, 4), (0, 5)], "the day that ended waits there");
         blocked.iter().for_each(|path| std::fs::remove_dir(path).unwrap());
         assert!(e.save() && !e.dirty, "with nothing more counted");
+        assert_eq!(by_day(&dir), [(-1, 4), (0, 5)]);
         let mut e = engine(&dir);
         assert!(e.config.track_shortcuts);
-        assert_eq!(counted(&mut e), (5, 5), "in the days as well");
+        assert_eq!(counted(&mut e), (9, 5));
 
-        // Without the totals saved, the days aren't either, or these would count twice for today.
+        // Without the totals saved, the days aren't either.
         type_keys(&e, 2);
         std::fs::rename(dir.join("state.json"), dir.join("aside")).unwrap();
         std::fs::create_dir_all(dir.join("state.json")).unwrap();
         assert!(!e.save());
         std::fs::remove_dir(dir.join("state.json")).unwrap();
         std::fs::rename(dir.join("aside"), dir.join("state.json")).unwrap();
-        assert_eq!(counted(&mut engine(&dir)), (5, 5));
+        assert_eq!(counted(&mut engine(&dir)), (9, 5));
         assert!(e.save());
-        assert_eq!(counted(&mut engine(&dir)), (7, 7));
+        assert_eq!(counted(&mut engine(&dir)), (11, 7));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_a_day_that_ended_rewrites_the_past() {
+        let dir = temp_dir();
+        let mut e = engine_on(&dir, -1);
+        type_on(&mut e, 4, -1);
+        type_keys(&e, 2);
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap_or_default();
+        assert!(e.save(), "just after midnight");
+        assert_eq!(by_day(&dir), [(-1, 4), (0, 2)]);
+        let filed = read("days.json");
+        type_keys(&e, 3);
+        assert!(e.save());
+        assert_eq!(read("days.json"), filed);
+        assert_eq!(per_day(&e.store.load_saved().recent_days), [(0, 5)], "the day that's filed is gone from here");
+        assert_eq!(by_day(&dir), [(-1, 4), (0, 5)], "today isn't added to its older copy");
+        assert_eq!(counted(&mut engine(&dir)), (9, 5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_between_the_two_files_loses_nothing() {
+        let dir = temp_dir();
+        let days = dir.join("days.json");
+        // Started on one day, stopped before `days.json` was written on the next.
+        let mut e = engine_on(&dir, -3);
+        type_on(&mut e, 4, -3);
+        type_keys(&e, 2);
+        e.save();
+        std::fs::remove_file(&days).unwrap();
+        assert_eq!(by_day(&dir), [(-3, 4), (0, 2)]);
+        // Filed by the first save after a restart, and not lost if that's the one that stops.
+        let mut e = engine(&dir);
+        type_keys(&e, 1);
+        e.save();
+        assert_eq!(per_day(&e.store.load_days()), [(-3, 4), (0, 3)]);
+        std::fs::remove_file(&days).unwrap();
+        assert_eq!(by_day(&dir), [(-3, 4), (0, 3)]);
+
+        // The clock set back onto a day that's filed, and forward again by the save.
+        let mut e = engine(&dir);
+        e.save();
+        let older = std::fs::read(&days).unwrap();
+        type_on(&mut e, 5, -3);
+        type_keys(&e, 1);
+        e.save();
+        assert_eq!(by_day(&dir), [(-3, 9), (0, 4)]);
+        std::fs::write(&days, older).unwrap();
+        assert_eq!(by_day(&dir), [(-3, 9), (0, 4)]);
+        assert_eq!(counted(&mut engine(&dir)), (13, 4));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Everything in the data folder, as text.
+    fn on_disk(dir: &std::path::Path) -> String {
+        std::fs::read_dir(dir).unwrap().filter_map(|file| std::fs::read(file.unwrap().path()).ok()).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).collect()
+    }
+
+    /// Counts for yesterday and today, in both files, and more for today in `state.json` alone.
+    fn engine_with_everything(dir: &std::path::Path) -> Engine {
+        let mut e = engine_on(dir, -1);
+        for ago in [-1, 0] {
+            type_on(&mut e, 4, ago);
+            let apps = ["game.exe", "code.exe"].map(|app| (app.to_owned(), 2));
+            let keys = apps.clone().map(|(app, n)| (app, [("KeyW".to_owned(), n)].into()));
+            e.days.credit_apps(&apps.into(), &keys.into(), history::today() + ago);
+            e.days.credit_shortcuts(&[("Ctrl+KeyC".to_owned(), 3)].into(), history::today() + ago);
+        }
+        e.save();
+        type_keys(&e, 1);
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        e.save();
+        assert_eq!(by_day(dir), [(-1, 4), (0, 5)]);
+        e
+    }
+
+    #[test]
+    fn what_was_cleared_is_in_neither_file() {
+        let clears: [(Command, &[&str]); 4] = [
+            (Command::ClearAppHistory, &["game.exe", "code.exe"]),
+            (Command::ForgetApp("game.exe".into()), &["game.exe"]),
+            (Command::ClearShortcuts, &["Ctrl+KeyC"]),
+            (Command::ResetTotals, &[]),
+        ];
+        for (command, gone) in clears {
+            let dir = temp_dir();
+            let mut e = engine_with_everything(&dir);
+            assert!(gone.iter().all(|name| on_disk(&dir).contains(name)));
+            for name in ["state.json", "days.json"] {
+                std::fs::copy(dir.join(name), dir.join(format!("{name}.tmp"))).unwrap(); // Cut off while saving, once.
+            }
+            let reset = matches!(command, Command::ResetTotals);
+            let (commands, received) = std::sync::mpsc::channel();
+            e.commands = received;
+            commands.send(command).unwrap();
+            drop(commands); // so it stops once that's done
+            e.serve();
+            let text = on_disk(&dir);
+            assert!(gone.iter().all(|name| !text.contains(name)), "{text}");
+            assert_eq!(by_day(&dir), if reset { vec![] } else { vec![(-1, 4), (0, 5)] }, "the rest stays");
+            assert_eq!(counted(&mut engine(&dir)), if reset { (0, 0) } else { (9, 5) });
+            let view = engine(&dir).days.view(Default::default());
+            assert_eq!((view.has_apps(), view.has_shortcuts()), (!gone.contains(&"code.exe"), !gone.contains(&"Ctrl+KeyC")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn what_was_cleared_stays_gone_when_a_file_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        for name in ["days.json", "state.json"] {
+            let dir = temp_dir();
+            let mut e = engine_with_everything(&dir);
+            e.seal(SealReason::Manual);
+            // Another program reads it, and lets nobody replace it meanwhile.
+            let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join(name)).unwrap();
+            e.days.clear_shortcuts();
+            e.reset_totals();
+            assert!(!e.save() && e.dirty, "{name}");
+            drop(open);
+            // Stopped before it could be tried again: the next start finishes it.
+            let copy = temp_dir();
+            std::fs::create_dir_all(&copy).unwrap();
+            for file in std::fs::read_dir(&dir).unwrap().flatten() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+            assert!(e.save() && !e.dirty, "or it's tried again");
+            for dir in [dir, copy] {
+                assert_eq!(counted(&mut engine(&dir)), (0, 0), "{name}");
+                assert!(by_day(&dir).is_empty() && !on_disk(&dir).contains("Ctrl+KeyC"), "{name}");
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        // They can't be replaced together: one after the other will do.
+        let dir = temp_dir();
+        let mut e = engine_with_everything(&dir);
+        std::fs::create_dir_all(dir.join("days.json.restore")).unwrap();
+        e.days.clear_shortcuts();
+        assert!(e.save());
+        assert!(!on_disk(&dir).contains("Ctrl+KeyC"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Written by the version before today's counts moved to `state.json` (aecf68c): three days,
+    /// the last of them still going.
+    const OLD_DAYS: &str = r#"{"days":{"2026-12-23":{"keys_total":3,"keys":{"KeyA":3},"mouse":{"left":1,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":900}},"2026-12-24":{"keys_total":4,"keys":{"KeyA":4},"mouse":{"left":1,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":900}},"2026-12-25":{"keys_total":5,"keys":{"KeyA":5},"mouse":{"left":1,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":900}}},"apps":{"2026-12-23":{"code.exe":3},"2026-12-24":{"code.exe":4},"2026-12-25":{"code.exe":5}},"app_keys":{"2026-12-23":{"code.exe":{"KeyA":3}},"2026-12-24":{"code.exe":{"KeyA":4}},"2026-12-25":{"code.exe":{"KeyA":5}}},"shortcuts":{"2026-12-23":{"Ctrl+KeyC":3},"2026-12-24":{"Ctrl+KeyC":4},"2026-12-25":{"Ctrl+KeyC":5}}}"#;
+    const OLD_STATE: &str = r#"{"lifetime":{"keys_total":12,"keys":{"KeyA":12},"mouse":{"left":3,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":2700}},"pending":{"keys_total":12,"keys":{"KeyA":12},"mouse":{"left":3,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":2700}},"pending_apps":{"code.exe":5},"batch_started_at":9,"last_push_at":8,"outbox":[{"id":"b","device_id":"d","device_name":"pc","app_version":"0.1.8","started_at":1,"ended_at":2,"reason":"manual","keys_total":12,"keys":{"KeyA":12},"mouse":{"left":3,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":2700},"apps":{"code.exe":7}}],"rejected":[{"id":"b","device_id":"d","device_name":"pc","app_version":"0.1.8","started_at":1,"ended_at":2,"reason":"manual","keys_total":12,"keys":{"KeyA":12},"mouse":{"left":3,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":2700},"apps":{"code.exe":7}}]}"#;
+
+    #[test]
+    fn files_saved_before_today_moved_load_unchanged() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("days.json"), OLD_DAYS).unwrap();
+        std::fs::write(dir.join("state.json"), OLD_STATE).unwrap();
+        let store = Store::at(dir.clone());
+        let mut saved = store.load_saved();
+        assert_eq!(serde_json::to_string(&saved).unwrap(), OLD_STATE);
+        let last = history::parse("2026-12-25").unwrap();
+        // Opened the same day, days later, or with the clock set back.
+        for today in [last, last + 1, last + 9, last - 1, last - 9] {
+            let log = DayLog::load(store.load_days(), std::mem::take(&mut saved.recent_days), saved.pending.clone(), today);
+            assert_eq!(serde_json::to_string(&log.to_saved()).unwrap(), OLD_DAYS);
+            assert!(!log.needs_filing());
+            let current = log.view(Default::default()).current.keys_total;
+            assert_eq!(current, if today == last { 5 } else if today == last - 1 { 4 } else { 0 });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What a restart finds after `save` stopped at any step: the days before today are always
+    /// `past`, nothing is counted twice, and all of today is there once `save` is done.
+    fn stop_at_every_step(e: &mut Engine, dir: &std::path::Path, past: &[(history::Day, u64)], save: impl FnOnce(&mut Engine)) {
+        counted(e); // Every tick credits the days before it saves.
+        let stops = crate::store::tests::every_stop(dir, || save(e));
+        assert!(stops.len() > 4, "{}", stops.len());
+        let mut before = 0;
+        for (step, stop) in stops.iter().enumerate() {
+            let mut back = engine(stop);
+            let days = per_day(&back.days.to_saved());
+            let of_past: Vec<_> = days.iter().copied().filter(|&(ago, _)| ago != 0).collect();
+            assert_eq!(of_past, past, "step {step}");
+            let (total, today) = counted(&mut back);
+            assert_eq!(total, days.iter().map(|(_, n)| n).sum::<u64>(), "step {step}: the days add up to the total");
+            assert!(today >= before, "step {step}: today went from {before} to {today}");
+            before = today;
+            // And the first save after that keeps it all.
+            assert!(back.save(), "step {step}");
+            assert_eq!(by_day(stop), days, "step {step}");
+            std::fs::remove_dir_all(stop).unwrap();
+        }
+        assert_eq!(before, counted(e).1);
+    }
+
+    /// An engine that typed 3 keys two days ago and 4 yesterday, last saved before midnight.
+    fn engine_before_midnight(dir: &std::path::Path) -> Engine {
+        let mut e = engine_on(dir, -2);
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        type_on(&mut e, 3, -2);
+        type_on(&mut e, 4, -1);
+        save_as_of_then(&mut e);
+        e
+    }
+
+    /// A save on the day last typed on: a real one goes to today.
+    fn save_as_of_then(e: &mut Engine) {
+        e.saved.pending = e.shared.counters.snapshot();
+        e.saved.recent_days = e.days.unfiled();
+        assert!(e.store.save_saved(&e.saved));
+    }
+
+    #[test]
+    fn stopping_at_any_step_over_a_midnight_never_loses_a_past_day() {
+        let dir = temp_dir();
+        let mut e = engine_before_midnight(&dir);
+        let past = [(-2, 3), (-1, 4)];
+        type_keys(&e, 5);
+        stop_at_every_step(&mut e, &dir, &past, |e| assert!(e.save_counts()));
+        type_keys(&e, 1);
+        stop_at_every_step(&mut e, &dir, &past, |e| assert!(e.save_counts()));
+        type_keys(&e, 1);
+        stop_at_every_step(&mut e, &dir, &past, |e| e.seal(SealReason::Manual));
+        type_keys(&e, 1);
+        stop_at_every_step(&mut e, &dir, &past, |e| {
+            e.days.file_today(); // as quitting does
+            assert!(e.save_everything());
+        });
+        assert_eq!(counted(&mut engine(&dir)), (15, 8));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_at_any_step_of_other_changes_to_the_past_never_loses_a_day() {
+        let dir = temp_dir();
+        let mut e = engine_before_midnight(&dir);
+        type_keys(&e, 5);
+        assert!(e.save());
+        // The clock is set back a day, and put right.
+        type_on(&mut e, 2, -1);
+        save_as_of_then(&mut e);
+        let past = [(-2, 3), (-1, 6)];
+        type_keys(&e, 1);
+        stop_at_every_step(&mut e, &dir, &past, |e| assert!(e.save()));
+        // Something is cleared.
+        type_keys(&e, 1);
+        stop_at_every_step(&mut e, &dir, &past, |e| {
+            e.days.clear_shortcuts();
+            assert!(e.save());
+        });
+        // A restore of what's there now.
+        let backup = e.contents(None, 0);
+        stop_at_every_step(&mut e, &dir, &past, |e| e.try_restore(&backup, None, 0).unwrap());
+        assert_eq!(counted(&mut engine(&dir)), (16, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quitting_saves_the_rest_when_the_days_cant_be_written() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        type_keys(&e, 3);
+        std::fs::create_dir_all(dir.join("days.json")).unwrap(); // Can't be replaced by a file.
+        e.days.file_today();
+        assert!(!e.save_everything());
+        assert_eq!(per_day(&e.store.load_saved().recent_days), [(0, 3)]);
+        std::fs::remove_dir(dir.join("days.json")).unwrap();
+        assert_eq!(counted(&mut engine(&dir)), (3, 3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `state.json` as versions up to 0.1.8 have it.
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default)]
+    struct OldSaved {
+        lifetime: Tally,
+        pending: Tally,
+        pending_apps: std::collections::BTreeMap<String, u64>,
+        batch_started_at: i64,
+        last_push_at: Option<i64>,
+        outbox: Vec<Batch>,
+        rejected: Vec<Batch>,
+    }
+
+    #[test]
+    fn an_older_version_can_take_over_and_hand_back() {
+        for quit in [false, true] {
+            let dir = temp_dir();
+            let mut e = engine_with_everything(&dir);
+            if quit {
+                e.days.file_today();
+                e.save();
+            }
+            let store = e.store.clone();
+            let mut old: OldSaved = serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+            let mut days = DayLog::new(store.load_days(), old.pending.clone(), history::today());
+            assert_eq!(old.lifetime.keys_total + old.pending.keys_total, 9, "no total is lost");
+            // Without a quit, only what today gained since `days.json` was written.
+            let today = if quit { 5 } else { 4 };
+            assert_eq!(per_day(&days.to_saved()), [(-1, 4), (0, today)]);
+
+            // It counts 2 more, and saves its own way.
+            old.pending.keys_total += 2;
+            days.credit(&old.pending, history::today());
+            std::fs::write(dir.join("state.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+            store.save_days(&days.to_saved());
+            let mut e = engine(&dir);
+            assert_eq!(counted(&mut e), (11, today + 2));
+            type_keys(&e, 1);
+            e.save();
+            assert_eq!(by_day(&dir), [(-1, 4), (0, today + 3)]);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -2079,7 +2460,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("heatmap.json.restore")).unwrap();
         assert!(e.try_restore(&backup, None, 0).is_err());
         assert_eq!(counted(&mut e), (7, 7));
-        assert_eq!(e.store.load_days().days.values().map(|t| t.keys_total).sum::<u64>(), 7);
+        assert_eq!(by_day(&dir), [(0, 7)]);
         assert_eq!(counted(&mut engine(&dir)), (7, 7), "nor after a restart");
         assert!(e.store.before_restore().is_none());
 
