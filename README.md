@@ -18,7 +18,7 @@ Download the latest build from [Releases](https://github.com/CubityFirst/keypuls
 - **Installs itself** for the current user on first launch, with no admin rights needed: a Start menu shortcut, an optional Desktop shortcut, an entry in **Settings › Apps**, and optional **Start with Windows**. Choose **Keep portable** to skip it.
 - **Updates itself** once installed: it checks GitHub releases half a minute after starting and every 6 hours, downloads a newer version in the background, and installs it when you choose **Restart to update** in Settings › General, or when you **Quit** from the tray. Releases are signed, and keypulse checks the signature before installing. Portable copies don't update.
 - **Export, back up and restore** under **Settings → Data**: your counts per day, and keys per app per day, as CSV files, and everything worth keeping as one backup file. See [Backups](#backups).
-- **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min). Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
+- **Reliable uploads.** Batches are idempotent and retried with backoff (30 s, doubling up to 30 min), or as soon as the internet is back. Rejected batches (400/413) are set aside; an invalid token (401/403) pauses uploads until you sign in again.
 - **Advanced tracking** (opt-in, local only): your most-typed words, a word map of what usually comes next, and common phrases and sentences.
 - **Shortcuts** (opt-in, local only): the key combinations you press most in any app, such as Ctrl+C, Alt+Tab and Win+Shift+S, ranked with their counts over any range of days. Keys are named the way **Settings › Keyboard** labels them.
 - **App tracking** (opt-in): keypresses per program (`code.exe`, …), on the **Apps** page over any range of days, and shown only to you on the site. The **Keys** page can also shade the keyboard for one app; which keys you press in each app stays on this computer. Password managers are never counted per app.
@@ -89,6 +89,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | `src/shortcuts.rs` | Which key combinations count as shortcuts, and their names. |
 | `src/stats.rs` | Lock-free counters, batches and key glows. |
 | `src/sync.rs` | Sealing batches, uploads, retries and saving state. |
+| `src/online.rs` | Whether Windows says there's internet. |
 | `src/exclude.rs` | The apps left out of App tracking, Advanced tracking and Shortcuts. |
 | `src/words.rs` | Advanced tracking's word, phrase and sentence counts. |
 | `src/account.rs` | `GET /v1/me` and the profile picture. |

@@ -23,6 +23,7 @@ rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c82
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",

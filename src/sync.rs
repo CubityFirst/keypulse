@@ -23,6 +23,7 @@ use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
 use crate::keyboard::KEYS;
+use crate::online::online;
 use crate::shortcuts;
 use crate::stats::{Batch, SealReason, Shared, Tally, now_ms};
 use crate::store::{Account, BEFORE_RESTORE, Config, Saved, Store, write_whole};
@@ -30,6 +31,8 @@ use crate::view;
 use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
+/// How often to look whether a batch has uploaded while others wait behind it.
+const UPLOAD_POLL: Duration = Duration::from_millis(10);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// How often the heatmaps are saved while they change. The file is about 1 MB, rewritten whole.
 const SAVE_HEAT_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -146,6 +149,11 @@ pub struct Engine {
     credential_gen: u64,
     next_attempt: Instant,
     retry: Duration,
+    /// Whether there was internet at the last tick, as far as Windows knows ([`Self::check_connection`]).
+    online: bool,
+    /// The soonest a connection coming back has an upload tried again: [`FIRST_RETRY`] after the
+    /// last try with a connection, so one that comes and goes doesn't mean a try each time.
+    upload_gap: Instant,
     /// Set on 401/403; uploads pause until the settings change.
     auth_failed: bool,
     error: Option<String>,
@@ -163,6 +171,10 @@ pub struct Engine {
     next_account_check: Instant,
     /// How long the next failed account check waits ([`back_off`]).
     account_retry: Duration,
+    /// The last account check failed, and not because of the token.
+    account_failed: bool,
+    /// Like `upload_gap`, [`ACCOUNT_RETRY`] after the last check with a connection.
+    account_gap: Instant,
     heat: Heatmap,
     heat_events: Receiver<heatmap::Event>,
     last_monitor_scan: Option<Instant>,
@@ -249,6 +261,8 @@ impl Engine {
             credential_gen: 0,
             next_attempt: Instant::now(),
             retry: FIRST_RETRY,
+            online: true,
+            upload_gap: Instant::now(),
             auth_failed: false,
             error: None,
             dirty: false,
@@ -261,6 +275,8 @@ impl Engine {
             account_job: None,
             next_account_check: Instant::now(),
             account_retry: ACCOUNT_RETRY,
+            account_failed: false,
+            account_gap: Instant::now(),
             heat,
             heat_events,
             last_monitor_scan: None,
@@ -300,7 +316,7 @@ impl Engine {
     /// Carries out commands and counts, until told to shut down.
     fn serve(mut self) {
         loop {
-            match self.commands.recv_timeout(TICK) {
+            match self.next_command() {
                 Ok(Command::Save(done)) => {
                     self.save_everything();
                     let _ = done.send(());
@@ -373,6 +389,22 @@ impl Engine {
         }
     }
 
+    /// Waits up to a tick for a command. While batches are waiting behind the one uploading, each
+    /// goes as soon as the one before it is done, not at the next tick.
+    fn next_command(&mut self) -> Result<Command, RecvTimeoutError> {
+        let tick = Instant::now() + TICK;
+        while self.inflight.is_some() && self.saved.outbox.len() > 1 && Instant::now() + UPLOAD_POLL < tick {
+            match self.commands.recv_timeout(UPLOAD_POLL) {
+                Err(RecvTimeoutError::Timeout) => {
+                    self.poll_upload();
+                    self.start_upload();
+                }
+                other => return other,
+            }
+        }
+        self.commands.recv_timeout(tick.saturating_duration_since(Instant::now()))
+    }
+
     fn tick(&mut self) {
         let visible = self.handle.is_visible() && self.handle.is_minimized() != Some(true);
         self.shared.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
@@ -392,6 +424,7 @@ impl Engine {
             }
         }
         self.poll_upload();
+        self.check_connection(online());
         self.start_upload();
         self.poll_account();
         self.start_account_check();
@@ -691,6 +724,22 @@ impl Engine {
         Ok(())
     }
 
+    /// When the internet comes back, what failed without it is tried again now, and the waits
+    /// between tries start over. Failures with a connection are left to wait as they were.
+    fn check_connection(&mut self, online: Option<bool>) {
+        let Some(online) = online else { return };
+        if std::mem::replace(&mut self.online, online) || !online {
+            return;
+        }
+        let now = Instant::now();
+        self.next_attempt = self.next_attempt.min(self.upload_gap.max(now));
+        self.retry = FIRST_RETRY;
+        if self.account_failed {
+            self.next_account_check = self.next_account_check.min(self.account_gap.max(now));
+            self.account_retry = ACCOUNT_RETRY;
+        }
+    }
+
     fn start_upload(&mut self) {
         if self.inflight.is_some() || self.auth_failed || Instant::now() < self.next_attempt {
             return;
@@ -701,6 +750,9 @@ impl Engine {
         let agent = self.agent.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.inflight = Some((self.credential_gen, batch.id.clone(), rx));
+        if self.online {
+            self.upload_gap = Instant::now() + FIRST_RETRY;
+        }
         std::thread::spawn(move || {
             // A redirect would turn this into a GET, and whatever page answers that isn't the
             // server having the batch.
@@ -710,7 +762,11 @@ impl Engine {
                     let code = response.status().as_u16();
                     match code {
                         // `{"ok":true,"duplicate":…}`: a duplicate was already stored, also success.
-                        200..=299 => Ok(()),
+                        200..=299 => {
+                            // Read, or the connection is closed instead of kept for the next batch.
+                            let _ = response.body_mut().with_config().limit(4096).read_to_string();
+                            Ok(())
+                        }
                         401 | 403 => Err(PushError::Auth(code)),
                         400 | 413 => {
                             let body = response.body_mut().with_config().limit(4096).read_to_string().unwrap_or_default();
@@ -763,7 +819,13 @@ impl Engine {
                 }
                 self.retry = FIRST_RETRY;
                 self.next_attempt = Instant::now();
-                self.save();
+                if self.saved.outbox.is_empty() {
+                    self.save();
+                } else {
+                    // The next regular save has it. Writing the whole queue again after each batch adds
+                    // up, and the server ignores a batch it already has if it's sent again after a crash.
+                    self.dirty = true;
+                }
             }
             Err(PushError::Auth(code)) => self.token_rejected(code),
             Err(PushError::Rejected(reason)) => {
@@ -781,6 +843,9 @@ impl Engine {
                     self.error = Some(format!("{message} Retrying in {}.", minutes_label(self.retry)));
                 }
                 self.next_attempt = Instant::now() + self.retry;
+                if self.online {
+                    self.upload_gap = Instant::now() + FIRST_RETRY;
+                }
                 self.retry = (self.retry * 2).min(MAX_RETRY);
             }
         }
@@ -939,6 +1004,9 @@ impl Engine {
         let agent = self.agent.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.account_job = Some(rx);
+        if self.online {
+            self.account_gap = Instant::now() + ACCOUNT_RETRY;
+        }
         std::thread::spawn(move || {
             let me = account::fetch_me(&agent, &origin, &token);
             let picture = match &me {
@@ -964,6 +1032,7 @@ impl Engine {
             }
         };
         self.account_job = None;
+        self.account_failed = matches!(check.me, Err(MeError::Other(_)));
         let mut fresh = match check.me {
             Ok(fresh) => fresh,
             Err(MeError::Auth) => {
@@ -1069,6 +1138,8 @@ impl Engine {
         self.error = None;
         self.next_attempt = Instant::now();
         self.retry = FIRST_RETRY;
+        // Batches already uploaded mustn't go to the next account as well after a crash.
+        self.save_counts();
     }
 
     /// The server refused the token (401/403): keep batches queued and pause uploads.
@@ -1252,6 +1323,7 @@ fn minutes_label(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -1547,6 +1619,269 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// What [`upload_server`] was asked: over how many connections, how many times, and the batches
+    /// it has, each kept once as the real one does.
+    #[derive(Default)]
+    struct Served {
+        connections: usize,
+        requests: usize,
+        stored: Vec<String>,
+        duplicates: usize,
+    }
+
+    /// A server for uploads that keeps connections open. `answer` gives the status for the nth
+    /// request, from 1; 0 keeps the batch but hangs up instead of saying so.
+    fn upload_server(answer: impl Fn(usize) -> u16 + Send + Sync + 'static) -> (String, Arc<Mutex<Served>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/ingest", listener.local_addr().unwrap());
+        let (served, answer) = (Arc::new(Mutex::new(Served::default())), Arc::new(answer));
+        let ours = served.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                ours.lock().unwrap().connections += 1;
+                let (served, answer) = (ours.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let (mut request, mut part) = (Vec::new(), [0; 4096]);
+                    loop {
+                        let Ok(n @ 1..) = stream.read(&mut part) else { return };
+                        request.extend_from_slice(&part[..n]);
+                        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let Ok(batch) = serde_json::from_slice::<serde_json::Value>(&request[end + 4..]) else { continue };
+                        request.clear();
+                        let mut served = served.lock().unwrap();
+                        served.requests += 1;
+                        let status = answer(served.requests);
+                        if matches!(status, 0 | 200) {
+                            let id = batch["id"].as_str().unwrap().to_owned();
+                            if served.stored.contains(&id) { served.duplicates += 1 } else { served.stored.push(id) }
+                        }
+                        if status == 0 {
+                            return;
+                        }
+                        let body = r#"{"ok":true,"duplicate":false}"#;
+                        let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                    }
+                });
+            }
+        });
+        (endpoint, served)
+    }
+
+    /// An engine that uploads to `endpoint`, with `n` more batches queued, and their ids.
+    fn uploader(dir: &std::path::Path, endpoint: &str, n: usize) -> (Engine, Vec<String>) {
+        let mut e = engine(dir);
+        e.config.endpoint = endpoint.into();
+        e.token = Some("kp_test".into());
+        e.next_account_check = Instant::now() + ACCOUNT_EVERY; // only uploads
+        for _ in 0..n {
+            type_keys(&e, 1);
+            e.seal(SealReason::Manual);
+        }
+        let ids = e.saved.outbox.iter().map(|b| b.id.clone()).collect();
+        (e, ids)
+    }
+
+    /// Uploads until `left` batches are queued, or nothing more goes for now.
+    fn drain(e: &mut Engine, left: usize) {
+        while e.saved.outbox.len() > left {
+            e.start_upload();
+            if e.inflight.is_none() {
+                return;
+            }
+            while e.inflight.is_some() {
+                e.poll_upload();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// The batches the server has, and how many it was sent again.
+    fn delivered(served: &Mutex<Served>) -> (Vec<String>, usize) {
+        let served = served.lock().unwrap();
+        (served.stored.clone(), served.duplicates)
+    }
+
+    /// How many batches a restart would find queued.
+    fn queued(dir: &std::path::Path) -> usize {
+        Store::at(dir.to_path_buf()).load_saved().outbox.len()
+    }
+
+    fn seconds_until(at: Instant) -> u64 {
+        at.saturating_duration_since(Instant::now()).as_secs_f64().round() as u64
+    }
+
+    #[test]
+    fn a_backlog_goes_over_one_connection_and_is_saved_when_its_done() {
+        let dir = temp_dir();
+        let (endpoint, served) = upload_server(|_| 200);
+        let (mut e, ids) = uploader(&dir, &endpoint, 5);
+        drain(&mut e, 2);
+        assert_eq!((queued(&dir), e.dirty), (5, true), "left for the next regular save");
+        e.last_save = Instant::now() - SAVE_EVERY;
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        e.tick();
+        assert!(queued(&dir) <= 2);
+        drain(&mut e, 0);
+        while e.inflight.is_some() {
+            e.poll_upload();
+        }
+        assert_eq!((queued(&dir), e.dirty), (0, false), "saved at once when there are no more");
+        assert!(engine(&dir).saved.last_push_at.is_some());
+        assert_eq!(delivered(&served), (ids, 0));
+        assert_eq!(served.lock().unwrap().connections, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_next_batch_doesnt_wait_for_a_tick() {
+        let dir = temp_dir();
+        let (endpoint, _) = upload_server(|_| 200);
+        let (mut e, _) = uploader(&dir, &endpoint, 20);
+        let (commands, received) = std::sync::mpsc::channel();
+        e.commands = received;
+        let mut between_ticks = 0;
+        while !e.saved.outbox.is_empty() {
+            let left = e.saved.outbox.len();
+            assert!(matches!(e.next_command(), Err(RecvTimeoutError::Timeout)));
+            between_ticks += left - e.saved.outbox.len();
+            e.poll_upload();
+            e.start_upload();
+        }
+        assert!(between_ticks > 0);
+
+        // And a command doesn't wait for the batches.
+        commands.send(Command::PushNow).unwrap();
+        for _ in 0..20 {
+            type_keys(&e, 1);
+            e.seal(SealReason::Manual);
+        }
+        e.start_upload();
+        assert!(matches!(e.next_command(), Ok(Command::PushNow)));
+        assert!(!e.saved.outbox.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stopping_halfway_through_a_backlog_uploads_each_batch_once() {
+        // A crash: the file still has the batches that uploaded since the last save.
+        let dir = temp_dir();
+        let (endpoint, served) = upload_server(|_| 200);
+        let (mut e, ids) = uploader(&dir, &endpoint, 5);
+        let backup = e.contents(None, 0);
+        drain(&mut e, 2);
+        drop(e);
+        let (mut e, _) = uploader(&dir, &endpoint, 0);
+        assert_eq!(e.saved.outbox.len(), 5);
+        e.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(e.saved.outbox.len(), 5, "nor does a backup from before queue them again");
+        drain(&mut e, 0);
+        assert_eq!(delivered(&served), (ids, 3));
+        assert_eq!(queued(&dir), 0);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // Quit, or a restore: what's uploaded is known.
+        let dir = temp_dir();
+        let (endpoint, served) = upload_server(|_| 200);
+        let (mut e, ids) = uploader(&dir, &endpoint, 5);
+        let backup = e.contents(None, 0);
+        drain(&mut e, 3);
+        e.try_restore(&backup, None, 0).unwrap();
+        assert_eq!((e.saved.outbox.len(), queued(&dir)), (3, 3));
+        drain(&mut e, 2);
+        let (commands, received) = std::sync::mpsc::channel();
+        e.commands = received;
+        e.auth_failed = true; // so that nothing more goes before it quits
+        let (done, answer) = std::sync::mpsc::channel();
+        commands.send(Command::Shutdown(done)).unwrap();
+        e.serve();
+        answer.recv().unwrap();
+        assert_eq!(queued(&dir), 2);
+        let (mut e, _) = uploader(&dir, &endpoint, 0);
+        drain(&mut e, 0);
+        assert_eq!(delivered(&served), (ids, 0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failure_halfway_through_a_backlog_loses_nothing() {
+        let dir = temp_dir();
+        // Uploaded; refused; kept but never answered; the server's down; the token's refused.
+        let (endpoint, served) = upload_server(|n| [200, 400, 0, 500, 401].get(n - 1).copied().unwrap_or(200));
+        let (mut e, ids) = uploader(&dir, &endpoint, 5);
+        drain(&mut e, 0);
+        assert_eq!((e.saved.outbox.len(), &e.saved.rejected[0].id), (3, &ids[1]));
+        assert_eq!((queued(&dir), engine(&dir).saved.rejected.len()), (3, 1), "a refusal is saved at once");
+        assert_eq!(e.retry, FIRST_RETRY * 2);
+        e.next_attempt = Instant::now();
+        drain(&mut e, 0);
+        assert_eq!((e.saved.outbox.len(), e.retry), (3, FIRST_RETRY * 4));
+        e.next_attempt = Instant::now();
+        drain(&mut e, 0);
+        assert!(e.auth_failed && e.saved.outbox.len() == 3);
+        e.check_connection(Some(false));
+        e.check_connection(Some(true));
+        e.start_upload();
+        assert!(e.inflight.is_none(), "still paused when a connection comes back");
+
+        // Two more go up, then someone else signs in: those two aren't theirs, even after a crash.
+        e.credentials_changed();
+        drain(&mut e, 1);
+        assert_eq!(queued(&dir), 3);
+        e.credentials_changed();
+        assert_eq!(queued(&dir), 1);
+        drain(&mut e, 0);
+        assert_eq!(delivered(&served), ([0, 2, 3, 4].map(|i| ids[i].clone()).to_vec(), 1), "all but the refused one");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_connection_that_comes_back_is_tried_at_once() {
+        let dir = temp_dir();
+        let (endpoint, served) = upload_server(|_| 503);
+        let (mut e, _) = uploader(&dir, &endpoint, 1);
+        let try_now = |e: &mut Engine| {
+            e.next_attempt = Instant::now();
+            drain(e, 0);
+            seconds_until(e.next_attempt)
+        };
+        // Connected, as far as Windows knows, or it can't tell: the server is left alone as before.
+        for (wait, online) in [30, 60, 120, 240, 480, 960, 1800, 1800].into_iter().zip([Some(true), None].into_iter().cycle()) {
+            assert_eq!(try_now(&mut e), wait);
+            e.check_connection(online);
+            assert_eq!(seconds_until(e.next_attempt), wait);
+        }
+
+        // Offline for hours, then back.
+        e.check_connection(Some(false));
+        assert_eq!(seconds_until(e.next_attempt), 1800, "losing it changes nothing");
+        e.upload_gap = Instant::now(); // the last try with a connection was hours ago
+        assert_eq!(try_now(&mut e), 1800);
+        e.check_connection(None);
+        assert_eq!(seconds_until(e.next_attempt), 1800);
+        e.check_connection(Some(true));
+        assert_eq!(seconds_until(e.next_attempt), 0);
+        drain(&mut e, 0);
+        assert_eq!(seconds_until(e.next_attempt), 30, "and the waits start over");
+
+        // One that comes and goes has no more tries than one that stays, even when it goes in the
+        // middle of them.
+        let tries = served.lock().unwrap().requests;
+        for _ in 0..50 {
+            e.check_connection(Some(false));
+            e.check_connection(Some(true));
+            e.start_upload();
+            assert!(e.inflight.is_none() && seconds_until(e.next_attempt) >= 20);
+        }
+        assert_eq!(served.lock().unwrap().requests, tries);
+        e.next_attempt = Instant::now();
+        e.start_upload();
+        e.check_connection(Some(false));
+        drain(&mut e, 0);
+        e.check_connection(Some(true));
+        assert!(seconds_until(e.next_attempt) >= 20);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn restoring_on_another_computer_keeps_its_identity() {
         let (old_dir, new_dir) = (temp_dir(), temp_dir());
@@ -1697,6 +2032,24 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 30, 30], "never longer than an upload waits");
         assert_eq!(answer(Ok(Account::default())), 6 * 60);
         assert_eq!(answer(Err(MeError::Other("offline".into()))), 5);
+        assert_eq!(answer(Err(MeError::Other("offline".into()))), 10);
+
+        // Once there's a connection again it's due at once, unless one was made with a connection
+        // just now. One that worked isn't made again early.
+        let minutes = |e: &Engine| (seconds_until(e.next_account_check) + 30) / 60;
+        let reconnect = |e: &mut Engine| [false, true].map(|online| e.check_connection(Some(online)));
+        e.account_gap = Instant::now() + ACCOUNT_RETRY;
+        reconnect(&mut e);
+        assert_eq!((minutes(&e), e.account_retry), (5, ACCOUNT_RETRY));
+        e.account_gap = Instant::now();
+        reconnect(&mut e);
+        assert_eq!(minutes(&e), 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(AccountCheck { me: Ok(Account::default()), picture: None }).unwrap();
+        e.account_job = Some(rx);
+        assert_eq!(finish_check(&mut e), 6 * 60);
+        reconnect(&mut e);
+        assert_eq!(minutes(&e), 6 * 60);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
