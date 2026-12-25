@@ -1556,7 +1556,7 @@ mod tests {
         let dir = temp_dir();
         let mut e = ticking(&dir);
         let yesterday = history::today() - 1;
-        let days = [(history::format(yesterday), Tally { keys_total: 3, ..Tally::default() })].into();
+        let days = [(history::format(yesterday), history::PastTally { keys_total: 3, ..Default::default() })].into();
         e.days = DayLog::new(history::DaysSaved { days, ..Default::default() }, Tally::default(), yesterday);
         e.pending.mouse.left = 7; // not what the counters say
         e.tick();

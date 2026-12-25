@@ -3895,8 +3895,8 @@ mod tests {
         let today = history::from_civil(2026, 12, 18);
         let apps = |list: &[(&str, u64)]| list.iter().map(|&(a, n)| (a.to_owned(), n)).collect::<history::AppCounts>();
         let mut past = std::collections::BTreeMap::new();
-        past.insert(today - 1, apps(&[("discord.exe", 50), ("factorio.exe", 20)]));
-        past.insert(today - 20, (0..14).map(|i| (format!("app{i:02}.exe"), 1)).collect());
+        past.insert(today - 1, (&apps(&[("discord.exe", 50), ("factorio.exe", 20)])).into());
+        past.insert(today - 20, (&(0..14).map(|i| (format!("app{i:02}.exe"), 1)).collect::<history::AppCounts>()).into());
         rt.state.days = DaysView { today, apps_past: Arc::new(past), apps_current: apps(&[("code.exe", 5)]), ..DaysView::default() };
         rt.state.config.track_apps = true;
         rt.state.page = Page::Apps;
