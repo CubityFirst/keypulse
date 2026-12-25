@@ -36,7 +36,7 @@ builds. More than half the time spent in cargo went on worktrees compiling every
 
 - **A screen:** build once with `python tools/cargo.py build`, then run
   `target/debug/keypulse.exe --snap <file>.png --scene <scene> --settle` for each one. It opens no window. The
-  scenes are listed in the README.
+  scenes are listed in the README. Take several at once, up to five at a time: five took 2 s instead of 9.
 - **The app itself:** the user's own copy is nearly always running, and a second one hands over to it. Don't
   edit `APP_ID` to get round that. Run the debug build with these set:
   - `KEYPULSE_APP_ID=app.keypulse.test`, so it runs beside the user's copy
