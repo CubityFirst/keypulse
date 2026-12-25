@@ -250,7 +250,7 @@ impl Store {
     }
 
     pub fn save_saved(&self, saved: &Saved) {
-        self.write("state.json", saved);
+        self.write_with("state.json", saved, false);
     }
 
     /// The click and hover heatmaps. Kept apart from `state.json`, which they would dwarf,
@@ -259,8 +259,9 @@ impl Store {
         self.read("heatmap.json").unwrap_or_default()
     }
 
+    /// Written compact: a number per line made it nearly four times the size, every 30 seconds.
     pub fn save_heat(&self, heat: &HeatSaved) {
-        self.write("heatmap.json", heat);
+        self.write_with("heatmap.json", heat, false);
     }
 
     /// Counts per day, for the keyboard heatmap's date ranges. Never uploaded. Written compact:
@@ -370,7 +371,7 @@ impl Store {
     }
 
     pub fn save_words(&self, words: &WordStats) {
-        self.write("words.json", words);
+        self.write_with("words.json", words, false);
     }
 
     /// The words never to show or count. In the OS credential store, not a file: one of them may
@@ -563,6 +564,22 @@ mod tests {
         std::fs::write(dir.join("state.json"), b"{not json").unwrap();
         assert_eq!(store.load_saved().batch_started_at, 0);
         assert!(dir.join("state.json.bad").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_saved_often_are_compact() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let grid = crate::heatmap::Grid { cols: 2, rows: 1, clicks: vec![1, 2], dwell_ms: vec![3, 4] };
+        let heat = HeatSaved { displays: [("1920x1080@0,0".to_owned(), grid)].into() };
+        store.save_saved(&Saved::default());
+        store.save_heat(&heat);
+        store.save_words(&WordStats::default());
+        for name in ["state.json", "heatmap.json", "words.json"] {
+            assert!(!std::fs::read_to_string(dir.join(name)).unwrap().contains('\n'), "{name}");
+        }
+        assert_eq!(store.load_heat().displays, heat.displays);
         let _ = std::fs::remove_dir_all(dir);
     }
 
