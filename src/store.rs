@@ -317,7 +317,7 @@ impl Store {
     /// Counts per day, for the keyboard heatmap's date ranges, but for the days still in
     /// [`Saved::recent_days`]. Never uploaded. Written compact: it grows by a day at a time.
     pub fn load_days(&self) -> DaysSaved {
-        self.read("days.json").unwrap_or_default()
+        self.read_with("days.json", DaysSaved::read).unwrap_or_default()
     }
 
     pub fn save_days(&self, days: &DaysSaved) -> bool {
@@ -547,12 +547,16 @@ impl Store {
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.read_with(name, |bytes| serde_json::from_slice(bytes))
+    }
+
+    fn read_with<T, E: std::fmt::Display>(&self, name: &str, parse: impl Fn(&[u8]) -> Result<T, E>) -> Option<T> {
         let path = self.dir.as_ref()?.join(name);
         let bytes = read_file(&path).unwrap_or_else(|err| {
             eprintln!("keypulse: couldn't read {}: {err}", path.display());
             None
         })?;
-        match serde_json::from_slice(&bytes) {
+        match parse(&bytes) {
             Ok(value) => Some(value),
             Err(err) => {
                 // Keep the unreadable file for inspection rather than overwriting it.

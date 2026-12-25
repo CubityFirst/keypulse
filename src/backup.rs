@@ -78,8 +78,8 @@ impl Contents {
 
     /// Drops everything kept per app for `app`.
     pub fn forget_app(&mut self, app: &str) {
-        self.days.apps.values_mut().for_each(|day| _ = day.remove(app));
-        self.days.app_keys.values_mut().for_each(|day| _ = day.remove(app));
+        self.days.apps.values_mut().for_each(|day| day.retain(|name| name != app));
+        self.days.app_keys.values_mut().for_each(|day| day.retain(|name| name != app));
         self.days.apps.retain(|_, day| !day.is_empty());
         self.days.app_keys.retain(|_, day| !day.is_empty());
         self.unsent.iter_mut().for_each(|batch| _ = batch.apps.remove(app));
@@ -188,7 +188,7 @@ fn days_csv(view: &DaysView) -> String {
     let mut csv = "date,keys,clicks,scroll,travel_px,travel_m\r\n".to_owned();
     let mut days = (*view.past).clone();
     if !view.current.is_empty() {
-        days.insert(view.today, view.current.clone());
+        days.insert(view.today, (&view.current).into());
     }
     for (day, t) in days {
         let (m, px) = (&t.mouse, t.mouse.distance_px);
@@ -203,11 +203,11 @@ fn apps_csv(view: &DaysView) -> String {
     let mut csv = "\u{feff}date,app,keys\r\n".to_owned();
     let mut days = (*view.apps_past).clone();
     if !view.apps_current.is_empty() {
-        days.insert(view.today, view.apps_current.clone());
+        days.insert(view.today, (&view.apps_current).into());
     }
     for (day, apps) in days {
-        for (app, n) in apps {
-            csv.push_str(&format!("{},{},{n}\r\n", history::format(day), csv_field(&app)));
+        for (app, n) in apps.iter() {
+            csv.push_str(&format!("{},{},{n}\r\n", history::format(day), csv_field(app)));
         }
     }
     csv
@@ -234,7 +234,7 @@ mod tests {
     fn backups_round_trip_and_bad_ones_are_refused() {
         let mut contents = Contents { lifetime: tally(9), hidden_words: 2, ..Contents::default() };
         contents.config.push_every_hours = 0.1 + 0.2;
-        contents.days.days = [("2026-01-02".to_owned(), tally(4)), ("2026-03-04".to_owned(), tally(5))].into();
+        contents.days.days = [("2026-01-02".to_owned(), (&tally(4)).into()), ("2026-03-04".to_owned(), (&tally(5)).into())].into();
         let file = encode(&contents, "2026-12-24").unwrap();
         let back = decode(&file).unwrap();
         assert_eq!(back.made_on, "2026-12-24");
@@ -260,8 +260,8 @@ mod tests {
     fn an_app_can_be_forgotten() {
         let apps = |names: &[&str]| names.iter().map(|&name| (name.to_owned(), 2)).collect::<std::collections::BTreeMap<_, _>>();
         let mut contents = Contents::default();
-        contents.days.apps = [("2026-01-02".to_owned(), apps(&["game.exe", "code.exe"])), ("2026-01-03".to_owned(), apps(&["game.exe"]))].into();
-        contents.days.app_keys = [("2026-01-02".to_owned(), [("game.exe".to_owned(), apps(&["KeyW"]))].into())].into();
+        contents.days.apps = [("2026-01-02".to_owned(), (&apps(&["game.exe", "code.exe"])).into()), ("2026-01-03".to_owned(), (&apps(&["game.exe"])).into())].into();
+        contents.days.app_keys = [("2026-01-02".to_owned(), (&history::AppKeys::from([("game.exe".to_owned(), apps(&["KeyW"]))])).into())].into();
         contents.unsent.push(Batch {
             id: "b".into(),
             device_id: "d".into(),
@@ -284,10 +284,10 @@ mod tests {
     fn csvs_have_a_row_per_day_and_per_app() {
         let (first, today) = (history::parse("2026-12-23").unwrap(), history::parse("2026-12-24").unwrap());
         let view = DaysView {
-            past: Arc::new([(first, tally(4))].into()),
+            past: Arc::new([(first, (&tally(4)).into())].into()),
             today,
             current: tally(5),
-            apps_past: Arc::new([(first, [("a, b.exe".to_owned(), 1), ("code.exe".to_owned(), 3)].into())].into()),
+            apps_past: Arc::new([(first, (&history::AppCounts::from([("a, b.exe".to_owned(), 1), ("code.exe".to_owned(), 3)])).into())].into()),
             ..DaysView::default()
         };
         let days = "date,keys,clicks,scroll,travel_px,travel_m\r\n2026-12-23,4,4,8,11000,2.5\r\n2026-12-24,5,4,8,11000,2.5\r\n";
