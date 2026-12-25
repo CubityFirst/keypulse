@@ -806,8 +806,7 @@ fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Re
     let mut typed_in: Option<((u32, usize), String)> = None;
     let mut last_event = Instant::now();
     let mut seen_toggles = shared.advanced_toggles.load(Relaxed);
-    let mut last_publish: Option<Instant> = None;
-    let mut published: Option<u64> = None;
+    let mut window = Window::default();
     loop {
         let received = events.recv_timeout(TICK);
         // Turned off, even briefly: whatever was being typed goes unrecorded. Checked before
@@ -886,7 +885,7 @@ fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Re
                             }
                         });
                         collector.version += 1;
-                        last_publish = None;
+                        window.at = None;
                         match saved {
                             Err(err) => format!("Hidden only until keypulse closes. {err}"),
                             Ok(()) if found => "Hidden, and removed from what was counted.".to_owned(),
@@ -943,19 +942,39 @@ fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Re
         if let Some(restore) = restoring
             && collector.swap(restore)
         {
-            last_publish = None;
+            window.at = None;
         }
         collector.save_if_due(&store);
-        let visible = handle.is_visible() && handle.is_minimized() != Some(true);
         // Typing speed and accuracy change with every key, but only need refreshing with the
         // counts.
-        let stale = published != Some(collector.version);
-        if visible && stale && !locked && last_publish.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
-            last_publish = Some(Instant::now());
-            published = Some(collector.version);
+        if !locked && window.due(collector.version, shared.showings.load(Relaxed)) {
             let view = collector.stats.view();
             handle.update(move |s, _| s.words = view);
         }
+    }
+}
+
+/// What the window was last given.
+#[derive(Default)]
+struct Window {
+    version: Option<u64>,
+    /// [`Shared::showings`] by then.
+    showings: u64,
+    at: Option<Instant>,
+}
+
+impl Window {
+    /// Whether to hand it the counts now, at most once a second. A showing that comes too soon counts later.
+    fn due(&mut self, version: u64, showings: u64) -> bool {
+        if self.version == Some(version) {
+            self.showings = showings; // it has the latest
+            return false;
+        }
+        let due = self.showings != showings && self.at.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY);
+        if due {
+            *self = Self { version: Some(version), showings, at: Some(Instant::now()) };
+        }
+        due
     }
 }
 
@@ -1239,6 +1258,19 @@ mod tests {
         assert!(store.load_words().unwrap().words.is_empty());
         stop(commands, thread);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_window_gets_new_counts_when_its_due_them_and_misses_no_showing() {
+        let mut w = Window::default();
+        assert!(!w.due(0, 0), "not opened yet");
+        assert!(w.due(0, 1) && !w.due(0, 2), "nothing new");
+        w.at = Some(Instant::now() - PUBLISH_EVERY);
+        assert!(!w.due(1, 2), "typed since, but the window isn't due it");
+        assert!(w.due(1, 3));
+        assert!(!w.due(2, 4), "too soon");
+        w.at = Some(Instant::now() - PUBLISH_EVERY);
+        assert!(w.due(2, 4), "and that showing still counts");
     }
 
     #[test]

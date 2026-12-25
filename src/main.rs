@@ -19,6 +19,7 @@
 mod account;
 mod backup;
 mod connect;
+mod covered;
 mod exclude;
 mod heatmap;
 mod history;
@@ -464,7 +465,10 @@ fn main() {
         if rune::session_ending() {
             s.save_everything();
         }
-    });
+    })
+    // While another app has the focus, nearly all there is to draw is keys fading out. Pointing at something,
+    // clicking or scrolling here brings the display's own rate back, as does the focus.
+    .unfocused_fps(30.0);
     // Restart to update saved where the window was; open the new version there.
     if let Some(placement) = store.take_window() {
         app = app.window_placement(placement);
