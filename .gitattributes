@@ -1,0 +1,3 @@
+# Check every text file out with LF, as it's stored and as `vp fmt` expects. Without this, Git for Windows
+# writes CRLF, so `npm run check` fails on files nobody touched and scripted edits miss multi-line matches.
+* text=auto eol=lf
