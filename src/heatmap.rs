@@ -53,6 +53,12 @@ impl Monitor {
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
     }
+
+    /// How far outside it `(x, y)` is, squared.
+    fn distance(&self, x: i32, y: i32) -> i64 {
+        let outside = |at: i32, start: i32, size: i32| (at - at.clamp(start, start + size.max(1) - 1)) as i64;
+        outside(x, self.x, self.w).pow(2) + outside(y, self.y, self.h).pow(2)
+    }
 }
 
 /// One of the two heatmaps: where buttons were pressed, or where the pointer rested.
@@ -190,6 +196,11 @@ impl Heatmap {
         std::mem::take(&mut self.unsaved)
     }
 
+    /// The save after [`Self::take_unsaved`] failed: there's still something to save.
+    pub fn still_unsaved(&mut self) {
+        self.unsaved = true;
+    }
+
     pub fn is_stale(&self) -> bool {
         self.stale
     }
@@ -216,7 +227,11 @@ impl Heatmap {
         let (x, y) = match event {
             Event::Click { x, y } | Event::Dwell { x, y, .. } => (x, y),
         };
-        let Some(monitor) = self.monitors.iter().find(|m| m.contains(x, y)) else { return };
+        // A pointer pushed against the edge of the desktop is reported just past it while it
+        // moves, so a rest counts on the nearest display. Clicks are always reported on one.
+        let on = self.monitors.iter().find(|m| m.contains(x, y));
+        let nearest = || self.monitors.iter().min_by_key(|m| m.distance(x, y));
+        let Some(monitor) = on.or_else(|| nearest().filter(|_| matches!(event, Event::Dwell { .. }))) else { return };
         let Some(grid) = self.saved.displays.get_mut(&monitor.key()) else { return };
         let cell = grid.cell(monitor, x, y);
         match event {
@@ -477,6 +492,8 @@ mod tests {
         heat.record(Event::Click { x: -5, y: 10 }); // off every display: dropped
         heat.record(Event::Dwell { x: 1925, y: 5, ms: 900_000 }); // cells are 8 px wide here
 
+        heat.record(Event::Dwell { x: 3206, y: 1030, ms: 40 }); // pushed past the bottom right corner
+
         let a = &heat.saved().displays["A@1920x1080"];
         assert_eq!((a.cols, a.rows), (160, 90));
         assert_eq!(a.clicks[0], 1);
@@ -485,6 +502,7 @@ mod tests {
         assert_eq!(b.rows, 128);
         assert_eq!(b.clicks[0], 1);
         assert_eq!(b.dwell_ms[0], LINGER_CAP_MS as u64, "long rests are capped");
+        assert_eq!(b.dwell_ms[b.dwell_ms.len() - 1], 40);
         assert!(heat.take_unsaved());
         assert!(!heat.take_unsaved());
     }

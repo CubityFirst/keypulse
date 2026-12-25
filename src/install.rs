@@ -9,7 +9,7 @@
 //! Choosing "Keep portable" is remembered (`keep-portable` in the data folder); Settings can still
 //! install later.
 
-#![allow(unsafe_code)] // `MessageBoxW` for the uninstall question; see `ask_to_delete_data`.
+#![allow(unsafe_code)] // `MessageBoxW`, for what's said without a window; see `message_box`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,7 +58,6 @@ impl Default for Prompt {
 static HANDOVER: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
 /// What Rune registers: the Start menu shortcut, the Settings › Apps entry and the AppUserModelID.
-#[cfg(windows)]
 pub fn product() -> rune_update::win_install::ProductSpec {
     rune_update::win_install::ProductSpec::new("keypulse", APP_ID, "keypulse.exe", env!("CARGO_PKG_VERSION"))
         .with_scheme("") // No URL scheme: sign-in uses a loopback redirect.
@@ -70,13 +69,17 @@ pub fn product() -> rune_update::win_install::ProductSpec {
 ///
 /// `--uninstall` first tells a running copy to save its counts and quit (closing its window only
 /// hides it in the tray, so Rune would otherwise end it after a grace period), removes the Start
-/// with Windows entry, and, unless `--quiet`, asks whether to delete the data too.
-#[cfg(windows)]
+/// with Windows entry, and, unless `--quiet`, asks whether to delete the data too. Before any of that it
+/// checks that there's something to uninstall ([`can_uninstall`]).
 pub fn run_if_asked() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--uninstall") {
         let has = |flag: &str| args.iter().any(|a| a == flag);
         rune::set_app_id(APP_ID);
+        if let Err(why) = can_uninstall(&args) {
+            if has("--quiet") { eprintln!("keypulse: {why}") } else { alert(&why) }
+            std::process::exit(1);
+        }
         quit_event::signal();
         if let Err(err) = rune::set_login_item(false) {
             eprintln!("keypulse: couldn't remove the startup entry: {err}");
@@ -102,22 +105,38 @@ pub fn run_if_asked() {
     rune_update::win_install::run_if_asked_with_product(|| Some(product()), || Store::open(false).dir().map(Path::to_path_buf));
 }
 
-#[cfg(not(windows))]
-pub fn run_if_asked() {}
+/// Whether `--uninstall` with these arguments would work, or why not. Rune refuses the same things, but
+/// only after the token and the hidden words are gone, and without saying so; and it would take data
+/// kept in the install folder along with it, whatever the answer about deleting that.
+fn can_uninstall(args: &[std::ffi::OsString]) -> Result<(), String> {
+    use rune_update::win_install::{RECEIPT, installed_root};
+    let asked = args.iter().position(|a| a == "--root").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    let here = || std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).filter(|dir| dir.join(RECEIPT).exists());
+    let data = Store::open(false).dir().map(Path::to_path_buf).unwrap_or_default();
+    match asked.or_else(|| installed_root(&product())).or_else(here) {
+        None => Err(format!("keypulse isn't installed, so there's nothing to uninstall. To remove it, quit it and delete keypulse.exe. Your counts and settings are in {}.", data.display())),
+        Some(root) if is_inside(&data, &root) == Some(true) => {
+            Err(format!("Your counts and settings are in {}, inside the folder keypulse is installed in, so uninstalling would delete them. Move that folder somewhere else first, then uninstall again.", data.display()))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Whether the folder `dir` is `root` or somewhere in it, by where both really are on disk. `None` when
+/// either can't be found.
+pub fn is_inside(dir: &Path, root: &Path) -> Option<bool> {
+    let (dir, root) = (std::fs::canonicalize(dir).ok()?, std::fs::canonicalize(root).ok()?);
+    Some(dir.ancestors().any(|dir| rune_update::win_install::same_path(dir, &root)))
+}
 
 /// Quits this copy when an uninstall asks it to (`run_if_asked`), so it saves first.
-#[cfg(windows)]
 pub fn quit_when_uninstalled(app: rune::AppHandle<crate::State>) {
     quit_event::wait_then(move || app.quit());
 }
 
-#[cfg(not(windows))]
-pub fn quit_when_uninstalled(_: rune::AppHandle<crate::State>) {}
-
 /// A named event for the user's session (`Local\app.keypulse.quit`): a running copy waits on it,
 /// and the uninstaller sets it. (Handing `--uninstall` to the running copy through
 /// `single_instance` doesn't do: Rune starts a launch that reaches a quitting app again.)
-#[cfg(windows)]
 mod quit_event {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
@@ -166,18 +185,12 @@ pub fn launched_in_background() -> bool {
 }
 
 /// Whether this process runs from the registered install folder.
-#[cfg(windows)]
 pub fn is_installed_copy() -> bool {
     let Some(root) = rune_update::win_install::installed_root(&product()) else { return false };
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| rune_update::win_install::same_path(dir, &root)))
         .unwrap_or(false)
-}
-
-#[cfg(not(windows))]
-pub fn is_installed_copy() -> bool {
-    true // Nothing to install elsewhere.
 }
 
 /// Whether to offer installing when the window opens: a release build, not already the installed
@@ -196,7 +209,6 @@ pub fn keep_portable() {
 
 /// Copies this exe into the install folder and registers it. On success the caller quits; `main`
 /// then starts the installed copy (`hand_over`).
-#[cfg(windows)]
 pub fn install(prompt: &Prompt) -> Result<(), String> {
     use rune_update::win_install as wi;
     let spec = product();
@@ -246,7 +258,6 @@ pub fn install(prompt: &Prompt) -> Result<(), String> {
 
 /// Clears the read-only attribute, if the file exists. `fs::copy` carries it over from the exe
 /// being installed, and Windows won't replace or delete a read-only file.
-#[cfg(windows)]
 fn make_writable(path: &Path) -> std::io::Result<()> {
     let mut perms = match std::fs::metadata(path) {
         Ok(meta) => meta.permissions(),
@@ -259,11 +270,6 @@ fn make_writable(path: &Path) -> std::io::Result<()> {
         std::fs::set_permissions(path, perms)?;
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn install(_: &Prompt) -> Result<(), String> {
-    Err("Installing is only needed on Windows.".into())
 }
 
 /// After `install` and quitting: starts the installed copy. Call once this process has saved its
@@ -306,23 +312,47 @@ pub fn set_start_with_windows(on: bool) -> Result<LoginItemStatus, String> {
 }
 
 /// Asks, from the uninstaller, whether to delete the counts and settings too. No keeps them.
-#[cfg(windows)]
 fn ask_to_delete_data() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO};
     let dir = Store::open(false).dir().map(|d| d.display().to_string()).unwrap_or_default();
     let text = format!(
         "Also delete your keypulse data?\n\nThis removes your counts, heatmaps, hidden words and settings ({dir}) and signs this computer out. \
          Counts already uploaded stay on keypulse.cubityfir.st.\n\nChoose No to keep them in case you install keypulse again."
     );
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (text, title) = (wide(&text), wide("Uninstall keypulse"));
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call; no owner window.
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES }
+    message_box("Uninstall keypulse", &text, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
 }
 
-#[cfg(all(test, windows))]
+/// Says why keypulse is stopping, when it has no window to say it in.
+pub fn alert(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK};
+    eprintln!("keypulse: {text}");
+    message_box("keypulse", text, MB_OK | MB_ICONWARNING);
+}
+
+fn message_box(title: &str, text: &str, style: u32) -> i32 {
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide(title));
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call; no owner window.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_in_the_install_folder_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("keypulse-inside-test-{}", std::process::id()));
+        let (root, beside) = (dir.join("keypulse"), dir.join("keypulse-data"));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(&beside).unwrap();
+        assert_eq!(is_inside(&root.join("data"), &root), Some(true));
+        assert_eq!(is_inside(&dir.join("KEYPULSE"), &root), Some(true), "the folder itself");
+        assert_eq!(is_inside(&beside, &root), Some(false));
+        assert_eq!(is_inside(&dir.join("missing"), &root), None);
+        assert!(can_uninstall(&["--uninstall".into(), "--root".into(), beside.into()]).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn replaces_a_read_only_install() {

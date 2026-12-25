@@ -11,10 +11,11 @@
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows_sys::Win32::UI::Input::Ime::{IME_CMODE_NATIVE, ImmGetDefaultIMEWnd};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyboardLayout, ToUnicodeEx};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_IME_CONTROL,
 };
 
 use super::{Stroke, TextEvent};
@@ -41,6 +42,10 @@ const VK_PROCESSKEY: u16 = 0xE5;
 const ES_PASSWORD: i32 = 0x20;
 /// `ToUnicodeEx` flag: don't change the keyboard state (Windows 10 1607 and later).
 const NO_STATE_CHANGE: u32 = 0x4;
+/// Questions for an IME's window (`WM_IME_CONTROL`), and how long to wait for each answer.
+const IMC_GETCONVERSIONMODE: usize = 0x1;
+const IMC_GETOPENSTATUS: usize = 0x5;
+const IME_WAIT_MS: u32 = 50;
 
 fn down(vk: u16) -> bool {
     // SAFETY: GetAsyncKeyState takes any virtual-key code and only reads input state.
@@ -149,7 +154,7 @@ pub fn classify(s: &Stroke, chars: Option<String>) -> Option<Edit> {
     match s.vk {
         // Modifiers and lock keys on their own type nothing.
         0x10..=0x12 | 0xA0..=0xA5 | VK_LWIN | VK_RWIN | 0x5D | VK_CAPITAL | 0x90 | 0x91 => return None,
-        // An IME is composing; its result isn't visible from here.
+        // An IME took it ([`interpret`] finds the ones the hook reports as plain keys).
         VK_PROCESSKEY => return None,
         VK_BACK if s.ctrl && !s.alt => return Some(Edit::WordBack),
         VK_BACK => return Some(Edit::Back),
@@ -169,8 +174,41 @@ pub fn classify(s: &Stroke, chars: Option<String>) -> Option<Edit> {
     }
 }
 
+/// Reads a key press as an edit. What an IME turns into Chinese, Japanese or Korean isn't text we
+/// can follow: the hook sees the keys of its reading (`nihao`), not what it types.
 pub fn interpret(s: &Stroke) -> Option<Edit> {
-    classify(s, chars(s))
+    match classify(s, chars(s)) {
+        Some(Edit::Text(_) | Edit::Back | Edit::WordBack) if uses_ime(s.layout) && is_composing(ime_mode(s.focus)) => Some(Edit::Break),
+        edit => edit,
+    }
+}
+
+/// Whether a keyboard layout's language (its low 10 bits) is Chinese, Japanese or Korean.
+fn uses_ime(layout: usize) -> bool {
+    matches!(layout & 0x3FF, 0x04 | 0x11 | 0x12)
+}
+
+/// Whether an IME answering this ([`ime_mode`]) turns keys into its own script. If it doesn't
+/// answer, assume so.
+fn is_composing(mode: Option<(bool, u32)>) -> bool {
+    mode.is_none_or(|(open, conversion)| open && conversion & IME_CMODE_NATIVE != 0)
+}
+
+/// Whether the IME of the window `focus` is on, and its conversion mode, if it says. Waits for the
+/// app being typed in, so never call it from the hook.
+fn ime_mode(focus: usize) -> Option<(bool, u32)> {
+    // SAFETY: a stale or null handle yields a null IME window.
+    let ime = unsafe { ImmGetDefaultIMEWnd(focus as HWND) };
+    let ask = |question: usize| {
+        let mut answer = 0usize;
+        // SAFETY: `answer` outlives the call, which gives up after IME_WAIT_MS.
+        let answered = unsafe { SendMessageTimeoutW(ime, WM_IME_CONTROL, question, 0, SMTO_ABORTIFHUNG, IME_WAIT_MS, &mut answer) };
+        (answered != 0).then_some(answer)
+    };
+    if ime.is_null() {
+        return None;
+    }
+    Some((ask(IMC_GETOPENSTATUS)? != 0, ask(IMC_GETCONVERSIONMODE)? as u32))
 }
 
 /// The executable name of process `pid`, lower case (`notepad.exe`).
@@ -239,6 +277,21 @@ mod tests {
         let altgr = Stroke { ctrl: true, alt: true, ..stroke(0x45) };
         assert_eq!(classify(&altgr, Some("€".into())), Some(Edit::Text("€".into())));
         assert_eq!(classify(&altgr, None), Some(Edit::Break));
+    }
+
+    #[test]
+    fn keys_an_ime_turns_into_its_own_script_arent_text() {
+        let [us, uk, german] = [0x0409_0409, 0x0809_0809, 0x0407_0407];
+        let [chinese, taiwanese, japanese, korean] = [0x0804_0804, 0x0404_0404, 0x0411_0411, 0x0412_0412];
+        assert!([us, uk, german].iter().all(|&layout| !uses_ime(layout)));
+        assert!([chinese, taiwanese, japanese, korean].iter().all(|&layout| uses_ime(layout)));
+        assert!(is_composing(Some((true, 0x401))), "pinyin");
+        assert!(!is_composing(Some((true, 0))), "switched to English with Shift");
+        assert!(!is_composing(Some((false, 0x9))), "off");
+        assert!(is_composing(None), "no answer");
+        // Nothing has the focus, so nothing answers.
+        assert_eq!(interpret(&Stroke { layout: japanese, focus: 0, ..stroke(VK_BACK) }), Some(Edit::Break));
+        assert_eq!(interpret(&Stroke { layout: us, focus: 0, ..stroke(VK_BACK) }), Some(Edit::Back));
     }
 
     #[test]

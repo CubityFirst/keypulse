@@ -59,10 +59,6 @@ impl Counters {
         self.distance_px.fetch_add(px, Relaxed);
     }
 
-    pub fn keys_total(&self) -> u64 {
-        self.keys_total.load(Relaxed)
-    }
-
     /// A cheap fingerprint that changes whenever anything is counted.
     pub fn activity(&self) -> u64 {
         let buttons: u64 = self.buttons.iter().map(|b| b.load(Relaxed)).sum();

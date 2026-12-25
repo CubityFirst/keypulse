@@ -2,7 +2,8 @@
 //!
 //! The hooks run on a dedicated thread with its own message loop. Windows silently removes a
 //! low-level hook whose callback is slow, so the callbacks only bump atomics and return.
-//! Injected events (from automation tools, remote-control software, `SendInput`) are ignored.
+//! Injected events (from automation tools, remote-control software, `SendInput`) are ignored, and so
+//! are the extra presses Windows makes up around AltGr and Shift+numpad.
 //! With Advanced Tracking on, key presses are also captured for [`super::text_windows`].
 //! With app tracking on, a counted press also reads the foreground window handle (a cheap
 //! user32 call) and notes it with the key; resolving it to an app name happens later on the
@@ -20,14 +21,16 @@ use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, 
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EnumChildWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_DESKTOPSWITCH, EnumChildWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WINEVENT_OUTOFCONTEXT,
 };
 
 use super::Input;
@@ -40,6 +43,15 @@ static INPUT: OnceLock<Input> = OnceLock::new();
 const XBUTTON1: u16 = 1;
 /// `MONITORINFOF_PRIMARY`.
 const PRIMARY: u32 = 1;
+
+/// Set in the scan codes of key events Windows makes up: the left Ctrl before AltGr (0x21D), and
+/// Shift let go and pressed again around a numpad key (0x22A, 0x236). They aren't flagged as injected.
+const MADE_UP: u32 = 0x200;
+
+/// Whether a person pressed or released the key.
+fn is_typed(info: &KBDLLHOOKSTRUCT) -> bool {
+    info.flags & LLKHF_INJECTED == 0 && info.scanCode & MADE_UP == 0
+}
 
 pub fn start(input: Input) -> Result<(), String> {
     INPUT.set(input).map_err(|_| "Input capture already started.".to_owned())?;
@@ -65,11 +77,16 @@ pub fn start(input: Input) -> Result<(), String> {
                     let _ = ready_tx.send(Err(format!("Couldn't install input hooks (error {code}).")));
                     return;
                 }
+                // Called on this thread, by the message loop below.
+                let desktop = SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, null_mut(), Some(desktop_switched), 0, 0, WINEVENT_OUTOFCONTEXT);
                 let _ = ready_tx.send(Ok(()));
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if !desktop.is_null() {
+                    UnhookWinEvent(desktop);
                 }
                 UnhookWindowsHookEx(keyboard);
                 UnhookWindowsHookEx(mouse);
@@ -79,13 +96,20 @@ pub fn start(input: Input) -> Result<(), String> {
     ready_rx.recv().map_err(|_| "The input thread exited during startup.".to_owned())?
 }
 
+/// Windows switched to or from the lock screen or a UAC prompt, where the hooks see nothing.
+unsafe extern "system" fn desktop_switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(input) = INPUT.get() {
+        input.forget_held();
+    }
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32
         && let Some(input) = INPUT.get()
     {
         // SAFETY: for HC_ACTION, `lparam` points to a KBDLLHOOKSTRUCT owned by the system.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if info.flags & LLKHF_INJECTED == 0 {
+        if is_typed(info) {
             let extended = info.flags & LLKHF_EXTENDED != 0;
             let (scan, vk) = (info.scanCode as u16, info.vkCode as u16);
             match wparam as u32 {
@@ -152,6 +176,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// Store (UWP) apps run inside a frame owned by this process; the app is a child window.
 const FRAME_HOST: &str = "applicationframehost.exe";
 
+/// The executable name (lower case, e.g. `code.exe`) of the app that owns `window`, a window
+/// handle from [`Input::typed_in`]. Store apps report the app itself, not their frame host.
 pub fn window_app(window: usize) -> Option<String> {
     let hwnd = window as HWND;
     let pid = window_pid(hwnd)?;
@@ -164,7 +190,7 @@ pub fn window_app(window: usize) -> Option<String> {
     Some(name)
 }
 
-/// The app typed in, given the foreground process and the focused control. A Store app's foreground
+/// The app a [`super::Stroke`] was typed in, from its foreground process and focused control. A Store app's foreground
 /// process is its frame's, so its name comes from the control, or the window that's in.
 pub fn typed_app(pid: u32, focus: usize) -> Option<String> {
     let name = process_name(pid)?;
@@ -247,6 +273,16 @@ pub fn monitors() -> Vec<Monitor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presses_windows_makes_up_arent_typed() {
+        let event = |scan, flags| KBDLLHOOKSTRUCT { vkCode: 0xA2, scanCode: scan, flags, time: 0, dwExtraInfo: 0 };
+        assert!(is_typed(&event(0x1D, 0)) && is_typed(&event(0x38, LLKHF_EXTENDED)), "left Ctrl, and AltGr itself");
+        assert!(!is_typed(&event(0x1D, LLKHF_INJECTED)));
+        for made_up in [0x21D, 0x22A, 0x236] {
+            assert!(!is_typed(&event(made_up, 0)));
+        }
+    }
 
     #[test]
     fn names_this_process_and_ignores_dead_windows() {
