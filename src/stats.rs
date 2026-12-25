@@ -2,7 +2,7 @@
 //! they drain into.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use rune::Live;
@@ -12,7 +12,7 @@ use crate::exclude::ExcludedApps;
 use crate::keyboard::{GLOW_COUNT, KEYS, MouseButton, OTHER};
 use crate::shortcuts::Pressed;
 
-/// Counts since the last batch was sealed. Every field is a relaxed atomic: the hook thread is
+/// Counts since the last batch was sealed. Every field is an atomic: the hook thread is
 /// the only writer, and a reader that races it at most moves one event into the next batch.
 pub struct Counters {
     keys: Box<[AtomicU64]>,
@@ -44,7 +44,8 @@ impl Counters {
             Some(i) => self.keys[i].fetch_add(1, Relaxed),
             None => self.other_keys.fetch_add(1, Relaxed),
         };
-        self.keys_total.fetch_add(1, Relaxed);
+        // After the key's own count, so whoever sees this in `activity` finds that one too.
+        self.keys_total.fetch_add(1, Release);
     }
 
     pub fn button(&self, button: MouseButton) {
@@ -59,10 +60,12 @@ impl Counters {
         self.distance_px.fetch_add(px, Relaxed);
     }
 
-    /// A cheap fingerprint that changes whenever anything is counted.
+    /// A cheap fingerprint that changes whenever anything is counted: the counters only grow, so
+    /// their sum can't come back to what it was until [`Self::drain`] zeroes them. Take it before
+    /// reading them, and what's counted in between changes the next one.
     pub fn activity(&self) -> u64 {
         let buttons: u64 = self.buttons.iter().map(|b| b.load(Relaxed)).sum();
-        self.keys_total.load(Relaxed)
+        self.keys_total.load(Acquire)
             .wrapping_add(buttons)
             .wrapping_add(self.wheel.load(Relaxed))
             .wrapping_add(self.hwheel.load(Relaxed))
