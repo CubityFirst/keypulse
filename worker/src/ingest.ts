@@ -73,6 +73,7 @@ function parseApps(raw: unknown): Record<string, number> {
 	return apps;
 }
 
+/** The app sets a refused batch aside for good, so a blank name or a wrong clock is corrected instead. */
 export function parseBatch(raw: unknown, now = Date.now()): Batch {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw))
 		throw new Invalid("body must be a JSON object");
@@ -81,20 +82,18 @@ export function parseBatch(raw: unknown, now = Date.now()): Batch {
 	if (typeof b.id !== "string" || !UUID.test(b.id)) throw new Invalid("id must be a UUID");
 	if (typeof b.device_id !== "string" || !UUID.test(b.device_id))
 		throw new Invalid("device_id must be a UUID");
-	const device_name = shortString(b.device_name, "device_name", 128);
+	if (typeof b.device_name !== "string") throw new Invalid("device_name must be a string");
+	const device_name = b.device_name.trim().slice(0, 128) || "keypulse device";
 	const app_version = shortString(b.app_version, "app_version", 32);
 	if (typeof b.reason !== "string" || !REASONS.has(b.reason))
 		throw new Invalid("reason must be threshold, interval or manual");
 
-	const started_at = b.started_at;
-	const ended_at = b.ended_at;
-	if (!Number.isSafeInteger(started_at) || !Number.isSafeInteger(ended_at))
+	if (!Number.isSafeInteger(b.started_at) || !Number.isSafeInteger(b.ended_at))
 		throw new Invalid("started_at and ended_at must be integer milliseconds");
-	if ((started_at as number) > (ended_at as number))
-		throw new Invalid("started_at is after ended_at");
-	if ((ended_at as number) > now + 24 * 3600_000) throw new Invalid("ended_at is in the future");
-	if ((started_at as number) < Date.UTC(2020, 0, 1))
-		throw new Invalid("started_at is too far in the past");
+	const ended = b.ended_at as number;
+	const ended_at = ended > now + 24 * 3600_000 ? now : ended;
+	const started_at = Math.min(b.started_at as number, ended_at);
+	if (started_at < Date.UTC(2020, 0, 1)) throw new Invalid("started_at is too far in the past");
 
 	if (!isCount(b.keys_total)) throw new Invalid("keys_total must be a non-negative integer");
 
@@ -124,8 +123,8 @@ export function parseBatch(raw: unknown, now = Date.now()): Batch {
 		device_id: b.device_id.toLowerCase(),
 		device_name,
 		app_version,
-		started_at: started_at as number,
-		ended_at: ended_at as number,
+		started_at,
+		ended_at,
 		reason: b.reason,
 		keys_total: b.keys_total,
 		keys,

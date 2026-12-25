@@ -37,6 +37,8 @@ The body is one batch:
 
 `KeyboardEvent.code` values that aren't on a full-size ANSI or ISO keyboard are folded into `"Other"`.
 Daily totals are bucketed by the UTC day the batch ended.
+A blank `device_name` becomes `keypulse device`. An `ended_at` over a day ahead becomes the time received, and a
+`started_at` after `ended_at` becomes `ended_at`: refusing those would lose the counts, since apps don't retry a 400.
 
 ## Per-app counts
 
@@ -107,7 +109,7 @@ Expired codes are removed by the hourly cron. Codes are also deleted along with 
 Off by default. On `/account`, a user picks a handle and one of three levels:
 
 - `private`: the page is a 404.
-- `counts`: the page shows live all-time totals (as of the last ingest, including today), rounded (`compact()`).
+- `counts`: the page shows live all-time totals (as of the last ingest, including today), always rounded (`rounded()`).
 - `heatmap`: counts, plus a keyboard heatmap with shading only.
 
 Rules:

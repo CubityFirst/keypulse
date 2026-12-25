@@ -9,31 +9,40 @@ name: Release
 # KEYPULSE_UPDATE_SIGNING_KEY repository secret and uploaded last, once the zip it points at is
 # there. A signed release is never re-signed: a rebuilt zip has a different hash under the same
 # sequence, which installed copies refuse, so fix a release by publishing a new version.
+#
+# The tests, the build and the signing tool each get a runner and run side by side. Nothing reaches the
+# release until all of them, and the checks on the tag, have passed.
 on:
   release:
     types: [published]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# One run per release at a time, so two can't both find it unsigned and both upload.
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name }}
+  # The updater offers a release only when it's newer than the version keypulse was built as.
+  SIGN: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    # One run per release at a time, so two can't both find it unsigned and both upload.
-    concurrency:
-      group: release-${{ github.event.release.tag_name || github.run_id }}
-      cancel-in-progress: false
-    env:
-      CARGO_TERM_COLOR: always
-      TAG: ${{ github.event.release.tag_name }}
-      # The updater offers a release only when it's newer than the version keypulse was built as.
-      SIGN: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
+  check:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       # GitHub makes a release "latest" as soon as it's published, but its latest.json is uploaded
       # last, so until then installed copies checking for updates get a 404 (and keep getting it if
-      # the build fails). Points "latest" back at the newest release that has one; "Mark as latest"
-      # moves it here once this one is signed. Unticking "Set as the latest release" when publishing
+      # the build fails). Points "latest" back at the newest release that has one; the
+      # `latest` job moves it here once this one is signed. Unticking "Set as the latest release" when publishing
       # closes the gap before this step runs too.
       - name: Keep "latest" on a signed release for now
         if: env.SIGN == 'true'
@@ -62,7 +71,9 @@ jobs:
           }
           Write-Host "No earlier release has a latest.json; leaving $env:TAG as latest."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       # rustup reads rust-toolchain.toml (Rune needs its pinned version) and installs it.
       - name: Install toolchain
@@ -71,7 +82,6 @@ jobs:
       # The updater compares the version built in (Cargo.toml) with the one in `latest.json` (the
       # tag): if they differ, installed copies would update again and again, or never.
       - name: Check the tag matches Cargo.toml
-        if: github.event_name == 'release'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,14 +101,59 @@ jobs:
           $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
           if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
           if ($assets -contains 'latest.json') {
-            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
+            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one. If it only needs marking as latest: gh release edit $env:TAG --latest"
             exit 1
           }
 
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # aws-lc-sys (HTTPS) records where its source is by its short name, like AWS-LC~2.0. Windows
+      # numbers those in the order folders appear, so a restored cache got another number, and cargo
+      # compiled the library and everything that uses it again. Without short names the path is stable.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
+
+      # Filled by warm-cache.yml on main. Never saved here: a cache saved from a release belongs to its
+      # tag, where no other release can read it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
 
       - name: Test
         run: cargo test --locked
+
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      exe: ${{ steps.package.outputs.exe }}
+      zip: ${{ steps.package.outputs.zip }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # See the test job.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
 
       - name: Build
         run: cargo build --release --locked
@@ -116,10 +171,31 @@ jobs:
           "exe=$exe" >> $env:GITHUB_OUTPUT
           "zip=$zip" >> $env:GITHUB_OUTPUT
 
-      # Rune's signing tool, from the same revision as the app's rune-update. Built in a step of its
-      # own, so no build script sees the signing key.
+      # For the publish job on a release; on a manual run, this is the build you download.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.exe }}
+          path: |
+            ${{ steps.package.outputs.exe }}
+            ${{ github.event_name == 'release' && steps.package.outputs.zip || '' }}
+          compression-level: 1
+          if-no-files-found: error
+
+  # Rune's signing tool, from the same revision as the app's rune-update. Built in a job of its own,
+  # so no build script sees the signing key.
+  signer:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
       - name: Build the signing tool
-        if: env.SIGN == 'true'
         shell: pwsh
         run: |
           $rev = [regex]::Match((Get-Content Cargo.toml -Raw), 'rune-update = \{[^}]*rev = "([0-9a-f]{40})"').Groups[1].Value
@@ -127,12 +203,59 @@ jobs:
           cargo install --locked --git https://github.com/anomalyco/rune --rev $rev rune-update --no-default-features --features manifest-sign --bin rune-update-sign --root signer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rune-update-sign
+          path: signer/bin/rune-update-sign
+          if-no-files-found: error
+
+  publish:
+    needs: [check, test, build, signer]
+    # A pre-release has no signer job. Anything else that's skipped, failed or cancelled stops here.
+    if: >-
+      !cancelled() && github.event_name == 'release' &&
+      needs.check.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' &&
+      (needs.signer.result == 'success' || (needs.signer.result == 'skipped' && github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The check job looked too, but a job can be re-run on its own.
+      - name: Refuse to replace a signed release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
+          if ($assets -contains 'latest.json') {
+            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one. If it only needs marking as latest: gh release edit $env:TAG --latest"
+            exit 1
+          }
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.exe }}
+
+      - uses: actions/download-artifact@v8
+        if: env.SIGN == 'true'
+        with:
+          name: rune-update-sign
+
+      # Artifacts don't keep the executable bit.
+      - name: Make the signing tool executable
+        if: env.SIGN == 'true'
+        run: chmod +x rune-update-sign
+
       - name: Sign latest.json
         if: env.SIGN == 'true'
         shell: pwsh
         env:
           KEYPULSE_UPDATE_SIGNING_KEY: ${{ secrets.KEYPULSE_UPDATE_SIGNING_KEY }}
-          ZIP: ${{ steps.package.outputs.zip }}
+          ZIP: ${{ needs.build.outputs.zip }}
         run: |
           if (-not $env:KEYPULSE_UPDATE_SIGNING_KEY) {
             Write-Error "The KEYPULSE_UPDATE_SIGNING_KEY secret isn't set, so installed copies can't update to this release."
@@ -144,32 +267,43 @@ jobs:
           $parts = $version.Split('.') | ForEach-Object { [int64]$_ }
           $sequence = $parts[0] * 1000000 + $parts[1] * 1000 + $parts[2]
           $url = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$env:ZIP"
-          ./signer/bin/rune-update-sign manifest --app keypulse --artifact desktop --channel stable `
+          ./rune-update-sign manifest --app keypulse --artifact desktop --channel stable `
             --version $version --sequence $sequence --target "windows-x64=$env:ZIP@$url" `
             --key-env KEYPULSE_UPDATE_SIGNING_KEY --out latest.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Attach to release
-        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" "${{ steps.package.outputs.exe }}" "${{ steps.package.outputs.zip }}" --clobber
+        run: gh release upload "$TAG" "${{ needs.build.outputs.exe }}" "${{ needs.build.outputs.zip }}" --clobber
 
       - name: Attach latest.json
         if: env.SIGN == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" latest.json
+        run: gh release upload "$TAG" latest.json
 
+  # A job of its own, so "Re-run failed jobs" can repeat it: publishing refuses a signed release.
+  latest:
+    needs: publish
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: Mark as latest
-        if: env.SIGN == 'true'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$env:TAG" --latest
-
-      - name: Keep as artifact
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.package.outputs.exe }}
-          path: ${{ steps.package.outputs.exe }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't find the latest release."; exit 1 }
+          # When this one is a fix for an older version, or a newer one was signed first.
+          if ($latest -match '^v\d+\.\d+\.\d+$' -and [version]$latest.Substring(1) -gt [version]$env:TAG.Substring(1)) {
+            Write-Host "$latest is newer; leaving it as latest."
+            exit 0
+          }
+          gh release edit $env:TAG --latest
+          exit $LASTEXITCODE

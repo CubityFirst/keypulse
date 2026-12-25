@@ -1,12 +1,12 @@
 //! Settings and saved counts on disk, and the ingest token in the OS credential store.
 //!
-//! Files live in `%APPDATA%\keypulse` on Windows (`$XDG_CONFIG_HOME/keypulse` or
-//! `~/.config/keypulse` elsewhere); `KEYPULSE_DATA_DIR` overrides the location. Headless runs
-//! (`--snap`, tests) get a store with no directory and never touch disk.
+//! Files live in `%APPDATA%\keypulse`; `KEYPULSE_DATA_DIR` overrides the location. Headless runs (`--snap`, tests) get
+//! a store with no directory and never touch disk.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use std::collections::BTreeMap;
 
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::backup::{self, Contents};
 use crate::exclude::ExcludedApps;
 use crate::heatmap::HeatSaved;
-use crate::history::{self, DaysSaved};
+use crate::history::DaysSaved;
 use crate::keyboard::Layout;
 use crate::palette::{Palette, Scale};
 use crate::stats::{Batch, Tally};
@@ -31,18 +31,22 @@ const TOKEN_SERVICE: &str = "app.keypulse.upload-token";
 /// Credential-store service name for the words hidden from Advanced Tracking.
 const HIDDEN_SERVICE: &str = "app.keypulse.hidden-words";
 
-/// A backup of what the last restore replaced.
-const BEFORE_RESTORE: &str = "before-restore.keypulse-backup";
+/// A backup of what the last restore replaced. Each restore replaces it along with the rest.
+pub const BEFORE_RESTORE: &str = "before-restore.keypulse-backup";
 
-/// Held while [`BEFORE_RESTORE`] is written or edited: the sync and words threads both do.
+/// Held while [`BEFORE_RESTORE`] is replaced or edited: the sync and words threads both do.
 static BEFORE_RESTORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// While this file exists, the files staged by [`Store::replace_all`] are complete and must
 /// replace the ones they're named after.
 const RESTORE_READY: &str = "restore.ready";
 
-/// The files a restore replaces.
+/// The files holding settings and counts, which a restore replaces.
 const RESTORED: [&str; 5] = ["config.json", "state.json", "days.json", "heatmap.json", "words.json"];
+
+/// How often, and how far apart, to try a file another program has open.
+const READ_TRIES: u32 = 10;
+const READ_AGAIN: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,9 +83,7 @@ impl Default for Config {
         Self {
             endpoint: DEFAULT_ENDPOINT.into(),
             device_id: String::new(),
-            device_name: std::env::var("COMPUTERNAME")
-                .or_else(|_| std::env::var("HOSTNAME"))
-                .unwrap_or_else(|_| "this computer".into()),
+            device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "this computer".into()),
             push_every_keys: DEFAULT_PUSH_EVERY_KEYS,
             push_every_hours: DEFAULT_PUSH_EVERY_HOURS,
             advanced_tracking: false,
@@ -105,8 +107,12 @@ impl Config {
     /// Plain `http` is accepted only for local development servers.
     pub fn endpoint_url(&self) -> Option<&str> {
         let url = self.endpoint.trim();
-        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
-        (url.starts_with("https://") && url.len() > 8 || local.iter().any(|p| url.starts_with(p))).then_some(url)
+        // The host has to end there, or be followed by a port: `localhost.example.com` isn't local.
+        let ends = |rest: &str| rest.is_empty() || rest.starts_with(['/', '?', '#']);
+        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"].iter().filter_map(|p| url.strip_prefix(p)).any(|rest| {
+            ends(rest) || rest.strip_prefix(':').is_some_and(|port| ends(port.trim_start_matches(|c: char| c.is_ascii_digit())))
+        });
+        (url.starts_with("https://") && url.len() > 8 || local).then_some(url)
     }
 
     /// These settings after restoring a backup made with `from`. Anything not named here stays as
@@ -191,27 +197,33 @@ impl From<WindowSpot> for rune::WindowPlacement {
     }
 }
 
+/// Settings the environment overrides (`KEYPULSE_ENDPOINT` and `KEYPULSE_PUSH_EVERY_KEYS`, handy
+/// for dev). They apply while keypulse runs and are never saved.
+#[derive(Clone, Debug, Default)]
+struct Overrides {
+    endpoint: Option<String>,
+    push_every_keys: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Store {
     dir: Option<PathBuf>,
+    overrides: Overrides,
 }
 
 impl Store {
     pub fn open(headless: bool) -> Self {
+        let overrides = Overrides {
+            endpoint: std::env::var("KEYPULSE_ENDPOINT").ok(),
+            push_every_keys: std::env::var("KEYPULSE_PUSH_EVERY_KEYS").ok().and_then(|v| v.parse().ok()),
+        };
         if headless {
-            return Self { dir: None };
+            return Self { dir: None, overrides };
         }
-        let dir = std::env::var_os("KEYPULSE_DATA_DIR").map(PathBuf::from).or_else(|| {
-            let base = if cfg!(windows) {
-                std::env::var_os("APPDATA").map(PathBuf::from)
-            } else {
-                std::env::var_os("XDG_CONFIG_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
-            };
-            base.map(|b| b.join("keypulse"))
-        });
-        Self { dir }
+        let dir = std::env::var_os("KEYPULSE_DATA_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("APPDATA").map(|dir| Path::new(&dir).join("keypulse")));
+        Self { dir, overrides }
     }
 
     /// The data folder; `None` in headless runs.
@@ -221,36 +233,69 @@ impl Store {
 
     #[cfg(test)]
     pub fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self { dir: Some(dir), overrides: Overrides::default() }
     }
 
-    /// Loads settings, creating and saving a device id on first run. Environment variables
-    /// `KEYPULSE_ENDPOINT` and `KEYPULSE_PUSH_EVERY_KEYS` override the file (handy for dev).
+    /// Checks that whatever settings and counts there are can be read, waiting a moment for a
+    /// program that has one open. Call at startup before loading anything: a file that can't be
+    /// read would look like a first run, and be replaced by an empty one at the next save.
+    pub fn check_readable(&self) -> Result<(), String> {
+        let Some(dir) = &self.dir else { return Ok(()) };
+        for name in RESTORED {
+            read_file(&dir.join(name)).map_err(|err| format!("{}: {err}", dir.join(name).display()))?;
+        }
+        Ok(())
+    }
+
+    /// Loads settings, creating and saving a device id on first run, with the environment's
+    /// [`Overrides`] applied.
     pub fn load_config(&self) -> Config {
         let mut config: Config = self.read("config.json").unwrap_or_default();
+        if config.device_name.trim().is_empty() {
+            config.device_name = Config::default().device_name; // The server refuses a blank one.
+        }
         if config.device_id.is_empty() {
             config.device_id = uuid::Uuid::new_v4().to_string();
-            self.save_config(&config);
+            let _ = self.write("config.json", &config);
         }
-        if let Ok(endpoint) = std::env::var("KEYPULSE_ENDPOINT") {
-            config.endpoint = endpoint;
+        if let Some(endpoint) = &self.overrides.endpoint {
+            config.endpoint = endpoint.clone();
         }
-        if let Some(n) = std::env::var("KEYPULSE_PUSH_EVERY_KEYS").ok().and_then(|v| v.parse().ok()) {
+        if let Some(n) = self.overrides.push_every_keys {
             config.push_every_keys = n;
         }
         config
     }
 
-    pub fn save_config(&self, config: &Config) {
-        self.write("config.json", config);
+    pub fn save_config(&self, config: &Config) -> std::io::Result<()> {
+        self.write("config.json", &self.without_overrides(config))
+    }
+
+    /// `config` as it belongs in the file: a setting that still has the environment's value goes
+    /// back to the one in the file.
+    pub fn without_overrides(&self, config: &Config) -> Config {
+        let mut config = config.clone();
+        let endpoint = self.overrides.endpoint.as_ref() == Some(&config.endpoint);
+        let push_every_keys = self.overrides.push_every_keys == Some(config.push_every_keys);
+        if endpoint || push_every_keys {
+            let file: Config = self.read("config.json").unwrap_or_default();
+            if endpoint {
+                config.endpoint = file.endpoint;
+            }
+            if push_every_keys {
+                config.push_every_keys = file.push_every_keys;
+            }
+        }
+        config
     }
 
     pub fn load_saved(&self) -> Saved {
         self.read("state.json").unwrap_or_default()
     }
 
-    pub fn save_saved(&self, saved: &Saved) {
-        self.write_with("state.json", saved, false);
+    /// Whether it worked, like the other saves of counts here.
+    pub fn save_saved(&self, saved: &Saved) -> bool {
+        self.write_with("state.json", saved, false).is_ok()
     }
 
     /// The click and hover heatmaps. Kept apart from `state.json`, which they would dwarf,
@@ -259,9 +304,9 @@ impl Store {
         self.read("heatmap.json").unwrap_or_default()
     }
 
-    /// Written compact: a number per line made it nearly four times the size, every 30 seconds.
-    pub fn save_heat(&self, heat: &HeatSaved) {
-        self.write_with("heatmap.json", heat, false);
+    /// Written compact: a number per line made it nearly four times the size.
+    pub fn save_heat(&self, heat: &HeatSaved) -> bool {
+        self.write_with("heatmap.json", heat, false).is_ok()
     }
 
     /// Counts per day, for the keyboard heatmap's date ranges. Never uploaded. Written compact:
@@ -270,8 +315,8 @@ impl Store {
         self.read("days.json").unwrap_or_default()
     }
 
-    pub fn save_days(&self, days: &DaysSaved) {
-        self.write_with("days.json", days, false);
+    pub fn save_days(&self, days: &DaysSaved) -> bool {
+        self.write_with("days.json", days, false).is_ok()
     }
 
     /// Where the window was when Restart to update was pressed, so the new version opens there.
@@ -283,7 +328,7 @@ impl Store {
     }
 
     pub fn save_window(&self, placement: &rune::WindowPlacement) {
-        self.write("window.json", &WindowSpot::from(placement));
+        let _ = self.write("window.json", &WindowSpot::from(placement));
     }
 
     pub fn clear_window(&self) {
@@ -299,7 +344,7 @@ impl Store {
     /// Saves the account, or forgets it (and its picture) when `None`.
     pub fn save_account(&self, account: Option<&Account>) {
         match account {
-            Some(account) => self.write("account.json", account),
+            Some(account) => _ = self.write("account.json", account),
             None => {
                 if let Some(dir) = &self.dir {
                     // Leftovers of interrupted writes or unreadable files carry the account too.
@@ -337,8 +382,8 @@ impl Store {
     /// The upload token: `KEYPULSE_TOKEN` if set, else the OS credential store.
     /// Blocks (the store may prompt), so call it off the UI thread.
     pub fn read_token(&self) -> Option<String> {
-        if let Ok(token) = std::env::var("KEYPULSE_TOKEN") {
-            return Some(token).filter(|t| !t.is_empty());
+        if let Some(token) = std::env::var("KEYPULSE_TOKEN").ok().filter(|t| !t.is_empty()) {
+            return Some(token);
         }
         self.dir.as_ref()?;
         let credential = rune::credentials::Credentials::system().read(TOKEN_SERVICE).ok()??;
@@ -370,8 +415,18 @@ impl Store {
         self.read("words.json")
     }
 
-    pub fn save_words(&self, words: &WordStats) {
-        self.write_with("words.json", words, false);
+    pub fn save_words(&self, words: &WordStats) -> bool {
+        self.write_with("words.json", words, false).is_ok()
+    }
+
+    /// Deletes an unreadable `words.json` that was kept ([`Store::read`]): it can't be edited, so
+    /// words that were cleared or hidden would still be in it.
+    pub fn remove_unreadable_words(&self) {
+        if let Some(dir) = &self.dir {
+            for name in ["words.json.bad", "words.json.tmp"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+        }
     }
 
     /// The words never to show or count. In the OS credential store, not a file: one of them may
@@ -406,20 +461,22 @@ impl Store {
         })
     }
 
-    /// Replaces the files of a restore (each a name in [`RESTORED`] and its new contents) all
-    /// together: on an error none of them changed, and if keypulse stops partway,
+    /// Replaces the files of a restore (each a name in [`RESTORED`], or [`BEFORE_RESTORE`], and its
+    /// new contents) all together: on an error none of them changed, and if keypulse stops partway,
     /// [`Store::finish_restore`] does the rest when it next starts. Nothing else may write them
     /// meanwhile.
     pub fn replace_all(&self, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
         let Some(dir) = &self.dir else { return Ok(()) };
+        let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Anything staged before, finished or not, must not mix with these.
         self.finish_restore();
         let staged = || -> std::io::Result<()> {
             if dir.join(RESTORE_READY).try_exists()? {
                 return Err(std::io::Error::other("an earlier restore hasn't finished"));
             }
+            std::fs::create_dir_all(dir)?;
             for (name, bytes) in files {
-                debug_assert!(RESTORED.contains(name), "{name}");
+                debug_assert!(RESTORED.contains(name) || *name == BEFORE_RESTORE, "{name}");
                 write_whole(&dir.join(format!("{name}.restore")), bytes)?;
             }
             write_whole(&dir.join(RESTORE_READY), b"")
@@ -440,7 +497,7 @@ impl Store {
         let ready = dir.join(RESTORE_READY);
         let is_ready = ready.exists();
         let mut done = true;
-        for name in RESTORED {
+        for name in RESTORED.into_iter().chain([BEFORE_RESTORE]) {
             let staged = dir.join(format!("{name}.restore"));
             if !staged.exists() {
                 continue;
@@ -461,32 +518,30 @@ impl Store {
         self.dir.as_ref().map(|dir| dir.join(BEFORE_RESTORE)).filter(|path| path.exists())
     }
 
-    /// Keeps `contents` as the copy of what a restore is about to replace.
-    pub fn save_before_restore(&self, contents: &Contents) -> Result<(), String> {
-        let Some(dir) = &self.dir else { return Ok(()) };
-        let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file = backup::encode(contents, &history::format(history::today()))?;
-        std::fs::create_dir_all(dir).and_then(|()| write_whole(&dir.join(BEFORE_RESTORE), &file)).map_err(|err| format!("Couldn't keep a copy of what's here now: {err}."))
-    }
-
     /// Takes something the user cleared or hid out of the copy from the last restore too, or it
     /// would still be readable there and come back with an undo. If it can't be, the copy goes.
-    pub fn edit_before_restore(&self, edit: impl FnOnce(&mut Contents)) {
-        let Some(path) = self.before_restore() else { return };
+    pub fn edit_before_restore(&self, edit: impl Fn(&mut Contents)) {
+        let Some(dir) = &self.dir else { return };
         let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let edited = backup::read(&path).and_then(|mut copy| {
-            edit(&mut copy.contents);
-            write_whole(&path, &backup::encode(&copy.contents, &copy.made_on)?).map_err(|err| err.to_string())
-        });
-        if let Err(err) = edited {
-            eprintln!("keypulse: removing {BEFORE_RESTORE}, which couldn't be edited: {err}");
-            let _ = std::fs::remove_file(path);
+        // One that couldn't be put in place yet ([`Store::finish_restore`]) would be the newer.
+        for path in [dir.join(BEFORE_RESTORE), dir.join(format!("{BEFORE_RESTORE}.restore"))].iter().filter(|path| path.exists()) {
+            let edited = backup::read(path).and_then(|mut copy| {
+                edit(&mut copy.contents);
+                write_whole(path, &backup::encode(&copy.contents, &copy.made_on)?).map_err(|err| err.to_string())
+            });
+            if let Err(err) = edited {
+                eprintln!("keypulse: removing {}, which couldn't be edited: {err}", path.display());
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
         let path = self.dir.as_ref()?.join(name);
-        let bytes = std::fs::read(&path).ok()?;
+        let bytes = read_file(&path).unwrap_or_else(|err| {
+            eprintln!("keypulse: couldn't read {}: {err}", path.display());
+            None
+        })?;
         match serde_json::from_slice(&bytes) {
             Ok(value) => Some(value),
             Err(err) => {
@@ -498,26 +553,40 @@ impl Store {
         }
     }
 
-    /// Writes via a temporary file and a rename, so a crash never leaves half a file.
-    fn write<T: Serialize>(&self, name: &str, value: &T) {
-        self.write_with(name, value, true);
+    /// Saves a file whole ([`write_whole`]), so neither a crash nor a power cut leaves half of one.
+    fn write<T: Serialize>(&self, name: &str, value: &T) -> std::io::Result<()> {
+        self.write_with(name, value, true)
     }
 
-    fn write_with<T: Serialize>(&self, name: &str, value: &T, pretty: bool) {
-        let Some(dir) = &self.dir else { return };
+    fn write_with<T: Serialize>(&self, name: &str, value: &T, pretty: bool) -> std::io::Result<()> {
+        let Some(dir) = &self.dir else { return Ok(()) };
         let result = (|| -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
-            let tmp = dir.join(format!("{name}.tmp"));
             let bytes = if pretty { serde_json::to_vec_pretty(value)? } else { serde_json::to_vec(value)? };
-            std::fs::write(&tmp, bytes)?;
-            std::fs::rename(&tmp, dir.join(name))?;
+            write_whole(&dir.join(name), &bytes)?;
             // A restore that couldn't put its own in place: this is newer, so it mustn't later.
             let _ = std::fs::remove_file(dir.join(format!("{name}.restore")));
             Ok(())
         })();
-        if let Err(err) = result {
+        if let Err(err) = &result {
             eprintln!("keypulse: couldn't save {name}: {err}");
         }
+        result
+    }
+}
+
+/// Reads a file, or `None` if there isn't one. Tries for a couple of seconds, in case another
+/// program (a backup, an antivirus) has it open.
+fn read_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let mut tries = 1;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if tries == READ_TRIES => return Err(err),
+            Err(_) => std::thread::sleep(READ_AGAIN),
+        }
+        tries += 1;
     }
 }
 
@@ -546,7 +615,12 @@ mod tests {
         assert_eq!(with(" https://x.dev/v1/ingest ").endpoint_url(), Some("https://x.dev/v1/ingest"));
         assert!(Config::default().endpoint_url().is_some());
         assert_eq!(with("http://localhost:5173/v1/ingest").endpoint_url(), Some("http://localhost:5173/v1/ingest"));
-        assert_eq!(with("http://x.workers.dev").endpoint_url(), None);
+        for local in ["http://localhost", "http://127.0.0.1:8787/v1/ingest", "http://[::1]/v1/ingest", "http://localhost?a"] {
+            assert_eq!(with(local).endpoint_url(), Some(local));
+        }
+        for remote in ["http://x.workers.dev", "http://localhost.example.com/v1/ingest", "http://127.0.0.1.example.com", "http://localhost:x@example.com/", "http://localhost:80@example.com"] {
+            assert_eq!(with(remote).endpoint_url(), None, "{remote}");
+        }
         assert_eq!(with("").endpoint_url(), None);
     }
 
@@ -580,6 +654,40 @@ mod tests {
             assert!(!std::fs::read_to_string(dir.join(name)).unwrap().contains('\n'), "{name}");
         }
         assert_eq!(store.load_heat().displays, heat.displays);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_isnt_a_first_run() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        assert_eq!(store.check_readable(), Ok(()), "nothing there yet");
+        store.save_saved(&Saved::default());
+        assert_eq!(store.check_readable(), Ok(()));
+        std::fs::create_dir_all(dir.join("days.json")).unwrap(); // Reading a folder fails, like a locked file.
+        assert!(store.check_readable().unwrap_err().contains("days.json"));
+        assert!(!store.save_days(&DaysSaved::default()), "and a save that fails says so");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overrides_are_never_saved() {
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let plain = Store::at(dir.clone());
+        let mine = Config { endpoint: "https://mine.example/v1/ingest".into(), push_every_keys: 777, ..plain.load_config() };
+        plain.save_config(&mine).unwrap();
+        let store = Store { overrides: Overrides { endpoint: Some("http://localhost:5173/v1/ingest".into()), push_every_keys: Some(10) }, ..plain.clone() };
+        let mut config = store.load_config();
+        assert_eq!((config.endpoint.as_str(), config.push_every_keys), ("http://localhost:5173/v1/ingest", 10));
+        config.track_apps = true;
+        store.save_config(&config).unwrap();
+        assert_eq!(plain.load_config(), Config { track_apps: true, ..mine.clone() });
+        config.push_every_keys = 20;
+        store.save_config(&config).unwrap();
+        assert_eq!(plain.load_config().push_every_keys, 20, "changed by hand since, so it's saved");
+
+        plain.save_config(&Config { device_name: " ".into(), ..mine }).unwrap();
+        assert_eq!(plain.load_config().device_name, Config::default().device_name, "left blank by an older version");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -659,11 +767,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
         let store = Store::at(dir.clone());
         store.edit_before_restore(|_| unreachable!("there's no copy"));
-        store.save_before_restore(&Contents { words: Some(WordStats::new(1)), hidden_words: 2, ..Contents::default() }).unwrap();
+        let copy = Contents { words: Some(WordStats::new(1)), hidden_words: 2, ..Contents::default() };
+        let copy = backup::encode(&copy, "2026-12-24").unwrap();
+        store.replace_all(&[(BEFORE_RESTORE, copy.clone())]).unwrap();
+        let staged = dir.join(format!("{BEFORE_RESTORE}.restore"));
+        std::fs::write(&staged, copy).unwrap(); // Another, waiting to be put in place.
         store.edit_before_restore(|copy| copy.words = None);
-        let copy = backup::read(&store.before_restore().unwrap()).unwrap().contents;
-        assert!(copy.words.is_none());
-        assert_eq!(copy.hidden_words, 2, "the rest stays");
+        for path in [store.before_restore().unwrap(), staged] {
+            let copy = backup::read(&path).unwrap().contents;
+            assert!(copy.words.is_none());
+            assert_eq!(copy.hidden_words, 2, "the rest stays");
+        }
 
         std::fs::write(dir.join(BEFORE_RESTORE), "unreadable").unwrap();
         store.edit_before_restore(|_| ());

@@ -48,6 +48,10 @@ const STATIC: Record<string, [string, string]> = {
 	"/favicon.ico": [FAVICON_SVG, "image/svg+xml"],
 };
 
+// Pages that need a session. Signed out, these go to sign-in and any other GET is a 404,
+// so a new signed-in page must be added here too.
+const SIGNED_IN_PAGES = new Set(["/devices", "/account", "/app/connect"]);
+
 async function route(request: Request, url: URL): Promise<Response> {
 	const { pathname } = url;
 	const method = request.method;
@@ -69,7 +73,6 @@ async function route(request: Request, url: URL): Promise<Response> {
 		if (method !== "POST") return json({ error: "method not allowed" }, 405);
 		return handleToken(request);
 	}
-	if (pathname === "/healthz") return json({ ok: true });
 
 	const asset = STATIC[pathname];
 	if (asset) {
@@ -119,7 +122,7 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (method === "POST" && !isSameOrigin(request, url))
 		return new Response("Forbidden", { status: 403 });
 
-	if (pathname === "/" && method === "GET") {
+	if (pathname === "/" && (method === "GET" || method === "HEAD")) {
 		if (!session) return views.page(views.landing());
 		const days = [30, 90, 365].includes(Number(url.searchParams.get("days")))
 			? Number(url.searchParams.get("days"))
@@ -134,8 +137,11 @@ async function route(request: Request, url: URL): Promise<Response> {
 	}
 
 	if (!session) {
-		if (method === "GET")
+		if (method === "GET") {
+			if (!SIGNED_IN_PAGES.has(pathname))
+				return views.page(views.notFound(), { title: "Not found", status: 404 });
 			return redirect(`/auth/login?return_to=${encodeURIComponent(pathname + url.search)}`);
+		}
 		return new Response("Unauthorized", { status: 401 });
 	}
 
@@ -170,10 +176,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 		]);
 		const key = url.searchParams.get("profile");
 		let flash: { message: string; ok: boolean } | null = null;
-		if (key && key in PROFILE_MESSAGES) {
+		if (key && Object.hasOwn(PROFILE_MESSAGES, key)) {
 			const detail = url.searchParams.get("detail");
 			const extra =
-				key === "private_kept" && detail && detail in PROFILE_MESSAGES
+				key === "private_kept" && detail && Object.hasOwn(PROFILE_MESSAGES, detail)
 					? PROFILE_MESSAGES[detail]
 					: "";
 			flash = { message: PROFILE_MESSAGES[key] + extra, ok: key === "saved" };
