@@ -25,6 +25,7 @@ mod history;
 mod input;
 mod install;
 mod keyboard;
+mod online;
 mod palette;
 mod shortcuts;
 mod stats;
