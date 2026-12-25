@@ -2,7 +2,7 @@ import { applyD1Migrations } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
-import { distance, raw, rounded } from "../src/html.ts";
+import { distance, escape, raw, rounded } from "../src/html.ts";
 import { parseBatch } from "../src/ingest.ts";
 import { KNOWN_CODES, LEGENDS, SHAPES, SIZES, board, isNumpad } from "../src/keyboard.ts";
 import { loadDashboard } from "../src/stats.ts";
@@ -71,6 +71,22 @@ beforeAll(async () => {
 	await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 	tokenA = await seedUser(SUB);
 	tokenB = await seedUser(OTHER);
+});
+
+describe("escape", () => {
+	it("escapes every special character, alone or together, and leaves the rest alone", () => {
+		expect(["&", "<", ">", '"', "'"].map(escape)).toEqual([
+			"&amp;",
+			"&lt;",
+			"&gt;",
+			"&quot;",
+			"&#39;",
+		]);
+		expect(escape(`<a href="?a&b">it's</a>`)).toBe(
+			"&lt;a href=&quot;?a&amp;b&quot;&gt;it&#39;s&lt;/a&gt;",
+		);
+		expect([escape("KeyA é"), escape(1234.5), escape("")]).toEqual(["KeyA é", "1234.5", ""]);
+	});
 });
 
 describe("distance", () => {
