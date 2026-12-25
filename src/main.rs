@@ -51,6 +51,7 @@ use crate::sync::{Command, Engine, Snapshot};
 use crate::view::{Danger, Page, SettingsTab};
 use crate::words::WordView;
 
+/// Tells one keypulse from another: a second copy with the same id hands over to the first.
 pub const APP_ID: &str = "app.keypulse";
 pub const WINDOW_SIZE: (f32, f32) = (1100.0, 460.0);
 /// How long signing out or shutting down waits for the counts to be saved.
@@ -306,13 +307,20 @@ impl State {
 }
 
 
+/// [`APP_ID`], or in debug builds `KEYPULSE_APP_ID`, so a test copy can run beside the one in use.
+fn instance_id() -> String {
+    let other = if cfg!(debug_assertions) { std::env::var("KEYPULSE_APP_ID").ok() } else { None };
+    other.filter(|id| !id.is_empty()).unwrap_or_else(|| APP_ID.to_owned())
+}
+
 fn main() {
     update::run_if_asked(); // `--apply-update`: Rune's helper swapping in an update.
     install::run_if_asked(); // `--uninstall`: exits when done.
     let headless = rune::is_headless();
     if !headless {
-        rune::set_app_id(APP_ID);
-        if !rune::single_instance(APP_ID) {
+        let id = instance_id();
+        rune::set_app_id(&id);
+        if !rune::single_instance(&id) {
             return; // Already running: the first instance brought its window forward.
         }
         // Title bar, taskbar and Alt+Tab; must be set before the window opens.
@@ -485,7 +493,7 @@ fn make_tray(handle: AppHandle<State>, commands: Sender<Command>) -> Option<Tray
         TrayItem::Separator,
         TrayItem::action("quit", "Quit"),
     ];
-    let spec = TraySpec::new(APP_ID, "keypulse", tray_icon()).tooltip("keypulse — counting keys").menu(menu);
+    let spec = TraySpec::new(instance_id(), "keypulse", tray_icon()).tooltip("keypulse — counting keys").menu(menu);
     let result = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { token: Some(token) } => handle.activate(token),
         TrayEvent::Activate { token: None } => handle.open(),

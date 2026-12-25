@@ -61,6 +61,8 @@ cargo test
 cargo run -- --snap lit.png --scene lit --settle   # headless render; scenes: lit, keys-app, keys-layout, keys-wide, keys-compact, keys-app-menu, keys-app-search, keys-heat-menu, keys-magma, custom-range, trends, trends-week, trends-year, trends-custom, trends-empty, privacy, settings, settings-advanced, settings-privacy, settings-general, settings-keyboard, settings-exclude, settings-exclude-search, settings-exclude-ask, settings-exclude-empty, settings-data, settings-restore, settings-danger, error, words, words-hide, words-off, shortcuts, shortcuts-few, shortcuts-empty, shortcuts-off, apps, apps-off, clicks, hover, clicks-save-menu, setup, setup-options; --theme light
 ```
 
+To run a debug build beside the keypulse you use, set `KEYPULSE_APP_ID` to an id of its own (`app.keypulse.test`) and `KEYPULSE_DATA_DIR` to an empty folder.
+
 Rust **1.99.1** is pinned in `rust-toolchain.toml` because Rune needs it; older cargo reports `no matching package named rune`. Uninstall with **Settings › Apps** or `keypulse.exe --uninstall` (add `--quiet` to keep your data without asking).
 
 ## Releasing
