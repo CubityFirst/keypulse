@@ -183,6 +183,7 @@ impl Flow {
             .http_status_as_error(false)
             // A redirect would carry the code and verifier somewhere else.
             .max_redirects(0)
+            .tls_config(crate::account::tls())
             .user_agent(concat!("keypulse/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();

@@ -40,6 +40,17 @@ struct Me {
     picture: Option<String>,
 }
 
+/// HTTPS with ring's cryptography. Every `ureq` agent needs it: `ureq` is built without a default
+/// (see `Cargo.toml`) and panics on an `https` address when it isn't told what to use.
+///
+/// rustls marks ring deprecated because it has no post-quantum key exchange. What keypulse sends is counts
+/// and an upload token that can be revoked, so nothing in it needs to stay secret for decades.
+#[allow(deprecated)]
+pub fn tls() -> ureq::tls::TlsConfig {
+    let ring = Arc::new(rustls::crypto::ring::default_provider());
+    ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(ring).build()
+}
+
 pub fn fetch_me(agent: &ureq::Agent, origin: &str, token: &str) -> Result<Account, MeError> {
     let mut response = agent
         .get(format!("{origin}/v1/me"))
@@ -161,6 +172,17 @@ mod tests {
         assert!(!is_https("https://"));
         assert!(!is_https("日本語テスト"), "multi-byte text doesn't panic");
         assert!(!is_https("a😀😀"));
+    }
+
+    #[test]
+    fn https_has_cryptography() {
+        // Nothing here speaks TLS, so the handshake fails; without a provider it would panic.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || drop(listener.accept()));
+        let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls()).build().into();
+        assert!(agent.get(url).call().is_err());
+        server.join().unwrap();
     }
 
     #[test]

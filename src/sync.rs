@@ -211,6 +211,7 @@ impl Engine {
     ) -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(REQUEST_TIMEOUT))
+            .tls_config(account::tls())
             .http_status_as_error(false)
             .user_agent(concat!("keypulse/", env!("CARGO_PKG_VERSION")))
             .build()
