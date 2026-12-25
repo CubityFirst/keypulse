@@ -73,7 +73,6 @@ async function route(request: Request, url: URL): Promise<Response> {
 		if (method !== "POST") return json({ error: "method not allowed" }, 405);
 		return handleToken(request);
 	}
-	if (pathname === "/healthz") return json({ ok: true });
 
 	const asset = STATIC[pathname];
 	if (asset) {
@@ -123,7 +122,7 @@ async function route(request: Request, url: URL): Promise<Response> {
 	if (method === "POST" && !isSameOrigin(request, url))
 		return new Response("Forbidden", { status: 403 });
 
-	if (pathname === "/" && method === "GET") {
+	if (pathname === "/" && (method === "GET" || method === "HEAD")) {
 		if (!session) return views.page(views.landing());
 		const days = [30, 90, 365].includes(Number(url.searchParams.get("days")))
 			? Number(url.searchParams.get("days"))
@@ -177,10 +176,10 @@ async function route(request: Request, url: URL): Promise<Response> {
 		]);
 		const key = url.searchParams.get("profile");
 		let flash: { message: string; ok: boolean } | null = null;
-		if (key && key in PROFILE_MESSAGES) {
+		if (key && Object.hasOwn(PROFILE_MESSAGES, key)) {
 			const detail = url.searchParams.get("detail");
 			const extra =
-				key === "private_kept" && detail && detail in PROFILE_MESSAGES
+				key === "private_kept" && detail && Object.hasOwn(PROFILE_MESSAGES, detail)
 					? PROFILE_MESSAGES[detail]
 					: "";
 			flash = { message: PROFILE_MESSAGES[key] + extra, ok: key === "saved" };

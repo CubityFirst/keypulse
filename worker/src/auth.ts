@@ -117,11 +117,12 @@ export async function handleCallback(request: Request, url: URL): Promise<Respon
 	const flowId = readCookie(request, flowCookie);
 	if (!flowId) throw new SignInError("This sign-in link has expired. Please try again.", "no_flow");
 
-	// Single use: fetch and delete in one go.
+	// Single use: fetch and delete in one go. The state must match too, so finishing an older sign-in
+	// tab doesn't use up the newer tab's flow, which the cookie now names.
 	const flow = await env.DB.prepare(
-		"DELETE FROM auth_flows WHERE id = ? AND created_at > ? RETURNING state, nonce, code_verifier, return_to",
+		"DELETE FROM auth_flows WHERE id = ? AND created_at > ? AND state = ? RETURNING state, nonce, code_verifier, return_to",
 	)
-		.bind(await sha256(flowId), Date.now() - FLOW_TTL_S * 1000)
+		.bind(await sha256(flowId), Date.now() - FLOW_TTL_S * 1000, url.searchParams.get("state") ?? "")
 		.first<{ state: string; nonce: string; code_verifier: string; return_to: string }>();
 	if (!flow)
 		throw new SignInError("This sign-in attempt has expired. Please try again.", "flow_expired");
@@ -257,8 +258,12 @@ export async function handleLogout(request: Request, url: URL): Promise<Response
 
 	await env.DB.prepare("DELETE FROM sessions WHERE id_hash = ?").bind(session.idHash).run();
 
-	const config = await oidcConfig(url);
-	if (!config.serverMetadata().end_session_endpoint) return redirect("/", headers);
+	// Already signed out here, so a provider that can't be reached isn't an error.
+	const config = await oidcConfig(url).catch((err) => {
+		console.error("sign-out discovery failed", err);
+		return null;
+	});
+	if (!config?.serverMetadata().end_session_endpoint) return redirect("/", headers);
 	const endSession = client.buildEndSessionUrl(config, {
 		id_token_hint: session.idToken,
 		post_logout_redirect_uri: url.origin + "/",
