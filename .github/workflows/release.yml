@@ -116,11 +116,11 @@ jobs:
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      # Reads main's cache and never saves: a cache saved from a release belongs to its tag, where no
-      # other release can read it.
+      # Filled by warm-cache.yml on main. Never saved here: a cache saved from a release belongs to its
+      # tag, where no other release can read it.
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows
+          shared-key: test
           save-if: false
 
       - name: Test
@@ -142,7 +142,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows
+          shared-key: release
           save-if: false
 
       - name: Build
