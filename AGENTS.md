@@ -26,8 +26,7 @@ builds. More than half the time spent in cargo went on worktrees compiling every
   in a shell command has to be started, and that queues when the computer is busy: in a run
   with 122 subagents, one shell read typically took 2 s (over 45 s for one in ten) and a chain of them 6 s. The
   read and search tools took 0.3 s.
-- **Keep to three subagents at once.** With more, they wait for each other. Give each one the lines that matter
-  instead of having every one read `src/view.rs`.
+- **Give each subagent the lines that matter,** instead of having every one read `src/view.rs`.
 - **Don't `sleep` or loop until something finishes.** Run it in the background and get on with something else;
   you're told when it ends. For GitHub Actions, watch the pull request.
 - **Check the exit code before trusting a result.** A build that failed at once also looks fast.
