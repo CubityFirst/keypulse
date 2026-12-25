@@ -334,7 +334,7 @@ fn main() {
         lifetime_keys: lifetime.keys_total,
         lifetime_clicks: lifetime.mouse.clicks(),
         lifetime_scroll: lifetime.mouse.wheel + lifetime.mouse.hwheel,
-        lifetime_distance_px: lifetime.mouse.distance_px,
+        lifetime_travel: view::travel(lifetime.mouse.distance_px),
         pending_keys: saved.pending.keys_total,
         threshold: config.push_every_keys,
         queued: saved.outbox.len(),

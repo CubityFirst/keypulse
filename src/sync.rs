@@ -26,6 +26,7 @@ use crate::keyboard::KEYS;
 use crate::shortcuts;
 use crate::stats::{Batch, SealReason, Shared, now_ms};
 use crate::store::{Account, Config, Saved, Store, write_whole};
+use crate::view;
 use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
@@ -42,6 +43,8 @@ const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
 const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 /// How often the keyboard heatmap catches up while the window is open and keys are pressed.
 const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
+/// How long the counts per day wait when only the pointer has moved since.
+const TRAVEL_PUBLISH_EVERY: Duration = Duration::from_secs(10);
 /// How long to wait for the words thread, which answers within a tick unless something is wrong.
 const WORDS_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -86,14 +89,14 @@ pub enum Command {
     Shutdown(Sender<()>),
 }
 
-/// What the window shows. Times are coarse (whole minutes) so this only changes when
-/// something visible does.
+/// What the window shows. Times are coarse (whole minutes) and pointer travel is as written, so
+/// this only changes when something visible does.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub lifetime_keys: u64,
     pub lifetime_clicks: u64,
     pub lifetime_scroll: u64,
-    pub lifetime_distance_px: u64,
+    pub lifetime_travel: String,
     pub pending_keys: u64,
     pub threshold: u64,
     /// Minutes until the interval push (rounded up).
@@ -152,6 +155,7 @@ pub struct Engine {
     days: DayLog,
     last_days_publish: Option<Instant>,
     last_days_view: Option<DaysView>,
+    last_days_change: Option<Instant>,
 }
 
 /// The result of one `/v1/me` check, with the picture when it changed: its bytes and the
@@ -246,6 +250,7 @@ impl Engine {
             days,
             last_days_publish: None,
             last_days_view: None,
+            last_days_change: None,
         }
     }
 
@@ -385,9 +390,14 @@ impl Engine {
         let mut lifetime = self.saved.lifetime.clone();
         lifetime.add(&self.shared.counters.snapshot());
         let view = self.days.view(lifetime);
-        if self.last_days_view.as_ref() == Some(&view) {
-            return;
+        if let Some(last) = &self.last_days_view {
+            // Moving the pointer changes the travel every time; alone, it can wait a little.
+            let soon = self.last_days_change.is_some_and(|t| t.elapsed() < TRAVEL_PUBLISH_EVERY);
+            if *last == view || (soon && last.same_but_travel(&view)) {
+                return;
+            }
         }
+        self.last_days_change = Some(Instant::now());
         self.last_days_view = Some(view.clone());
         self.handle.update(move |s, _| s.days = view);
     }
@@ -407,8 +417,12 @@ impl Engine {
     }
 
     /// Redraws the heatmap images, at most once a second, and hands the window a new
-    /// [`HeatView`] when the displays or totals change.
+    /// [`HeatView`] when the displays or totals change. Only the Screen page draws them, so on
+    /// any other they wait, once the window knows the displays.
     fn publish_heat(&mut self) {
+        if self.last_heat_view.is_some() && !self.shared.screen_open.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.heat.is_stale() || self.last_heat_render.is_some_and(|t| t.elapsed() < HEAT_RENDER_EVERY) {
             return;
         }
@@ -1072,7 +1086,7 @@ impl Engine {
             lifetime_keys: lifetime.keys_total,
             lifetime_clicks: lifetime.mouse.clicks(),
             lifetime_scroll: lifetime.mouse.wheel + lifetime.mouse.hwheel,
-            lifetime_distance_px: lifetime.mouse.distance_px,
+            lifetime_travel: view::travel(lifetime.mouse.distance_px),
             pending_keys: pending.keys_total,
             threshold: self.config.push_every_keys,
             next_push_min: (remaining.max(0) + 59_999) / 60_000,

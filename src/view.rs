@@ -181,6 +181,8 @@ impl Mono {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let m = Mono { palette: s.config.heat_palette, ..Mono::new(cx.system_dark()) };
     cx.caption_color(m.text);
+    let on_screen_page = s.page == Page::Screen && s.setup.is_none() && !s.settings_open;
+    s.shared.screen_open.store(on_screen_page, std::sync::atomic::Ordering::Relaxed);
     let body = match s.page {
         _ if let Some(prompt) = &s.setup => setup(prompt, &m),
         _ if s.settings_open => settings(s, &m, cx.system_reduced_transparency()),
@@ -236,7 +238,7 @@ fn header(s: &State, m: &Mono) -> El {
         .child(stat("stat/keys", "KEYS", group(snap.lifetime_keys), m))
         .child(stat("stat/clicks", "CLICKS", group(snap.lifetime_clicks), m))
         .child(stat("stat/scroll", "SCROLL", group(snap.lifetime_scroll), m))
-        .child(stat("stat/travel", "TRAVEL", travel(snap.lifetime_distance_px), m))
+        .child(stat("stat/travel", "TRAVEL", snap.lifetime_travel.clone(), m))
 }
 
 /// Switches the body between the keyboard, the Trends chart, the Screen heatmaps and the Words, Shortcuts and Apps pages, after a gear that opens
@@ -3429,8 +3431,8 @@ pub fn metres(px: u64) -> f64 {
     px as f64 * 0.0254 / AVG_PPI
 }
 
-/// Pointer travel as a distance.
-fn travel(px: u64) -> String {
+/// Pointer travel as the header writes it.
+pub fn travel(px: u64) -> String {
     let metres = metres(px);
     if metres >= 1000.0 { format!("{:.2} km", metres / 1000.0) } else { format!("{metres:.0} m") }
 }
@@ -3460,7 +3462,7 @@ pub fn scene_lit(s: &mut State) {
         lifetime_keys: 1_482_903,
         lifetime_clicks: 220_417,
         lifetime_scroll: 96_201,
-        lifetime_distance_px: 61_000_000,
+        lifetime_travel: travel(61_000_000),
         pending_keys: 31_250,
         threshold: 50_000,
         next_push_min: 187,
@@ -3946,7 +3948,7 @@ mod tests {
             lifetime_keys: 99_999_999,
             lifetime_clicks: 9_999_999,
             lifetime_scroll: 9_999_999,
-            lifetime_distance_px: 9_000_000_000,
+            lifetime_travel: travel(9_000_000_000),
             ..rt.state.snapshot.clone()
         };
         fill_custom_dates(&mut rt.state);
@@ -4017,6 +4019,21 @@ mod tests {
             assert!(page[1] >= header[1] + header[3] && page[1] + page[3] <= footer[1], "{span:?}: {header:?} {page:?} {footer:?}");
             assert!(chart[0] >= 0.0 && chart[0] + chart[2] <= crate::WINDOW_SIZE.0, "{span:?}: {chart:?}");
         }
+    }
+
+    #[test]
+    fn only_the_screen_page_asks_for_heatmap_images() {
+        let mut rt = runtime();
+        rt.frame(0.0);
+        let mut asks = |key: &str| {
+            press(&mut rt, key);
+            rt.state.shared.screen_open.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(!asks("tab/keys"));
+        assert!(asks("tab/screen"));
+        assert!(!asks("tab/settings"));
+        assert!(asks("settings/back"));
+        assert!(!asks("tab/trends"));
     }
 
     #[test]
