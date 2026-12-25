@@ -30,6 +30,8 @@ use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the heatmaps are saved while they change. The file is about 1 MB, rewritten whole.
+const SAVE_HEAT_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -142,6 +144,8 @@ pub struct Engine {
     dirty: bool,
     last_activity: u64,
     last_save: Instant,
+    /// When to save the heatmaps next, if they've changed.
+    next_heat_save: Instant,
     last_snapshot: Option<Snapshot>,
     /// Who the token belongs to, as last cached ([`account`]).
     account: Option<Account>,
@@ -239,6 +243,7 @@ impl Engine {
             dirty: false,
             last_activity: 0,
             last_save: Instant::now(),
+            next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
             account: None,
             account_job: None,
@@ -379,7 +384,11 @@ impl Engine {
             self.dirty = true;
         }
         if self.dirty && self.last_save.elapsed() >= SAVE_EVERY {
-            self.save();
+            self.save_counts();
+        }
+        // Whether or not anything else changed, or the last of it would wait until something did.
+        if Instant::now() >= self.next_heat_save {
+            self.save_heat();
         }
         if visible {
             self.publish();
@@ -1072,21 +1081,33 @@ impl Engine {
         self.save();
     }
 
+    /// Saves everything that isn't saved yet. Only the regular saves in [`Self::tick`] do less.
     fn save(&mut self) {
+        self.save_counts();
+        self.save_heat();
+    }
+
+    /// Saves all but the heatmaps.
+    fn save_counts(&mut self) {
         // The days are credited up to exactly what's saved as pending, which the counters are
         // restored with at startup, so nothing is counted twice or missed.
         let pending = self.shared.counters.snapshot();
         self.days.credit(&pending, history::today());
         self.saved.pending = pending;
         self.store.save_saved(&self.saved);
-        if self.heat.take_unsaved() {
-            self.store.save_heat(self.heat.saved());
-        }
         if self.days.take_unsaved() {
             self.store.save_days(&self.days.to_saved());
         }
         self.dirty = false;
         self.last_save = Instant::now();
+    }
+
+    /// Saves the heatmaps, if they've changed.
+    fn save_heat(&mut self) {
+        if self.heat.take_unsaved() {
+            self.store.save_heat(self.heat.saved());
+            self.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
+        }
     }
 
     fn publish(&mut self) {
@@ -1323,6 +1344,50 @@ mod tests {
         assert_eq!(saved(2, Command::Save), (5, 5), "the sign-out was cancelled, and another began");
         assert_eq!(saved(1, Command::Shutdown), (6, 6));
         thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_regular_saves_hold_the_heatmaps_back() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        e.last_monitor_scan = Some(Instant::now()); // or the real displays would replace this one
+        e.heat.set_monitors(vec![heatmap::Monitor { device: "test".into(), x: 0, y: 0, w: 1920, h: 1080, primary: true }]);
+        let click = |e: &mut Engine| e.heat.record(heatmap::Event::Click { x: 5, y: 5 });
+        let clicks = |e: &Engine| e.store.load_heat().displays.values().flat_map(|grid| &grid.clicks).sum::<u64>();
+        let half_a_minute_ago = || Instant::now() - SAVE_EVERY;
+
+        click(&mut e);
+        type_keys(&e, 3);
+        e.last_save = half_a_minute_ago();
+        e.tick();
+        assert_eq!(counted(&mut engine(&dir)), (3, 3), "the counts and days are saved");
+        assert!(!dir.join("heatmap.json").exists(), "but not the heatmaps yet");
+        e.next_heat_save = Instant::now();
+        e.tick();
+        assert_eq!(clicks(&e), 1, "saved when their time is up, with nothing else to save");
+        let wait = e.next_heat_save - Instant::now();
+        assert!(wait > SAVE_HEAT_EVERY - Duration::from_secs(60) && wait <= SAVE_HEAT_EVERY);
+
+        for name in ["state.json", "days.json", "heatmap.json"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        (e.last_save, e.next_heat_save) = (half_a_minute_ago(), Instant::now());
+        e.tick();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing changed: only config.json is there");
+
+        // Any other save has them at once.
+        e.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
+        click(&mut e);
+        e.save();
+        assert_eq!(clicks(&e), 2);
+        click(&mut e);
+        e.seal(SealReason::Manual);
+        assert_eq!(clicks(&e), 3);
+        click(&mut e);
+        e.save_everything();
+        assert_eq!(clicks(&e), 4);
         let _ = std::fs::remove_dir_all(dir);
     }
 
