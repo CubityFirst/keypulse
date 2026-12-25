@@ -245,10 +245,27 @@ describe("site", () => {
 		}
 	});
 
-	it("redirects protected pages to sign-in", async () => {
-		const res = await exports.default.fetch(`${ORIGIN}/devices`, { redirect: "manual" });
-		expect(res.status).toBe(303);
-		expect(res.headers.get("Location")).toBe("/auth/login?return_to=%2Fdevices");
+	it("redirects protected pages to sign-in, keeping the query", async () => {
+		for (const path of ["/devices", "/account", "/account?profile=saved&x=1", "/app/connect"]) {
+			const res = await exports.default.fetch(`${ORIGIN}${path}`, { redirect: "manual" });
+			expect(res.status).toBe(303);
+			expect(res.headers.get("Location")).toBe(`/auth/login?return_to=${encodeURIComponent(path)}`);
+		}
+	});
+
+	it("answers unknown pages with a 404 when signed out, without starting a sign-in", async () => {
+		const flows = () => env.DB.prepare("SELECT count(*) n FROM auth_flows").first<number>("n");
+		const before = await flows();
+		for (const path of ["/.env", "/config.json", "/wp-login.php?x=1", "/devices/nope"]) {
+			let res = await exports.default.fetch(`${ORIGIN}${path}`, { redirect: "manual" });
+			// Follow our own redirects, as a crawler would, so a sign-in row would be counted.
+			const next = res.headers.get("Location");
+			if (next?.startsWith("/"))
+				res = await exports.default.fetch(`${ORIGIN}${next}`, { redirect: "manual" });
+			expect(await flows()).toBe(before);
+			expect(res.status).toBe(404);
+			expect(await res.text()).toContain("Not found");
+		}
 	});
 
 	it("starts an authorization-code + PKCE flow via discovery", async () => {
