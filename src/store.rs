@@ -510,6 +510,7 @@ impl Store {
                 continue;
             }
             let result = if is_ready { std::fs::rename(&staged, dir.join(name)) } else { std::fs::remove_file(&staged) };
+            could_stop_here();
             if let Err(err) = result {
                 eprintln!("keypulse: couldn't finish restoring {name}: {err}");
                 done = false;
@@ -517,6 +518,7 @@ impl Store {
         }
         if is_ready && done {
             let _ = std::fs::remove_file(ready);
+            could_stop_here();
         }
         done
     }
@@ -604,18 +606,50 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    could_stop_here();
     let result = std::fs::File::create(&tmp)
+        .inspect(|_| could_stop_here())
         .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .inspect(|()| could_stop_here())
         .and_then(|()| std::fs::rename(&tmp, path));
+    could_stop_here();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
+/// Called between the steps of saving, for tests to see what a crash there would leave.
+#[cfg(not(test))]
+fn could_stop_here() {}
 #[cfg(test)]
-mod tests {
+use tests::could_stop_here;
+
+#[cfg(test)]
+pub mod tests {
     use super::*;
+
+    thread_local!(static STOPS: std::cell::RefCell<Option<(PathBuf, Vec<PathBuf>)>> = const { std::cell::RefCell::new(None) });
+
+    pub fn could_stop_here() {
+        STOPS.with_borrow_mut(|stops| {
+            let Some((dir, copies)) = stops else { return };
+            let copy = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&copy).unwrap();
+            for file in std::fs::read_dir(dir).unwrap().flatten() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+            copies.push(copy);
+        });
+    }
+
+    /// Runs `save`, and returns copies of `dir` as it was at every step on the way.
+    pub fn every_stop(dir: &Path, save: impl FnOnce()) -> Vec<PathBuf> {
+        STOPS.set(Some((dir.to_owned(), Vec::new())));
+        save();
+        could_stop_here();
+        STOPS.take().unwrap().1
+    }
 
     #[test]
     fn endpoint_requires_https_except_locally() {

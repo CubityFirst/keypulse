@@ -965,7 +965,7 @@ mod tests {
             app_keys: [("1970-01-11".to_owned(), app_keys(&[("1password.exe", "KeyH", 2), ("code.exe", "KeyA", 5)]))].into(),
             ..DaysSaved::default()
         };
-        let mut log = DayLog::new(saved, Tally::default(), 11);
+        let log = DayLog::new(saved, Tally::default(), 11);
         assert!(log.has_forgotten(), "so the files are rewritten without them");
         assert_eq!(log.view(Tally::default()).apps(None), [("code.exe".to_owned(), 5)]);
         let json = serde_json::to_string(&log.to_saved()).unwrap();
