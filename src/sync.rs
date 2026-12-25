@@ -35,8 +35,8 @@ const SAVE_HEAT_EVERY: Duration = Duration::from_secs(5 * 60);
 const FIRST_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// How often to re-check who the token belongs to, and how soon to retry after a failure.
-const ACCOUNT_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How often to re-check who the token belongs to, and how soon to first retry after a failure.
+const ACCOUNT_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const ACCOUNT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// How often to look for displays being connected, moved or resized.
 const MONITOR_SCAN_EVERY: Duration = Duration::from_secs(5);
@@ -151,6 +151,8 @@ pub struct Engine {
     account: Option<Account>,
     account_job: Option<Receiver<AccountCheck>>,
     next_account_check: Instant,
+    /// How long the next failed account check waits ([`back_off`]).
+    account_retry: Duration,
     heat: Heatmap,
     heat_events: Receiver<heatmap::Event>,
     last_monitor_scan: Option<Instant>,
@@ -246,6 +248,7 @@ impl Engine {
             account: None,
             account_job: None,
             next_account_check: Instant::now(),
+            account_retry: ACCOUNT_RETRY,
             heat,
             heat_events,
             last_monitor_scan: None,
@@ -913,7 +916,7 @@ impl Engine {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.account_job = None;
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                self.next_account_check = Instant::now() + back_off(&mut self.account_retry, ACCOUNT_EVERY);
                 return;
             }
         };
@@ -932,11 +935,18 @@ impl Engine {
             }
             Err(MeError::Other(err)) => {
                 eprintln!("keypulse: account check failed: {err}");
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
+                // Often just offline, so wait no longer than an upload would.
+                self.next_account_check = Instant::now() + back_off(&mut self.account_retry, MAX_RETRY);
                 return;
             }
         };
-        self.next_account_check = Instant::now() + ACCOUNT_EVERY;
+        let wait = if matches!(check.picture, Some(Err(_))) {
+            back_off(&mut self.account_retry, ACCOUNT_EVERY)
+        } else {
+            self.account_retry = ACCOUNT_RETRY;
+            ACCOUNT_EVERY
+        };
+        self.next_account_check = Instant::now() + wait;
         fresh.token_fingerprint = self.token.as_deref().map(account::fingerprint);
         let old_source = self.account.as_ref().and_then(|a| a.avatar_source.clone());
         // `Some(new)` replaces the shown picture; `None` leaves it.
@@ -964,7 +974,6 @@ impl Engine {
             (Some(_), Some(Err(err))) => {
                 eprintln!("keypulse: {err}");
                 fresh.avatar_source = old_source;
-                self.next_account_check = Instant::now() + ACCOUNT_RETRY;
             }
         }
         if self.account.as_ref() == Some(&fresh) && avatar.is_none() {
@@ -1030,6 +1039,7 @@ impl Engine {
     fn reset_account(&mut self, who: Option<Account>) {
         self.account_job = None;
         self.next_account_check = Instant::now();
+        self.account_retry = ACCOUNT_RETRY;
         let fingerprint = self.token.as_deref().map(account::fingerprint);
         let who = who.map(|who| Account { token_fingerprint: fingerprint.clone(), ..who });
         let same_person = match (&who, &self.account) {
@@ -1166,6 +1176,13 @@ fn json(value: &impl serde::Serialize) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|err| err.to_string())
 }
 
+/// How long to wait after a failure: `retry`, which doubles for the next one, up to `longest`.
+fn back_off(retry: &mut Duration, longest: Duration) -> Duration {
+    let wait = (*retry).min(longest);
+    *retry = (wait * 2).min(longest);
+    wait
+}
+
 fn minutes_label(d: Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) }
@@ -1173,6 +1190,9 @@ fn minutes_label(d: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     #[test]
@@ -1432,6 +1452,83 @@ mod tests {
         drop(theirs);
         assert!(e.try_restore(&backup, Some(ours), 0).is_err());
         assert_eq!(counted(&mut e), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A server that answers `/v1/me` with a picture it then hangs up on. Returns its address and
+    /// how many times it was asked who the token belongs to.
+    fn server_with_a_broken_picture() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let body = format!(r#"{{"name":"Ada","email":"ada@example.com","picture":"https://{address}/ada.png"}}"#);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counter = checks.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 2048];
+                let n = stream.read(&mut request).unwrap_or(0);
+                if request[..n].starts_with(b"GET /v1/me ") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                }
+            }
+        });
+        (address, checks)
+    }
+
+    /// Waits for the account check under way and returns how long until the next one, in minutes.
+    fn finish_check(engine: &mut Engine) -> u64 {
+        while engine.account_job.is_some() {
+            engine.poll_account();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (engine.next_account_check.saturating_duration_since(Instant::now()).as_secs_f64() / 60.0).round() as u64
+    }
+
+    #[test]
+    fn a_picture_that_never_loads_is_checked_less_and_less() {
+        let (address, checks) = server_with_a_broken_picture();
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.config.endpoint = format!("http://{address}/v1/ingest");
+        e.token = Some("kp_test".into());
+        // A week of checks, without the waiting.
+        let (mut minutes, mut waits) = (0, Vec::new());
+        while minutes < 7 * 24 * 60 {
+            e.next_account_check = Instant::now();
+            e.start_account_check();
+            waits.push(finish_check(&mut e));
+            minutes += waits[waits.len() - 1];
+        }
+        assert_eq!(waits[..9], [5, 10, 20, 40, 80, 160, 320, 360, 360]);
+        assert_eq!(checks.load(Ordering::Relaxed), 34, "2,016 when every retry was 5 minutes away");
+        e.start_account_check();
+        assert!(e.account_job.is_none(), "nothing is due yet");
+
+        // A new sign-in checks at once, and its retries start over.
+        e.token = Some("kp_new".into());
+        e.reset_account(None);
+        e.start_account_check();
+        assert!(e.account_job.is_some());
+        assert_eq!(finish_check(&mut e), 5);
+        assert_eq!(checks.load(Ordering::Relaxed), 35);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_account_checks_back_off_until_one_works() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        let mut answer = |me| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(AccountCheck { me, picture: None }).unwrap();
+            e.account_job = Some(rx);
+            finish_check(&mut e)
+        };
+        let waits: Vec<u64> = (0..5).map(|_| answer(Err(MeError::Other("offline".into())))).collect();
+        assert_eq!(waits, [5, 10, 20, 30, 30], "never longer than an upload waits");
+        assert_eq!(answer(Ok(Account::default())), 6 * 60);
+        assert_eq!(answer(Err(MeError::Other("offline".into()))), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

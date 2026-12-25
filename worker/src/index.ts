@@ -48,6 +48,10 @@ const STATIC: Record<string, [string, string]> = {
 	"/favicon.ico": [FAVICON_SVG, "image/svg+xml"],
 };
 
+// Pages that need a session. Signed out, these go to sign-in and any other GET is a 404,
+// so a new signed-in page must be added here too.
+const SIGNED_IN_PAGES = new Set(["/devices", "/account", "/app/connect"]);
+
 async function route(request: Request, url: URL): Promise<Response> {
 	const { pathname } = url;
 	const method = request.method;
@@ -134,8 +138,11 @@ async function route(request: Request, url: URL): Promise<Response> {
 	}
 
 	if (!session) {
-		if (method === "GET")
+		if (method === "GET") {
+			if (!SIGNED_IN_PAGES.has(pathname))
+				return views.page(views.notFound(), { title: "Not found", status: 404 });
 			return redirect(`/auth/login?return_to=${encodeURIComponent(pathname + url.search)}`);
+		}
 		return new Response("Unauthorized", { status: 401 });
 	}
 
