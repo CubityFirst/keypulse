@@ -116,6 +116,12 @@ jobs:
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
+      # aws-lc-sys (HTTPS) records where its source is by its short name, like AWS-LC~2.0. Windows
+      # numbers those in the order folders appear, so a restored cache got another number, and cargo
+      # compiled the library and everything that uses it again. Without short names the path is stable.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
+
       # Filled by warm-cache.yml on main. Never saved here: a cache saved from a release belongs to its
       # tag, where no other release can read it.
       - uses: Swatinem/rust-cache@v2
@@ -144,6 +150,10 @@ jobs:
 
       - name: Add the x64 target
         run: rustup target add x86_64-pc-windows-msvc
+
+      # See the test job.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
 
       - uses: Swatinem/rust-cache@v2
         with:

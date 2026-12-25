@@ -56,6 +56,10 @@ jobs:
       - name: Add the x64 target
         run: rustup target add x86_64-pc-windows-msvc
 
+      # See release.yml's test job, which has to match.
+      - name: Turn off short file names
+        run: "fsutil 8dot3name set C: 1"
+
       - uses: Swatinem/rust-cache@v2
         id: cache
         with:
