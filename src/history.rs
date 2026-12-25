@@ -130,6 +130,50 @@ pub struct DaysSaved {
     pub shortcuts: BTreeMap<String, PastCounts>,
 }
 
+/// [`DaysSaved`] with nothing packed, to check the packing against.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DaysUnpacked {
+    days: BTreeMap<String, Tally>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    apps: BTreeMap<String, AppCounts>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    app_keys: BTreeMap<String, AppKeys>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    shortcuts: BTreeMap<String, ShortcutCounts>,
+}
+
+impl DaysSaved {
+    /// Reads `days.json`, and checks that packing it changed nothing: the next save replaces the
+    /// file with what was read, so a mistake here would change old counts for good. An error keeps
+    /// the file ([`crate::store::Store::load_days`]).
+    pub fn read(file: &[u8]) -> Result<Self, String> {
+        let days: Self = serde_json::from_slice(file).map_err(|err| err.to_string())?;
+        // One keypulse wrote is written back just as it was. One edited by hand needn't be, so it's
+        // compared with what it would be without packing, which takes far more memory.
+        let unpacked = || serde_json::to_vec(&serde_json::from_slice::<DaysUnpacked>(file).ok()?).ok();
+        if days.is_saved_as(file) || unpacked().is_some_and(|file| days.is_saved_as(&file)) { Ok(days) } else { Err("its counts changed when packed".into()) }
+    }
+
+    /// Whether saving these days gives exactly `file`. Compared while it's written, so it's never in
+    /// memory twice.
+    fn is_saved_as(&self, file: &[u8]) -> bool {
+        struct Rest<'a>(&'a [u8]);
+        impl std::io::Write for Rest<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.strip_prefix(bytes).ok_or(std::io::ErrorKind::InvalidData)?;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut rest = Rest(file);
+        serde_json::to_writer(&mut rest, self).is_ok() && rest.0.is_empty()
+    }
+}
+
 impl DaysSaved {
     pub fn is_empty(&self) -> bool {
         self.days.is_empty() && self.apps.is_empty() && self.app_keys.is_empty() && self.shortcuts.is_empty()
@@ -1106,6 +1150,71 @@ mod tests {
                 assert_eq!(serde_json::to_string(&log.to_saved()).unwrap(), json, "from {today} to {next}");
             }
         }
+    }
+
+    /// Files with anything in them, whole or damaged, read as they do without packing.
+    #[test]
+    fn any_file_reads_as_it_would_unpacked() {
+        type Below<'a> = &'a mut dyn FnMut(usize) -> usize;
+        type Make<'a> = &'a mut dyn FnMut(Below) -> String;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let names = ["KeyA", "KeyB", "Space", "Other", "F99", "", "code.exe", "a \\\"b\\\", c.exe", "прог.exe", "\\u0041pp", "😀", "Ctrl+KeyC"];
+        let (mut read, mut refused, mut out_of_order) = (0, 0, 0);
+        for _ in 0..3_000 {
+            // A map in no order, with names that may come twice, and counts around every size.
+            let map = |below: Below, value: Make| {
+                let entries: Vec<_> = (0..below(5)).map(|_| format!("\"{}\":{}", names[below(names.len())], value(below))).collect();
+                format!("{{{}}}", entries.join(","))
+            };
+            let mut count = |below: Below| {
+                let edge = 1u64.checked_shl(7 * below(10) as u32).unwrap_or(u64::MAX);
+                [edge - 1, edge, edge + 1, u64::MAX, 0, below(400) as u64][below(6)].to_string()
+            };
+            let dates = |below: Below, value: Make| {
+                let days: Vec<_> = (0..below(4)).map(|_| format!("\"1970-01-1{}\":{}", below(5), value(below))).collect();
+                format!("{{{}}}", days.join(","))
+            };
+            let days = dates(&mut below, &mut |below| format!(r#"{{"keys_total":{},"keys":{},"mouse":{{"left":{}}}}}"#, count(below), map(below, &mut count), count(below)));
+            let apps = dates(&mut below, &mut |below| map(below, &mut count));
+            let app_keys = dates(&mut below, &mut |below| map(below, &mut |below| map(below, &mut count)));
+            let mut file = format!(r#"{{"days":{days},"apps":{apps},"app_keys":{app_keys}}}"#).into_bytes();
+            match below(4) {
+                0 => file.truncate(below(file.len())),
+                1 => {
+                    let at = below(file.len());
+                    file[at] = b"0,:}{\"x\xff"[below(8)];
+                }
+                _ => {}
+            }
+            let unpacked = serde_json::from_slice::<DaysUnpacked>(&file).map(|days| serde_json::to_string(&days).unwrap());
+            let packed = DaysSaved::read(&file).map(|days| serde_json::to_string(&days).unwrap());
+            assert_eq!(packed.as_ref().ok(), unpacked.as_ref().ok(), "{}", String::from_utf8_lossy(&file));
+            match packed {
+                Ok(saved) => (read, out_of_order) = (read + 1, out_of_order + u32::from(saved.as_bytes() != file)),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(read > 1_500 && refused > 500 && out_of_order > 500, "{read} read, {refused} refused, {out_of_order} not as saved");
+    }
+
+    #[test]
+    fn a_change_to_any_count_or_name_is_noticed() {
+        let file = r#"{"days":{"1970-01-11":{"keys_total":7,"keys":{"F99":300,"KeyA":7},"mouse":{"left":1,"right":0,"middle":0,"back":0,"forward":0,"wheel":0,"hwheel":0,"distance_px":9}}},"apps":{"1970-01-11":{"code.exe":5}}}"#;
+        let days = DaysSaved::read(file.as_bytes()).unwrap();
+        assert!(days.is_saved_as(file.as_bytes()));
+        for at in 0..file.len() {
+            let mut other = file.as_bytes().to_vec();
+            other[at] ^= 1;
+            assert!(!days.is_saved_as(&other), "byte {at}");
+            assert!(!days.is_saved_as(&file.as_bytes()[..at]), "cut off at {at}");
+        }
+        assert!(!days.is_saved_as(format!("{file} ").as_bytes()));
     }
 
     #[test]

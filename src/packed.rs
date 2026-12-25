@@ -22,7 +22,7 @@ pub trait Value: Sized {
     /// One read out of the bytes.
     type Read<'a>: Serialize;
     /// One that can still change.
-    type Open;
+    type Open: PartialEq;
 
     fn put(value: &Self::Open, to: &mut Vec<u8>);
     fn take<'a>(from: &mut &'a [u8]) -> Self::Read<'a>;
@@ -131,7 +131,9 @@ impl<V: Value> From<&BTreeMap<String, V::Open>> for Packed<V> {
     fn from(map: &BTreeMap<String, V::Open>) -> Self {
         let mut bytes = Vec::new();
         put_entries::<V>(map, &mut bytes);
-        Self(bytes.into(), PhantomData)
+        let packed = Self(bytes.into(), PhantomData);
+        debug_assert!(packed.open() == *map, "packing changed something"); // in every test
+        packed
     }
 }
 
