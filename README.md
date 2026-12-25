@@ -83,6 +83,7 @@ The ingest API, sign-in flow (loopback redirect + PKCE) and site are documented 
 | `src/heatmap.rs` | Click and hover heatmaps: binning per display, rendering, and full-size images to save. |
 | `src/backup.rs` | CSV exports, and what a backup holds and how it's checked. |
 | `src/history.rs` | Counts per local day and the keyboard heatmap's date ranges. |
+| `src/sums.rs` | What the past days came to, so a redraw only adds today's counts. |
 | `src/trends.rs` | The Trends page's totals, bars and streaks, from the counts per day. |
 | `src/palette.rs` | The keyboard heatmap's colour ramps and scales, matching the website's. |
 | `src/keyboard.rs` | The 104-key layout and scan-code mapping. |

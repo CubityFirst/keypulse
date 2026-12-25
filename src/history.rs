@@ -404,7 +404,7 @@ fn forget_app<V: Clone>(past: &mut Arc<BTreeMap<Day, BTreeMap<String, V>>>, curr
 }
 
 /// Apps (or shortcuts) counted at all, busiest first; ties go alphabetically.
-fn busiest(counts: BTreeMap<String, u64>) -> Vec<(String, u64)> {
+pub fn busiest(counts: BTreeMap<String, u64>) -> Vec<(String, u64)> {
     let mut counts: Vec<(String, u64)> = counts.into_iter().filter(|(_, n)| *n > 0).collect();
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     counts
@@ -500,6 +500,14 @@ impl DaysView {
         let counts = self.apps_past.values().chain([&self.apps_current]).filter_map(|day| day.get(app)).sum::<u64>();
         // Counted together, but either could be missing from an edited file.
         Some(counts.max(self.app_tally(app, None).keys_total)).filter(|&n| n > 0)
+    }
+
+    /// Whether [`DaysView::kept`] finds anything, without adding it up: stops at the newest day that
+    /// has some.
+    pub fn has_kept(&self, app: &str) -> bool {
+        let counted = |day: &AppCounts| day.get(app).is_some_and(|&n| n > 0);
+        let pressed = |day: &AppKeys| day.get(app).is_some_and(|keys| keys.values().any(|&n| n > 0));
+        counted(&self.apps_current) || self.apps_past.values().rev().any(counted) || pressed(&self.app_keys_current) || self.app_keys_past.values().rev().any(pressed)
     }
 
     /// Drops `app` from this copy; [`DayLog::forget_app`] forgets it for good.
