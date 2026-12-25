@@ -231,7 +231,7 @@ impl DayLog {
     }
 
     /// Files the current day away when `today` is a different one.
-    fn roll(&mut self, today: Day) {
+    pub fn roll(&mut self, today: Day) {
         if today == self.today {
             return;
         }

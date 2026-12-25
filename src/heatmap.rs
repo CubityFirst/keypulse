@@ -164,7 +164,8 @@ struct Layers {
 /// Owned by the sync thread.
 pub struct Heatmap {
     saved: HeatSaved,
-    monitors: Vec<Monitor>,
+    /// The displays connected now, each with its [`Monitor::key`], as every rest looks one up.
+    monitors: Vec<(String, Monitor)>,
     images: BTreeMap<String, Layers>,
     /// Changed since the last save.
     unsaved: bool,
@@ -186,7 +187,7 @@ impl Heatmap {
     pub fn replace(&mut self, saved: HeatSaved) {
         let monitors = std::mem::take(&mut self.monitors);
         self.saved = Self::new(saved).saved;
-        self.set_monitors(monitors);
+        self.set_monitors(monitors.into_iter().map(|(_, m)| m).collect());
         self.unsaved = true;
         self.stale = true;
     }
@@ -209,15 +210,14 @@ impl Heatmap {
     pub fn set_monitors(&mut self, mut monitors: Vec<Monitor>) -> bool {
         monitors.retain(|m| m.w > 0 && m.h > 0);
         monitors.sort_by_key(|m| (m.x, m.y));
-        if monitors == self.monitors {
+        if monitors.iter().eq(self.monitors.iter().map(|(_, m)| m)) {
             return false;
         }
-        for m in &monitors {
-            let key = m.key();
+        self.monitors = monitors.into_iter().map(|m| (m.key(), m)).collect();
+        for (key, m) in &self.monitors {
             self.saved.displays.entry(key.clone()).or_insert_with(|| Grid::for_size(m.w, m.h));
-            self.images.entry(key).or_insert_with(|| Layers { clicks: Pixels::new(), hover: Pixels::new() });
+            self.images.entry(key.clone()).or_insert_with(|| Layers { clicks: Pixels::new(), hover: Pixels::new() });
         }
-        self.monitors = monitors;
         self.stale = true;
         true
     }
@@ -229,10 +229,10 @@ impl Heatmap {
         };
         // A pointer pushed against the edge of the desktop is reported just past it while it
         // moves, so a rest counts on the nearest display. Clicks are always reported on one.
-        let on = self.monitors.iter().find(|m| m.contains(x, y));
-        let nearest = || self.monitors.iter().min_by_key(|m| m.distance(x, y));
-        let Some(monitor) = on.or_else(|| nearest().filter(|_| matches!(event, Event::Dwell { .. }))) else { return };
-        let Some(grid) = self.saved.displays.get_mut(&monitor.key()) else { return };
+        let on = self.monitors.iter().find(|(_, m)| m.contains(x, y));
+        let nearest = || self.monitors.iter().min_by_key(|(_, m)| m.distance(x, y));
+        let Some((key, monitor)) = on.or_else(|| nearest().filter(|_| matches!(event, Event::Dwell { .. }))) else { return };
+        let Some(grid) = self.saved.displays.get_mut(key) else { return };
         let cell = grid.cell(monitor, x, y);
         match event {
             Event::Click { .. } => grid.clicks[cell] += 1,
@@ -256,10 +256,7 @@ impl Heatmap {
         let shown: Vec<(&Monitor, &Grid, &Layers)> = self
             .monitors
             .iter()
-            .filter_map(|m| {
-                let key = m.key();
-                Some((m, self.saved.displays.get(&key)?, self.images.get(&key)?))
-            })
+            .filter_map(|(key, m)| Some((m, self.saved.displays.get(key)?, self.images.get(key)?)))
             .collect();
         let clicks: Vec<Vec<f32>> = shown.iter().map(|(_, g, _)| blur_counts(&g.clicks, g.cols, g.rows, CLICK_SIGMA)).collect();
         let hover: Vec<Vec<f32>> = shown.iter().map(|(_, g, _)| blur_counts(&g.dwell_ms, g.cols, g.rows, HOVER_SIGMA)).collect();
@@ -584,6 +581,47 @@ mod tests {
 
         let (_, _, at) = draw(vec![displays[1].clone()], Layer::Hover);
         assert_eq!(at(480, 90), 20, "clicks aren't on the hover picture");
+    }
+
+    #[test]
+    fn counts_follow_each_display_as_the_layout_changes() {
+        let at = |device: &str, x, w, h| Monitor { device: device.into(), x, y: 0, w, h, primary: x == 0 };
+        let count = |heat: &Heatmap| heat.saved().displays.iter().map(|(key, g)| (key.clone(), g.clicks.iter().sum(), g.dwell_ms.iter().sum())).collect::<Vec<(String, u64, u64)>>();
+        // A click on whatever is at the left, and a rest just past the right edge of the desktop.
+        let both = |heat: &mut Heatmap| {
+            heat.record(Event::Click { x: 0, y: 0 });
+            heat.record(Event::Dwell { x: 5_000, y: 0, ms: 1 });
+        };
+        let mut heat = Heatmap::new(HeatSaved::default());
+        both(&mut heat); // before the displays are known: nowhere to count it
+        heat.set_monitors(vec![at("A", 0, 1920, 1080), at("B", 1920, 1920, 1080)]);
+        both(&mut heat);
+        assert_eq!(count(&heat), [("A@1920x1080".into(), 1, 0), ("B@1920x1080".into(), 0, 1)]);
+        heat.set_monitors(vec![at("B", 0, 1920, 1080), at("A", 1920, 1920, 1080)]); // moved past each other
+        both(&mut heat);
+        assert_eq!(count(&heat), [("A@1920x1080".into(), 1, 1), ("B@1920x1080".into(), 1, 1)]);
+        heat.set_monitors(vec![at("B", 0, 1280, 720), at("C", 1280, 1920, 1080)]); // resized, and swapped for another
+        both(&mut heat);
+        let (a, b) = (("A@1920x1080".to_owned(), 1, 1), ("B@1920x1080".to_owned(), 1, 1));
+        assert_eq!(count(&heat), [a.clone(), ("B@1280x720".into(), 1, 0), b.clone(), ("C@1920x1080".into(), 0, 1)]);
+        let backup = heat.saved().clone();
+        heat.set_monitors(vec![at("A", 0, 1920, 1080)]); // back as it was, alone
+        both(&mut heat);
+        assert_eq!(count(&heat)[0], ("A@1920x1080".into(), 2, 2));
+
+        // A backup from before: the display connected now carries on from there.
+        heat.replace(backup);
+        both(&mut heat);
+        assert_eq!((count(&heat)[0].clone(), heat.saved().displays.len()), (("A@1920x1080".into(), 2, 2), 4));
+        // One that never saw it.
+        heat.replace(HeatSaved::default());
+        both(&mut heat);
+        assert_eq!(count(&heat), [a]);
+        heat.clear(Layer::Clicks);
+        both(&mut heat);
+        assert_eq!(count(&heat), [("A@1920x1080".into(), 1, 2)]);
+        let view = heat.render();
+        assert_eq!((view.displays.len(), view.clicks, view.dwell_ms), (1, 1, 2));
     }
 
     #[test]

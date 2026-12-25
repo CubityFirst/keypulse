@@ -160,7 +160,10 @@ pub struct Engine {
     dirty: bool,
     /// `config.json` couldn't be saved; it's tried again with the counts.
     config_unsaved: bool,
-    last_activity: u64,
+    /// The counters as a tick last read them, and their [`crate::stats::Counters::activity`] then.
+    /// That's `None` once they've been drained: counting from zero, they can add up to the same.
+    pending: Tally,
+    last_activity: Option<u64>,
     last_save: Instant,
     /// When to save the heatmaps next, if they've changed.
     next_heat_save: Instant,
@@ -267,7 +270,8 @@ impl Engine {
             error: None,
             dirty: false,
             config_unsaved: false,
-            last_activity: 0,
+            pending: Tally::default(),
+            last_activity: Some(0),
             last_save: Instant::now(),
             next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
@@ -415,9 +419,18 @@ impl Engine {
         self.collect_apps();
         self.collect_shortcuts();
         let now = now_ms();
-        let pending = self.shared.counters.snapshot();
-        if let Some(reason) = seal_reason(&pending, now - self.saved.batch_started_at, &self.config) {
-            if reason == SealReason::Interval && !pending.has_input() {
+        // Reading every counter five times a second adds up, so only when something was counted.
+        let activity = Some(self.shared.counters.activity());
+        if activity != self.last_activity {
+            self.last_activity = activity;
+            self.pending = self.shared.counters.snapshot();
+            self.days.credit(&self.pending, history::today());
+            self.dirty = true;
+        } else {
+            self.days.roll(history::today()); // midnight passes all the same
+        }
+        if let Some(reason) = seal_reason(&self.pending, now - self.saved.batch_started_at, &self.config) {
+            if reason == SealReason::Interval && !self.pending.has_input() {
                 // Nothing typed, clicked or scrolled (away overnight, say): push nothing and
                 // start a new interval, keeping any pointer travel for the next batch.
                 self.saved.batch_started_at = now;
@@ -432,13 +445,7 @@ impl Engine {
         self.poll_account();
         self.start_account_check();
         self.collect_heat();
-        self.days.credit(&self.shared.counters.snapshot(), history::today());
 
-        let activity = self.shared.counters.activity();
-        if activity != self.last_activity {
-            self.last_activity = activity;
-            self.dirty = true;
-        }
         if self.dirty && self.last_save.elapsed() >= SAVE_EVERY {
             self.save_counts();
         }
@@ -566,6 +573,7 @@ impl Engine {
         if tally.is_empty() {
             return;
         }
+        self.last_activity = None;
         let apps = std::mem::take(&mut self.saved.pending_apps);
         self.saved.lifetime.add(&tally);
         self.saved.outbox.push(Batch {
@@ -1524,6 +1532,146 @@ mod tests {
         e.try_restore(&undo, None, 0).unwrap();
         assert_eq!(counted(&mut e), (15, 15));
         assert_eq!(counted(&mut engine(&dir)), (15, 15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An engine at the start of an interval that has ticked, so the next tick finds nothing new.
+    fn ticking(dir: &std::path::Path) -> Engine {
+        let mut e = engine(dir);
+        e.saved.batch_started_at = now_ms();
+        e.tick();
+        e
+    }
+
+    /// Keys ever, and keys today, as the window gets them when it's opened now.
+    fn shown(e: &mut Engine) -> (u64, u64) {
+        e.last_days_publish = None;
+        e.publish();
+        e.publish_days();
+        (e.last_snapshot.as_ref().unwrap().lifetime_keys, e.last_days_view.as_ref().unwrap().current.keys_total)
+    }
+
+    #[test]
+    fn a_quiet_tick_reads_no_counters_and_the_day_still_ends() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        let yesterday = history::today() - 1;
+        let days = [(history::format(yesterday), Tally { keys_total: 3, ..Tally::default() })].into();
+        e.days = DayLog::new(history::DaysSaved { days, ..Default::default() }, Tally::default(), yesterday);
+        e.pending.mouse.left = 7; // not what the counters say
+        e.tick();
+        assert_eq!(e.pending.mouse.left, 7);
+        assert!(!e.dirty);
+        let view = e.days.view(Default::default());
+        assert_eq!((view.today, view.current.keys_total, view.past[&yesterday].keys_total), (yesterday + 1, 0, 3));
+        type_keys(&e, 2);
+        e.tick();
+        assert_eq!(shown(&mut e), (2, 2));
+        assert!(e.dirty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn quiet_ticks_still_seal_what_was_counted_before() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        let last = |e: &Engine| e.saved.outbox.last().map(|b| (b.reason, b.tally.keys_total, b.tally.mouse.distance_px));
+        e.config.push_every_keys = 10;
+        type_keys(&e, 9);
+        e.shared.counters.distance(50);
+        e.tick();
+        e.tick();
+        assert_eq!(last(&e), None);
+        type_keys(&e, 1);
+        e.tick();
+        assert_eq!(last(&e), Some((SealReason::Threshold, 10, 50)), "at the first tick after reaching it");
+        type_keys(&e, 5);
+        e.tick();
+        e.config.push_every_keys = 5; // in Settings, with nothing typed since
+        e.tick();
+        assert_eq!(last(&e), Some((SealReason::Threshold, 5, 0)));
+        e.shared.counters.distance(MAX_PER_BATCH);
+        e.tick();
+        assert_eq!(last(&e), Some((SealReason::Threshold, 0, MAX_PER_BATCH)));
+
+        // The interval is up: nothing to push, then travel alone, which is kept for a click.
+        let interval_up = |e: &mut Engine| {
+            e.tick();
+            e.saved.batch_started_at = 1;
+            e.tick();
+            assert!(e.saved.batch_started_at > 1, "a new one starts");
+        };
+        interval_up(&mut e);
+        e.shared.counters.distance(20);
+        interval_up(&mut e);
+        assert_eq!((e.saved.outbox.len(), e.shared.counters.snapshot().mouse.distance_px), (3, 20));
+        e.shared.counters.button(crate::keyboard::MouseButton::Left);
+        interval_up(&mut e);
+        assert_eq!(last(&e), Some((SealReason::Interval, 0, 20)));
+        assert!(e.shared.counters.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn as_much_counted_after_the_counters_were_emptied_isnt_missed() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        let type_ten = |e: &mut Engine| {
+            type_keys(e, 10);
+            e.tick();
+            assert!(e.dirty);
+            shown(e)
+        };
+        assert_eq!(type_ten(&mut e), (10, 10));
+        e.push_now();
+        assert_eq!(type_ten(&mut e), (20, 20));
+        let backup = e.contents(None, 0);
+        assert_eq!(type_ten(&mut e), (30, 30));
+        e.try_restore(&backup, None, 0).unwrap();
+        assert_eq!(shown(&mut e), (20, 20));
+        assert_eq!(type_ten(&mut e), (30, 30));
+        e.reset_totals();
+        assert_eq!(shown(&mut e), (0, 0));
+        assert_eq!(type_ten(&mut e), (10, 10));
+
+        // After a restart, what was pending counts once and still goes when the interval is up.
+        e.save_everything();
+        let mut e = ticking(&dir);
+        assert_eq!(shown(&mut e), (10, 10));
+        e.saved.batch_started_at = 1;
+        e.tick();
+        assert_eq!(e.saved.outbox.last().unwrap().tally.keys_total, 10);
+        assert_eq!(shown(&mut e), (10, 10));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_press_during_a_tick_is_read_by_the_next_one() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        e.last_save = Instant::now() + SAVE_EVERY; // saving reads the counters too
+        let (tick, ticks) = std::sync::mpsc::channel::<usize>();
+        let (press, presses) = std::sync::mpsc::channel();
+        let shared = e.shared.clone();
+        let hook = std::thread::spawn(move || {
+            for n in ticks {
+                (0..n % 100 * 5).for_each(|_| std::hint::spin_loop()); // so they land all through it
+                shared.counters.key(Some(n % KEYS.len()));
+                press.send(()).unwrap();
+            }
+        });
+        for n in 1..=500 {
+            type_keys(&e, 1); // or the tick would have nothing to read
+            tick.send(n).unwrap();
+            e.tick();
+            presses.recv().unwrap();
+            e.tick();
+            let pressed = 2 * n as u64;
+            assert_eq!((e.pending.keys_total, e.pending.keys.values().sum::<u64>()), (pressed, pressed));
+        }
+        drop(tick);
+        hook.join().unwrap();
+        assert_eq!(e.days.view(Default::default()).current, e.shared.counters.snapshot());
         let _ = std::fs::remove_dir_all(dir);
     }
 
