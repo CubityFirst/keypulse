@@ -401,6 +401,14 @@ impl PartialEq for DaysView {
 }
 
 impl DaysView {
+    /// Whether `other` differs from this in pointer travel at most.
+    pub fn same_but_travel(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.current.mouse.distance_px = self.current.mouse.distance_px;
+        other.lifetime.mouse.distance_px = self.lifetime.mouse.distance_px;
+        *self == other
+    }
+
     /// Everything counted in `span` (first and last day), or ever with `None`.
     pub fn tally(&self, span: Option<(Day, Day)>) -> Tally {
         let Some((first, last)) = span else { return self.lifetime.clone() };
@@ -645,6 +653,17 @@ mod tests {
         let mut t = Tally { keys_total: n, ..Tally::default() };
         t.keys.insert(code.into(), n);
         t
+    }
+
+    #[test]
+    fn travel_alone_is_told_apart() {
+        let view = DaysView { current: keys("KeyA", 1), lifetime: keys("KeyA", 5), ..DaysView::default() };
+        let mut moved = view.clone();
+        moved.current.mouse.distance_px += 100;
+        moved.lifetime.mouse.distance_px += 100;
+        assert!(view != moved && view.same_but_travel(&moved));
+        moved.current.mouse.left += 1;
+        assert!(!view.same_but_travel(&moved));
     }
 
     #[test]
