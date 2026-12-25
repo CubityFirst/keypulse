@@ -44,6 +44,6 @@ inherits = "dev"
 debug = 0
 incremental = true
 
+# No `lto`: it recompiled all of Rune at every link, which was most of a release's build time.
 [profile.release]
-lto = "thin"
 strip = true
