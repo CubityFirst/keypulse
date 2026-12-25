@@ -361,6 +361,7 @@ impl Engine {
                     self.collect_apps(); // so what came before the press is cleared with it
                     self.days.clear_apps();
                     self.save();
+                    self.store.remove_unreadable_days();
                     self.store.edit_before_restore(|copy| {
                         copy.days.apps.clear();
                         copy.days.app_keys.clear();
@@ -390,6 +391,7 @@ impl Engine {
                     self.collect_shortcuts(); // so what came before the press is cleared with it
                     self.days.clear_shortcuts();
                     self.save();
+                    self.store.remove_unreadable_days();
                     self.store.edit_before_restore(|copy| copy.days.shortcuts.clear());
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -622,6 +624,7 @@ impl Engine {
         self.saved.lifetime = Default::default();
         self.days.clear(); // or a week could add up to more than all time
         self.save();
+        self.store.remove_unreadable_days();
         self.store.edit_before_restore(|copy| {
             copy.lifetime = Default::default();
             copy.days.days.clear();
@@ -1923,6 +1926,37 @@ mod tests {
             assert_eq!(counted(&mut engine(&dir)), if reset { (0, 0) } else { (9, 5) });
             let view = engine(&dir).days.view(Default::default());
             assert_eq!((view.has_apps(), view.has_shortcuts()), (!gone.contains(&"code.exe"), !gone.contains(&"Ctrl+KeyC")));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn clearing_history_deletes_the_unreadable_one_that_was_kept() {
+        let layer = heatmap::Layer::Clicks;
+        let commands = [
+            (Some(Command::ClearAppHistory), true),
+            (Some(Command::ClearShortcuts), true),
+            (Some(Command::ResetTotals), true),
+            (Some(Command::ForgetApp("game.exe".into())), false),
+            (Some(Command::ClearHeatmap(layer)), false),
+            (None, false),
+        ];
+        for (n, (command, deletes)) in commands.into_iter().enumerate() {
+            let dir = temp_dir();
+            let mut e = engine_with_everything(&dir);
+            let others = ["state.json.bad", "words.json.bad", "heatmap.json.bad", "config.json.bad"];
+            for name in others.into_iter().chain(["days.json.bad"]) {
+                std::fs::write(dir.join(name), "kept").unwrap();
+            }
+            let (commands, received) = std::sync::mpsc::channel();
+            e.commands = received;
+            command.into_iter().for_each(|command| commands.send(command).unwrap());
+            drop(commands); // so it stops, saving on the way out
+            e.serve();
+            assert_eq!(dir.join("days.json.bad").exists(), !deletes, "{n}");
+            for name in others.into_iter().chain(["days.json", "state.json"]) {
+                assert!(dir.join(name).exists(), "{n}: only that one: {name}");
+            }
             let _ = std::fs::remove_dir_all(dir);
         }
     }

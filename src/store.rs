@@ -434,6 +434,14 @@ impl Store {
         }
     }
 
+    /// Deletes an unreadable `days.json` that was kept ([`Store::read_with`]): it can't be edited, so
+    /// the history that was cleared would still be in it.
+    pub fn remove_unreadable_days(&self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join("days.json.bad"));
+        }
+    }
+
     /// The words never to show or count. In the OS credential store, not a file: one of them may
     /// be from a password. An error means there may be some that couldn't be read. Blocks.
     pub fn load_hidden(&self) -> Result<Hidden, String> {
