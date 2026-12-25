@@ -276,10 +276,12 @@ pub struct Shared {
     pub counters: Counters,
     /// Glow level (0–1) per key, mouse button and the wheel; see [`crate::keyboard::GLOW_COUNT`].
     pub glows: Vec<Live<f32>>,
-    /// Whether the window is on screen, not minimised and not behind a borderless one ([`crate::covered`]),
-    /// though every so often it's true behind one too.
-    /// Keys only light up, and new counts only go to the window, while it is.
+    /// Whether the window is on screen, not minimised and not behind a borderless one ([`crate::covered`]).
+    /// Keys only light up while it is.
     pub visible: AtomicBool,
+    /// Goes up each time the window is due what's new: every tick while it's `visible`, and now and then
+    /// behind a borderless one. A count, so a thread that looks at its own pace can't miss one.
+    pub showings: AtomicU64,
     /// The window is on the Screen page, the only one that draws the heatmap images.
     pub screen_open: AtomicBool,
     /// Advanced Tracking is on: key presses also go to the words thread ([`crate::words`]).
@@ -306,6 +308,7 @@ impl Default for Shared {
             counters: Counters::default(),
             glows: (0..GLOW_COUNT).map(|_| Live::new(0.0)).collect(),
             visible: AtomicBool::new(false),
+            showings: AtomicU64::new(0),
             screen_open: AtomicBool::new(false),
             advanced: AtomicBool::new(false),
             advanced_toggles: AtomicU64::new(0),
