@@ -17,8 +17,6 @@ serde_json = "1"
 sha2 = "0.11.3"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(windows)'.dependencies]
 # Rune's per-user install (Start menu shortcut, Settings › Apps entry, uninstall) and its updater,
 # which checks GitHub releases for a signed `latest.json` (`update.rs`). Same revision as `rune`.
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["win-install", "in-app", "net", "ed25519"] }
@@ -29,7 +27,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -39,11 +39,19 @@ windows-sys = { version = "0.61", features = [
 # lean `win-resources` feature pulls nothing else into the build script. Same revision as `rune`.
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "5ddf09951a2c828fb33f9e4dab145f8a708a73ad", default-features = false, features = ["win-resources"] }
 
+# Enough debug info for keypulse's file names and line numbers in backtraces. Full debug info took three times the disk
+# space and linking time, and is only of use in a debugger: `CARGO_PROFILE_DEV_DEBUG=full` brings back keypulse's own.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
 incremental = true
 
+# No `lto`: it recompiled all of Rune at every link, which was most of a release's build time.
 [profile.release]
-lto = "thin"
 strip = true

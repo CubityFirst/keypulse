@@ -8,7 +8,10 @@ export class Raw {
 export const raw = (s: string) => new Raw(s);
 
 export function escape(value: unknown): string {
-	return String(value)
+	const s = String(value);
+	// Nearly every value is a number or a plain word. Looking first is far cheaper than five replacements.
+	if (!/[&<>"']/.test(s)) return s;
+	return s
 		.replaceAll("&", "&amp;")
 		.replaceAll("<", "&lt;")
 		.replaceAll(">", "&gt;")
@@ -37,6 +40,14 @@ const fullFmt = new Intl.NumberFormat("en");
 
 export const compact = (n: number) => (n < 10_000 ? fullFmt.format(n) : compactFmt.format(n));
 export const full = (n: number) => fullFmt.format(n);
+
+const roundedFmt = new Intl.NumberFormat("en", { maximumSignificantDigits: 2 });
+
+/** For public pages: like {@link compact}, but never exact, whatever the size. */
+export function rounded(n: number): string {
+	if (n >= 1000) return compactFmt.format(n);
+	return n > 0 && n < 100 ? "under 100" : roundedFmt.format(n);
+}
 
 /**
  * Pixel density assumed when turning pointer travel into a real distance. We only know pixels, so

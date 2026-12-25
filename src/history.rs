@@ -269,6 +269,11 @@ impl DayLog {
         std::mem::take(&mut self.unsaved)
     }
 
+    /// The save after [`Self::take_unsaved`] failed: there's still something to save.
+    pub fn still_unsaved(&mut self) {
+        self.unsaved = true;
+    }
+
     pub fn to_saved(&self) -> DaysSaved {
         let mut days: BTreeMap<String, Tally> = self.past.iter().map(|(&day, tally)| (format(day), tally.clone())).collect();
         if !nothing(&self.current) {
@@ -587,7 +592,6 @@ pub fn today() -> Day {
     from_civil(y, m, d)
 }
 
-#[cfg(windows)]
 #[allow(unsafe_code)]
 fn local_date() -> (i64, u32, u32) {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
@@ -596,12 +600,6 @@ fn local_date() -> (i64, u32, u32) {
     // SAFETY: GetLocalTime only fills in the SYSTEMTIME it's given, which lives on this stack.
     unsafe { GetLocalTime(&mut t) };
     (t.wYear as i64, t.wMonth as u32, t.wDay as u32)
-}
-
-/// Elsewhere, UTC.
-#[cfg(not(windows))]
-fn local_date() -> (i64, u32, u32) {
-    civil(crate::stats::now_ms().div_euclid(86_400_000))
 }
 
 /// The day of a calendar date (Howard Hinnant's `days_from_civil`).

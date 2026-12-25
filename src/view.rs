@@ -725,10 +725,20 @@ fn presses(n: u64, one: &str, many: &str) -> String {
     format!("{} {}", group(n), if n == 1 { one } else { many })
 }
 
+/// How often each key `board` draws was pressed. The others stay at zero: next to a busy one, all the
+/// keys drawn would look unused.
+fn drawn_counts(board: &Board, used: &Tally) -> Vec<u64> {
+    let mut counts = vec![0; KEYS.len()];
+    for cap in &board.caps {
+        counts[cap.key] = used.keys.get(KEYS[cap.key].code).copied().unwrap_or(0);
+    }
+    counts
+}
+
 fn keyboard(s: &State, used: &Tally, m: &Mono) -> El {
     let board = keyboard::board(s.config.keyboard);
     let u = U.min(KEYBOARD_MAX_W / board.width);
-    let counts: Vec<u64> = KEYS.iter().map(|key| used.keys.get(key.code).copied().unwrap_or(0)).collect();
+    let counts = drawn_counts(&board, used);
     let levels = heat_levels(&counts, s.config.heat_scale);
     let mut el = el().key("keyboard").role("group").label("Keyboard").size(board.width * u - key_gap(u), board.height * u - key_gap(u));
     let mut seen = vec![false; KEYS.len()];
@@ -918,11 +928,14 @@ fn pick_range(s: &mut State, range: Range) {
     }
 }
 
-/// Starts the Custom dates on the last 7 days, unless some were typed.
+/// Starts the Custom dates on the last 7 days, unless some were typed. Dates filled in on an earlier
+/// day move up.
 fn fill_custom_dates(s: &mut State) {
-    if s.range_from.text.is_empty() && s.range_to.text.is_empty() {
-        s.range_from = TextEdit::new(history::format(s.days.today - 6));
-        s.range_to = TextEdit::new(history::format(s.days.today));
+    let now = [&s.range_from.text, &s.range_to.text];
+    if now.iter().all(|date| date.is_empty()) || now == s.range_filled.each_ref() {
+        s.range_filled = [s.days.today - 6, s.days.today].map(history::format);
+        let [from, to] = s.range_filled.each_ref().map(TextEdit::new);
+        (s.range_from, s.range_to) = (from, to);
     }
 }
 
@@ -955,6 +968,9 @@ const TREND_BAR_MAX: f32 = 44.0;
 /// About how many dates fit under the chart.
 const TREND_DATES: usize = 8;
 
+/// Shown in place of what a Custom range covers while one of its dates isn't one.
+const NOT_A_DATE: (&str, &str) = ("That isn't a date", "Type dates like 2026-12-24.");
+
 /// The Trends page: totals, the average and best day, and the streak, over a chart of the picked
 /// metric, with the range picker under it.
 fn trends_page(s: &State, m: &Mono) -> El {
@@ -986,7 +1002,7 @@ fn trends_page(s: &State, m: &Mono) -> El {
             .child(trend_chart(s, trend, m)),
         None => {
             let (title, detail) = if s.trend_span == Span::Custom && custom.is_none() {
-                ("That isn't a date", "Type dates like 2026-12-24.")
+                NOT_A_DATE
             } else if s.days.past.is_empty() && s.days.current.is_empty() {
                 ("Listening…", "Days show up here as you type, click and scroll.")
             } else {
@@ -1358,7 +1374,9 @@ fn picture_inks(m: &Mono) -> heatmap::Inks {
 #[allow(clippy::too_many_arguments)]
 fn glowing(key: String, at: (f32, f32), size: (f32, f32), radius: f32, label: &'static str, glow: &Live<f32>, heat: (f32, String), m: &Mono) -> El {
     let (level, help) = heat;
-    let cap = el().key(key).label(if label.is_empty() { "key" } else { label });
+    // With nothing drawn on it, it's named after its tooltip: "Back button: 5 presses".
+    let name = if label.is_empty() { help.split(':').next().filter(|name| !name.is_empty()).unwrap_or("key") } else { label };
+    let cap = el().key(key).label(name.to_owned());
     let cap = if help.is_empty() { cap } else { cap.help(help) };
     cap.absolute(at.0, at.1)
         .size(size.0, size.1)
@@ -1974,7 +1992,7 @@ impl Danger {
 
     fn detail(self) -> &'static str {
         match self {
-            Danger::Totals => "Zeroes the totals above and the keyboard heatmap. Counts not yet pushed still upload.",
+            Danger::Totals => "Zeroes the totals above, the keyboard heatmap and Trends. Counts not yet pushed still upload.",
             Danger::Clicks => "Forgets where you clicked, on every display.",
             Danger::Hover => "Forgets where the pointer rested, on every display.",
             Danger::Words => "Forgets the words, phrases and sentences Advanced tracking counted.",
@@ -2184,7 +2202,7 @@ fn exclude_tab(s: &State, m: &Mono) -> El {
             .focusable(true)
             .hover_fill(m.key_hover);
         if n > 0 {
-            option = option.child(text(format!("{} keys", group(n))).font(SMALL.mono()).color(m.label));
+            option = option.child(text(presses(n, "key", "keys")).font(SMALL.mono()).color(m.label));
         }
         let option = option.child(text("Exclude").font(SMALL).color(m.dim).px(4.0));
         seen = seen.child(option.on_press(move |s: &mut State, tx: &mut Tx| exclude(s, &app, tx)));
@@ -2255,9 +2273,9 @@ const EXCLUDE_ROW_H: f32 = 26.0;
 /// without answering keeps it.
 fn exclude_ask(s: &State, app: &str, m: &Mono) -> El {
     let label = app_label(app);
-    let kept = group(s.days.kept(app).unwrap_or_default());
+    let kept = presses(s.days.kept(app).unwrap_or_default(), "key", "keys");
     let mut detail = format!(
-        "keypulse has already kept {kept} keys pressed in it on this computer: how many each day, and which. \
+        "keypulse has already kept {kept} pressed in it on this computer: how many each day, and which. \
          Deleting them can't be undone. If you keep them, they stay on the Apps and Keys pages, and you can delete them later from this tab.\n\n\
          Counts already on the website stay there either way. Any still waiting to upload won't be sent under its name."
     );
@@ -2334,6 +2352,7 @@ fn toggle_start_with_windows(s: &mut State) {
     if s.commands.is_none() {
         return; // Headless: don't touch the system.
     }
+    s.settings_message = None; // An earlier try's error.
     match install::set_start_with_windows(!s.start_with_windows.is_enabled()) {
         Ok(status) => s.start_with_windows = status,
         Err(err) => s.settings_message = Some(err),
@@ -2574,7 +2593,7 @@ pub struct HideForm {
 }
 
 impl HideForm {
-    fn close(&mut self) {
+    pub fn close(&mut self) {
         *self = Self { count: self.count, locked: self.locked, ..Self::default() };
     }
 }
@@ -2680,11 +2699,13 @@ fn words_page(s: &State, m: &Mono) -> El {
                     .wrap(),
             )
             .child(button("words/hide/clear", if s.hide.confirm { "Press again to unhide" } else { "Unhide all" }, m, |s: &mut State| {
+                s.hide.message = None;
                 if s.hide.confirm {
                     s.send_words(words::Command::UnhideAll);
                 }
                 s.hide.confirm = !s.hide.confirm;
-            }));
+            }))
+            .children(s.hide.message.clone().map(|message| text(message).key("words/hide/message").font(SMALL).color(m.dim).wrap()));
     }
     if w.maps.is_empty() {
         return col()
@@ -2741,9 +2762,12 @@ fn shortcuts_page(s: &State, m: &Mono) -> El {
             )
             .child(turn_on(m));
     }
-    let counted = picked_span(s).map(|span| s.days.shortcuts(span)).unwrap_or_default();
+    let span = picked_span(s);
+    let counted = span.map(|span| s.days.shortcuts(span)).unwrap_or_default();
     let list = if counted.is_empty() {
-        let (title, detail) = if !s.config.track_shortcuts {
+        let (title, detail) = if span.is_err() {
+            NOT_A_DATE
+        } else if !s.config.track_shortcuts {
             ("No shortcuts counted on these days", "Pick another range.")
         } else if s.days.has_shortcuts() {
             ("No shortcuts counted on these days", "Pick another range, or press some.")
@@ -2867,9 +2891,12 @@ fn apps_page(s: &State, m: &Mono) -> El {
             )
             .child(button("apps/turn-on", "Turn on app tracking", m, |s: &mut State| s.set_track_apps(true)));
     }
-    let apps = picked_span(s).map(|span| s.days.apps(span)).unwrap_or_default();
+    let span = picked_span(s);
+    let apps = span.map(|span| s.days.apps(span)).unwrap_or_default();
     let list = if apps.is_empty() {
-        let (title, detail) = if !s.config.track_apps {
+        let (title, detail) = if span.is_err() {
+            NOT_A_DATE
+        } else if !s.config.track_apps {
             ("Nothing typed in an app on these days", "Pick another range.")
         } else if s.days.has_apps() {
             ("Nothing typed in an app on these days", "Pick another range, or type something.")
@@ -2912,7 +2939,7 @@ fn app_list(apps: &[(String, u64)], tracking: bool, m: &Mono) -> El {
         shown.push((format!("{n} more app{}", if n == 1 { "" } else { "s" }), None, rest.iter().map(|(_, n)| n).sum()));
     }
     let most = shown.iter().map(|(_, _, n)| *n).max().unwrap_or(1).max(1);
-    let summary = format!("{} keys in {} app{}", group(total), apps.len(), if apps.len() == 1 { "" } else { "s" });
+    let summary = format!("{} in {} app{}", presses(total, "key", "keys"), apps.len(), if apps.len() == 1 { "" } else { "s" });
     let summary = if tracking { summary } else { format!("{summary} · app tracking is off") };
     let mut list = col()
         .key("apps/list")
@@ -2925,9 +2952,10 @@ fn app_list(apps: &[(String, u64)], tracking: bool, m: &Mono) -> El {
     for (i, (label, app, n)) in shown.into_iter().enumerate() {
         let share = n as f64 / total as f64 * 100.0;
         let share = if share < 0.1 { format!("{share:.2}%") } else { format!("{share:.1}%") };
+        let keys = presses(n, "key", "keys");
         let help = match app {
-            Some(app) if app != label => format!("{label}: {} keys, {share} · {app}", group(n)),
-            _ => format!("{label}: {} keys, {share}", group(n)),
+            Some(app) if app != label => format!("{label}: {keys}, {share} · {app}"),
+            _ => format!("{label}: {keys}, {share}"),
         };
         list = list.child(
             row()
@@ -3105,14 +3133,14 @@ fn phrases(w: &WordView, m: &Mono) -> El {
 
 fn words_caption(w: &WordView) -> String {
     let mut parts = vec![
-        format!("{} words", group(w.words_total)),
+        presses(w.words_total, "word", "words"),
         format!("{} different", group(w.unique)),
     ];
     if let Some(wpm) = w.wpm() {
         parts.push(format!("{wpm} wpm while typing"));
     }
     if let Some(accuracy) = w.accuracy() {
-        parts.push(format!("{accuracy}% of keystrokes kept"));
+        parts.push(format!("{}% of keystrokes were corrections", 100 - accuracy));
     }
     parts.push("stays on this computer".into());
     parts.join(" · ")
@@ -3132,6 +3160,7 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
     };
     let Some(commands) = s.commands.clone() else { return };
     let Some(endpoint) = s.config.endpoint_url() else {
+        s.advanced_setup = true; // Where the URL is.
         fail(s, "Enter a valid ingest URL first.".into());
         return;
     };
@@ -3172,7 +3201,11 @@ fn sign_in(s: &mut State, tx: &mut Tx) {
 /// on closing settings. `loud` says "Saving…" and then "Saved."; problems are always said.
 /// Leaves the push cadence as typed.
 fn commit_account(s: &mut State, loud: bool) -> bool {
-    let device_name = s.device_name.text.trim().to_owned();
+    let mut device_name = s.device_name.text.trim().to_owned();
+    if device_name.is_empty() {
+        device_name = Config::default().device_name; // The server refuses counts without one.
+        s.device_name = TextEdit::new(device_name.as_str());
+    }
     let endpoint = s.endpoint.text.trim().to_owned();
     let url_ok = endpoint.is_empty() || Config { endpoint: endpoint.clone(), ..Config::default() }.endpoint_url().is_some();
     if !url_ok {
@@ -3314,7 +3347,7 @@ fn account_badge(s: &State, m: &Mono, solid: bool) -> Option<El> {
         .child(words)
         .role("button")
         .label("Account settings")
-        .help(format!("Signed in to keypulse.cubityfir.st as {name}"))
+        .help(format!("Signed in as {name}"))
         .focusable(true)
         .on_press(|s: &mut State| {
             s.open_settings(SettingsTab::Account);
@@ -3434,7 +3467,11 @@ pub fn metres(px: u64) -> f64 {
 /// Pointer travel as the header writes it.
 pub fn travel(px: u64) -> String {
     let metres = metres(px);
-    if metres >= 1000.0 { format!("{:.2} km", metres / 1000.0) } else { format!("{metres:.0} m") }
+    match metres {
+        1000.0.. => format!("{:.2} km", metres / 1000.0),
+        1.0.. => format!("{metres:.0} m"),
+        _ => format!("{:.0} cm", metres * 100.0),
+    }
 }
 
 fn duration(min: i64) -> String {
@@ -3995,6 +4032,17 @@ mod tests {
         press(&mut rt, "trends/range/custom");
         assert_eq!(rt.state.range_to.text, "2026-12-18", "starts on the last 7 days");
         assert!(rt.find("trends/bar/6").is_some() && rt.find("trends/bar/7").is_none());
+        rt.update(|s, _| s.days.today += 8);
+        press(&mut rt, "trends/range/week");
+        press(&mut rt, "trends/range/custom");
+        assert_eq!(rt.state.range_from.text, "2026-12-20", "still the last 7 days a week later");
+        rt.update(|s, _| {
+            s.days.today -= 8;
+            s.range_from = TextEdit::new("2026-12-01");
+        });
+        press(&mut rt, "trends/range/week");
+        press(&mut rt, "trends/range/custom");
+        assert_eq!(rt.state.range_from.text, "2026-12-01", "typed dates stay");
         rt.update(|s, _| s.range_from = TextEdit::new("2026-12-3x"));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("trends/empty").is_some(), "not a date");
@@ -4040,7 +4088,8 @@ mod tests {
     fn travel_matches_the_site() {
         // The same distances as the site's `distance` test in worker/test/index.test.ts.
         assert_eq!(travel(773_800), "179 m");
-        assert_eq!(travel(10_000_000), "2.31 km");
+        assert_eq!(travel(2_000), "46 cm");
+        assert_eq!(travel(10_000_000), "2.31 km"); // The site rounds to 2.3.
         assert_eq!(tick_count(1_500.0), "1.5K");
         assert_eq!(tick_count(20_000_000.0), "20M");
         assert_eq!(tick_metres(500.0), "500 m");
@@ -4351,11 +4400,54 @@ mod tests {
         rt.frame(0.0);
         let tree = rt.accessibility_json().to_string();
         assert!(tree.contains("Always excluded"));
-        // The note names every one of them.
+        // The note names every one of them, if not each program it's made of.
+        let named = tree.to_lowercase().replace(' ', "");
         for app in input::PRIVATE_APPS {
-            assert!(tree.to_lowercase().contains(app.trim_end_matches(".exe")), "{app} isn't named");
+            let name = match app.trim_end_matches(".exe") {
+                "keeperpasswordmanager" => "keeper",
+                "identities" | "robotaskbaricon" | "robotaskbaricon-x64" => "roboform",
+                name => name,
+            };
+            assert!(named.contains(&name.replace(' ', "")), "{app} isn't named");
             assert!(rt.find(&format!("settings/exclude/remove/{app}")).is_none());
         }
+    }
+
+    #[test]
+    fn a_blank_device_name_goes_back_to_the_computers() {
+        let mut rt = runtime();
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.state.commands = Some(tx);
+        rt.state.config.device_name = "DESK".into();
+        rt.state.device_name = TextEdit::new("  ");
+        assert!(commit_account(&mut rt.state, true));
+        let name = Config::default().device_name;
+        assert_eq!((&rt.state.config.device_name, &rt.state.device_name.text), (&name, &name));
+        assert!(matches!(rx.try_recv(), Ok(Command::SaveSettings { config, .. }) if config.device_name == name && !name.is_empty()));
+    }
+
+    #[test]
+    fn problems_show_even_after_leaving_settings() {
+        let mut rt = runtime();
+        rt.state.hide.open = true;
+        rt.state.show_problem("Couldn't save the token.".into());
+        assert!(rt.state.settings_open && rt.state.settings_tab == SettingsTab::Account && !rt.state.hide.open);
+        rt.frame(0.0);
+        assert!(rt.accessibility_json().to_string().contains("Couldn't save the token."));
+        rt.state.open_settings(SettingsTab::Data);
+        rt.state.show_problem("Again.".into());
+        assert_eq!(rt.state.settings_tab, SettingsTab::Data, "stays where you are");
+    }
+
+    #[test]
+    fn small_boards_shade_the_keys_they_draw() {
+        let used = Tally { keys: [("KeyE".to_owned(), 1_000), ("ArrowDown".to_owned(), 1_000_000)].into(), ..Tally::default() };
+        let level = |size, code| {
+            let board = keyboard::board(keyboard::Layout { size, ..Default::default() });
+            heat_levels(&drawn_counts(&board, &used), Scale::Linear)[keyboard::index_of(code).unwrap()]
+        };
+        assert_eq!(level(keyboard::Size::Full, "KeyE"), 0.001);
+        assert_eq!(level(keyboard::Size::Sixty, "KeyE"), 1.0, "it has no arrows");
     }
 
     #[test]

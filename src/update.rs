@@ -39,25 +39,20 @@ impl Action {
     }
 }
 
-/// The updater, while it runs: only in the installed copy of a release build on Windows.
+/// The updater, while it runs: only in the installed copy of a release build.
 #[derive(Default)]
 pub struct Updater {
-    #[cfg(windows)]
     service: Option<rune_update::service::UpdaterService>,
     /// The version Restart to update last failed to start, and why; shown while it stays ready.
-    #[cfg(windows)]
     restart_error: Option<(String, String)>,
     /// Checks and installs asked for from the button, until the updater answers them.
-    #[cfg(windows)]
     pending: Vec<rune_update::service::Ticket>,
     /// Where the window was when Restart to update was pressed, saved for the new version.
-    #[cfg(windows)]
     placement: Option<rune::WindowPlacement>,
 }
 
 /// Runs Rune's `--apply-update` helper and exits, when this launch is one. Must come before
 /// `single_instance`: the helper is a copy of the new exe and starts while this one still runs.
-#[cfg(windows)]
 pub fn run_if_asked() {
     rune_update::windows::run_if_asked_with(|| rune_update::windows::supervisor::SupervisorConfig {
         product: Some(crate::install::product()), // Refreshes the version in Settings › Apps.
@@ -65,11 +60,7 @@ pub fn run_if_asked() {
     });
 }
 
-#[cfg(not(windows))]
-pub fn run_if_asked() {}
-
 /// Starts checking for updates, in the installed copy of a release build.
-#[cfg(windows)]
 pub fn start(handle: AppHandle<State>) -> Updater {
     use std::sync::Arc;
     use std::time::Duration;
@@ -90,15 +81,11 @@ pub fn start(handle: AppHandle<State>) -> Updater {
         return Updater::default();
     };
     // The swap deletes the old install folder, so data kept in it (`KEYPULSE_DATA_DIR`) would go.
-    // Compares where both really are on disk; when that can't be told, doesn't update.
+    // When that can't be told, doesn't update.
     let exe = std::env::current_exe().ok();
     let _ = std::fs::create_dir_all(&data);
-    let root = exe.as_deref().and_then(std::path::Path::parent).map(std::fs::canonicalize);
-    let data_inside = match (std::fs::canonicalize(&data), root) {
-        (Ok(data), Some(Ok(root))) => data.ancestors().any(|dir| rune_update::win_install::same_path(dir, &root)),
-        _ => true,
-    };
-    if data_inside {
+    let root = exe.as_deref().and_then(std::path::Path::parent);
+    if root.and_then(|root| crate::install::is_inside(&data, root)) != Some(false) {
         eprintln!("keypulse: not updating, as the data folder may be inside the install folder");
         return Updater::default();
     }
@@ -135,20 +122,13 @@ pub fn start(handle: AppHandle<State>) -> Updater {
     Updater { service: Some(service), ..Updater::default() }
 }
 
-#[cfg(not(windows))]
-pub fn start(_: AppHandle<State>) -> Updater {
-    Updater::default()
-}
-
 /// Public half of the key that signs `latest.json`; the private half is the
 /// `KEYPULSE_UPDATE_SIGNING_KEY` repository secret.
-#[cfg(windows)]
 const PUBLIC_KEY: [u8; 32] = [
     0x93, 0x07, 0x13, 0xaf, 0x71, 0x56, 0xd1, 0x03, 0xda, 0x1e, 0x62, 0x22, 0x66, 0xe6, 0x5e, 0x87, 0x96, 0xb3, 0xc2, 0xbd,
     0xf4, 0x57, 0x8b, 0x27, 0x3d, 0x0e, 0xe7, 0x39, 0x53, 0x5f, 0x10, 0x9d,
 ];
 
-#[cfg(windows)]
 impl Updater {
     /// Picks up what the updater thread did. keypulse has nothing unsaved to ask about, so a
     /// restart the user asked for goes ahead; once Rune's helper has started, keypulse quits.
@@ -237,16 +217,5 @@ impl Updater {
             View::Error(err) => (format!("Couldn't update: {err}"), Some(Action::Check)),
         };
         Some(Status { text, action })
-    }
-}
-
-#[cfg(not(windows))]
-impl Updater {
-    pub fn poll(&mut self, _: &mut Tx) {}
-    pub fn check(&mut self) {}
-    pub fn restart(&mut self, _: Option<rune::WindowPlacement>, _: &mut Tx) {}
-    pub fn quitting(&mut self) {}
-    pub fn status(&self) -> Option<Status> {
-        None
     }
 }

@@ -2,10 +2,12 @@ import { applyD1Migrations } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import type { Session } from "../src/auth.ts";
-import { distance } from "../src/html.ts";
+import { distance, escape, raw, rounded } from "../src/html.ts";
+import { parseBatch } from "../src/ingest.ts";
 import { KNOWN_CODES, LEGENDS, SHAPES, SIZES, board, isNumpad } from "../src/keyboard.ts";
 import { loadDashboard } from "../src/stats.ts";
-import { dashboard, keyboardSvg } from "../src/views.ts";
+import { safeReturnTo } from "../src/util.ts";
+import { dashboard, keyboardSvg, page } from "../src/views.ts";
 
 const ORIGIN = "https://keypulse.cubityfir.st";
 const SUB = "user-1";
@@ -69,6 +71,22 @@ beforeAll(async () => {
 	await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 	tokenA = await seedUser(SUB);
 	tokenB = await seedUser(OTHER);
+});
+
+describe("escape", () => {
+	it("escapes every special character, alone or together, and leaves the rest alone", () => {
+		expect(["&", "<", ">", '"', "'"].map(escape)).toEqual([
+			"&amp;",
+			"&lt;",
+			"&gt;",
+			"&quot;",
+			"&#39;",
+		]);
+		expect(escape(`<a href="?a&b">it's</a>`)).toBe(
+			"&lt;a href=&quot;?a&amp;b&quot;&gt;it&#39;s&lt;/a&gt;",
+		);
+		expect([escape("KeyA é"), escape(1234.5), escape("")]).toEqual(["KeyA é", "1234.5", ""]);
+	});
 });
 
 describe("distance", () => {
@@ -135,10 +153,22 @@ describe("ingest", () => {
 		expect((await ingest(tokenA, batch({ id: "x" }))).status).toBe(400);
 		expect((await ingest(tokenA, batch({ keys: { KeyA: -1 } }))).status).toBe(400);
 		expect((await ingest(tokenA, batch({ reason: "whenever" }))).status).toBe(400);
-		expect(
-			(await ingest(tokenA, batch({ started_at: Date.now(), ended_at: Date.now() - 1 }))).status,
-		).toBe(400);
+		expect((await ingest(tokenA, batch({ device_name: 5 }))).status).toBe(400);
 		expect((await ingest(tokenA, "x".repeat(300 * 1024))).status).toBe(413);
+	});
+
+	it("corrects a blank name and a wrong clock, since a refused batch is lost", () => {
+		const now = Date.UTC(2026, 11, 17, 12);
+		const day = 24 * 3600_000;
+		expect(parseBatch(batch({ device_name: "  " }), now).device_name).toBe("keypulse device");
+		const times = (started_at: number, ended_at: number) => {
+			const b = parseBatch(batch({ started_at, ended_at }), now);
+			return [b.started_at, b.ended_at];
+		};
+		expect(times(now + 5000, now)).toEqual([now, now]);
+		expect(times(now + 2 * day, now + 3 * day)).toEqual([now, now]);
+		expect(times(now - 5000, now + 3 * day)).toEqual([now - 5000, now]);
+		expect(times(now, now + day)).toEqual([now, now + day]);
 	});
 
 	it("stops accepting a revoked token", async () => {
@@ -230,6 +260,22 @@ describe("site", () => {
 		const res = await exports.default.fetch(`${ORIGIN}/`);
 		expect(res.status).toBe(200);
 		expect(await res.text()).toContain("Sign in with cubityfir.st");
+		expect((await exports.default.fetch(`${ORIGIN}/`, { method: "HEAD" })).status).toBe(200);
+	});
+
+	it("only returns to its own pages after sign-in", () => {
+		for (const bad of [
+			"//evil.example",
+			"/\\evil.example",
+			"/\t/evil.example",
+			"/\n/evil.example",
+			"https://evil.example",
+			"",
+			null,
+		])
+			expect(safeReturnTo(bad)).toBe("/");
+		const connect = "/app/connect?redirect_uri=http%3A%2F%2F127.0.0.1%3A5%2Fcallback&state=a";
+		for (const good of ["/", "/devices", connect]) expect(safeReturnTo(good)).toBe(good);
 	});
 
 	it("links and serves the switch-pulse favicon", async () => {
@@ -245,10 +291,27 @@ describe("site", () => {
 		}
 	});
 
-	it("redirects protected pages to sign-in", async () => {
-		const res = await exports.default.fetch(`${ORIGIN}/devices`, { redirect: "manual" });
-		expect(res.status).toBe(303);
-		expect(res.headers.get("Location")).toBe("/auth/login?return_to=%2Fdevices");
+	it("redirects protected pages to sign-in, keeping the query", async () => {
+		for (const path of ["/devices", "/account", "/account?profile=saved&x=1", "/app/connect"]) {
+			const res = await exports.default.fetch(`${ORIGIN}${path}`, { redirect: "manual" });
+			expect(res.status).toBe(303);
+			expect(res.headers.get("Location")).toBe(`/auth/login?return_to=${encodeURIComponent(path)}`);
+		}
+	});
+
+	it("answers unknown pages with a 404 when signed out, without starting a sign-in", async () => {
+		const flows = () => env.DB.prepare("SELECT count(*) n FROM auth_flows").first<number>("n");
+		const before = await flows();
+		for (const path of ["/.env", "/config.json", "/wp-login.php?x=1", "/devices/nope"]) {
+			let res = await exports.default.fetch(`${ORIGIN}${path}`, { redirect: "manual" });
+			// Follow our own redirects, as a crawler would, so a sign-in row would be counted.
+			const next = res.headers.get("Location");
+			if (next?.startsWith("/"))
+				res = await exports.default.fetch(`${ORIGIN}${next}`, { redirect: "manual" });
+			expect(await flows()).toBe(before);
+			expect(res.status).toBe(404);
+			expect(await res.text()).toContain("Not found");
+		}
 	});
 
 	it("starts an authorization-code + PKCE flow via discovery", async () => {
@@ -270,6 +333,60 @@ describe("site", () => {
 	it("rejects a callback with no pending flow", async () => {
 		const res = await exports.default.fetch(`${ORIGIN}/auth/callback?code=x&state=y`);
 		expect(res.status).toBe(400);
+	});
+
+	it("keeps the newest sign-in usable when an older tab finishes first", async () => {
+		const login = async () => {
+			const res = await exports.default.fetch(`${ORIGIN}/auth/login`, { redirect: "manual" });
+			return {
+				state: new URL(res.headers.get("Location")!).searchParams.get("state")!,
+				cookie: res.headers.get("Set-Cookie")!.split(";")[0],
+			};
+		};
+		const older = await login();
+		const newer = await login();
+		const finish = async (state: string) => {
+			const res = await exports.default.fetch(
+				`${ORIGIN}/auth/callback?error=access_denied&state=${state}`,
+				{ headers: { Cookie: newer.cookie } },
+			);
+			return res.text();
+		};
+		expect(await finish(older.state)).toContain("has expired");
+		// Reaching the provider's answer means its flow was still there; the second time it's used up.
+		expect(await finish(newer.state)).toContain("allow this sign-in");
+		expect(await finish(newer.state)).toContain("has expired");
+	});
+
+	it("ignores message names that every object has", async () => {
+		const cookie = `sess-${crypto.randomUUID()}`;
+		await env.DB.prepare(
+			"INSERT INTO sessions (id_hash, user_sub, id_token, created_at, expires_at) VALUES (?, ?, 'x', ?, ?)",
+		)
+			.bind(await sha256(cookie), SUB, Date.now(), Date.now() + 60_000)
+			.run();
+		for (const query of ["profile=toString", "profile=private_kept&detail=toString"]) {
+			const res = await exports.default.fetch(`${ORIGIN}/account?${query}`, {
+				headers: { Cookie: `__Host-kp_session=${cookie}` },
+			});
+			expect(res.status).toBe(200);
+			expect(await res.text()).not.toContain("native code");
+		}
+	});
+
+	it("labels the chart in whole key presses and keeps an emoji initial whole", async () => {
+		await seedUser("user-7");
+		await env.DB.prepare(
+			"INSERT INTO daily (user_sub, device_id, day, keys, clicks, scroll, distance_px) VALUES ('user-7', 'dev-1', ?, 1, 0, 0, 0)",
+		)
+			.bind(new Date().toISOString().slice(0, 10))
+			.run();
+		const session = { user: { sub: "user-7", name: "\u{1F980} crab" } } as unknown as Session;
+		const chart = String(dashboard(await loadDashboard("user-7", null, 30), 30, session));
+		const ticks = [...chart.matchAll(/dominant-baseline="central"\s*>([^<]+)<\/text/g)];
+		expect(ticks.map((m) => m[1])).toEqual(["0", "1"]);
+		const header = await page(raw(""), { title: "x", session }).text();
+		expect(header).toContain("\u{1F980}C");
 	});
 
 	it("doesn't ask for an upload token when one exists but nothing is uploaded", async () => {
@@ -647,6 +764,16 @@ describe("public profiles", () => {
 			'<link rel="canonical" href="https://keypulse.cubityfir.st/@counter" />',
 		);
 		expect(body).toContain("124.2K"); // includes today, compact
+		expect(body).toContain("2.4K"); // 2,352 clicks
+		expect(body).toContain(">690<"); // 685 scroll notches
+		expect([0, 7, 100, 893, 4217, 9999].map(rounded)).toEqual([
+			"0",
+			"under 100",
+			"100",
+			"890",
+			"4.2K",
+			"10K",
+		]);
 		expect(body).toContain("231 m"); // 1,000,006 px of mouse travel at 110 PPI
 		expect(body).not.toContain(" px");
 		for (const secret of [
@@ -666,6 +793,12 @@ describe("public profiles", () => {
 		}
 		expect(body).not.toContain('class="kb"');
 		expect(body).not.toContain("Sign out");
+	});
+
+	it("opens links with an encoded @ or a trailing slash", async () => {
+		await makeUser("pub-links", { handle: "linked", visibility: "counts" });
+		for (const path of ["/%40linked", "/@linked/"])
+			expect((await exports.default.fetch(ORIGIN + path)).status).toBe(200);
 	});
 
 	it("shows a shading-only heatmap with no exact values", async () => {

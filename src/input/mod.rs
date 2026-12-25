@@ -1,5 +1,5 @@
-//! Global input capture. The platform module installs OS hooks and forwards raw events to
-//! [`Input`], which turns them into counts and glows.
+//! Global input capture. [`windows`] installs the hooks and forwards raw events to [`Input`],
+//! which turns them into counts and glows.
 //!
 //! Only counts leave this module: no characters, no key order, no timing. The one exception
 //! is Advanced Tracking, which is off unless turned on in Settings: while it's on, each key
@@ -22,16 +22,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::Sender;
 
-use crate::heatmap::{Event, LINGER_CAP_MS, Monitor};
+use crate::heatmap::{Event, LINGER_CAP_MS};
 use crate::keyboard::{self, GLOW_WHEEL, MouseButton, glow_for_button};
 use crate::shortcuts::{self, Mods, Press};
 use crate::stats::Shared;
 use crate::words::Edit;
 
-#[cfg(windows)]
 mod text_windows;
-#[cfg(windows)]
 mod windows;
+
+pub use text_windows::{is_password_field, types_text};
+pub use windows::{monitors, typed_app, window_app};
 
 /// Password managers, by executable name (lower case). What's typed in them is never read as
 /// text or credited to an app: even counts per key would hint at a master password.
@@ -43,10 +44,16 @@ pub const PRIVATE_APPS: &[&str] = &[
     "keepass.exe",
     "keepassxc.exe",
     "keeper.exe",
+    "keeperpasswordmanager.exe",
     "lastpass.exe",
     "nordpass.exe",
     "proton pass.exe",
+    "protonpass.exe",
     "roboform.exe",
+    // RoboForm too: its editor and its taskbar icon are programs of their own.
+    "identities.exe",
+    "robotaskbaricon.exe",
+    "robotaskbaricon-x64.exe",
 ];
 
 /// What presses in a window are counted under when its app can't be named, such as one that closed
@@ -62,27 +69,7 @@ pub fn is_private_app(app: &str) -> bool {
 /// Starts capturing keyboard and mouse input system-wide. While Advanced Tracking is on, key
 /// presses and clicks also go to `text`. Click positions and pointer rests go to `heat`.
 pub fn start(shared: Arc<Shared>, text: Sender<TextEvent>, heat: Sender<Event>) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        windows::start(Input::new(shared).with_text(text).with_heat(heat))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (shared, text, heat);
-        Err("Global input capture is only implemented on Windows so far.".into())
-    }
-}
-
-/// The connected displays in physical pixels, matching the coordinates the hook reports.
-pub fn monitors() -> Vec<Monitor> {
-    #[cfg(windows)]
-    {
-        windows::monitors()
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    windows::start(Input::new(shared).with_text(text).with_heat(heat))
 }
 
 /// A key press as Advanced Tracking captures it on the hook thread.
@@ -132,63 +119,7 @@ impl TextEvent {
 pub fn interpret(event: &TextEvent) -> Option<(Edit, Option<Stroke>)> {
     match event {
         TextEvent::Click { .. } => Some((Edit::Break, None)),
-        #[cfg(windows)]
         TextEvent::Key(s) => text_windows::interpret(s).map(|edit| (edit, Some(*s))),
-        #[cfg(not(windows))]
-        TextEvent::Key(_) => None,
-    }
-}
-
-/// The executable name (lower case) of the app a [`Stroke`] was typed in, from its `pid` and
-/// `focus`. Store apps report the app itself, like [`window_app`].
-pub fn typed_app(pid: u32, focus: usize) -> Option<String> {
-    #[cfg(windows)]
-    {
-        windows::typed_app(pid, focus)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (pid, focus);
-        None
-    }
-}
-
-/// Whether the focused control is a password box the OS can identify.
-pub fn is_password_field(focus: usize) -> bool {
-    #[cfg(windows)]
-    {
-        text_windows::is_password_field(focus)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = focus;
-        false
-    }
-}
-
-/// The executable name (lower case, e.g. `code.exe`) of the app that owns `window`, a window
-/// handle from [`Input::typed_in`]. Store apps report the app itself, not their frame host.
-pub fn window_app(window: usize) -> Option<String> {
-    #[cfg(windows)]
-    {
-        windows::window_app(window)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = window;
-        None
-    }
-}
-
-/// Whether `press` types a character on its keyboard layout, so it isn't a shortcut.
-pub fn types_text(press: &Press) -> bool {
-    #[cfg(windows)]
-    {
-        text_windows::types_text(press)
-    }
-    #[cfg(not(windows))]
-    {
-        press.mods.ctrl && press.mods.alt
     }
 }
 
@@ -302,6 +233,13 @@ impl Input {
         }
     }
 
+    /// The session locked or unlocked, or a UAC prompt came or went. Keys released meanwhile are
+    /// never reported, so nothing counts as held any more: the next press of one isn't a repeat.
+    pub fn forget_held(&self) {
+        self.down.iter().for_each(|down| down.store(false, Relaxed));
+        (0..self.shared.glows.len()).for_each(|glow| self.shared.release(glow));
+    }
+
     /// Whether counted presses should be attributed to the foreground app.
     pub fn tracks_apps(&self) -> bool {
         self.shared.track_apps.load(Relaxed)
@@ -408,11 +346,22 @@ mod tests {
     }
 
     #[test]
+    fn keys_held_when_the_screen_locks_count_when_pressed_again() {
+        let input = input();
+        input.shared.visible.store(true, Relaxed);
+        input.key(true, 0x5B, true, 0x5B); // Win+L: neither release is reported.
+        input.key(true, 0x26, false, 0x4C);
+        input.forget_held();
+        assert!(input.key(true, 0x26, false, 0x4C).is_some());
+        assert_eq!(input.shared.counters.snapshot().keys["KeyL"], 2);
+    }
+
+    #[test]
     fn twin_keys_track_state_separately() {
         let input = input();
         input.key(true, 0x1C, false, 0x0D); // Enter held…
         input.key(true, 0x1C, true, 0x0D); // …NumpadEnter still counts.
-        assert_eq!(input.shared.counters.keys_total(), 2);
+        assert_eq!(input.shared.counters.snapshot().keys_total, 2);
     }
 
     #[test]
