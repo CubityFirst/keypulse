@@ -620,6 +620,16 @@ impl Collector {
         self.version += 1;
     }
 
+    /// The counts with the text typed so far in them, as [`Self::commit`] would leave them, for a
+    /// save that may be the last. The sentence itself carries on, in case it isn't.
+    fn if_ended_here(&self) -> WordStats {
+        let mut stats = self.stats.clone();
+        if !self.buffer.trim().is_empty() {
+            stats.record(&self.buffer, &self.hidden);
+        }
+        stats
+    }
+
     /// Forgets the sentence in progress without counting it.
     pub fn discard(&mut self) {
         self.buffer.clear();
@@ -663,7 +673,10 @@ pub enum Command {
     Copy(Sender<Result<WordStats, String>>),
     /// Swap in the counts of a backup, in step with the sync thread, which restores the rest.
     Restore(Restore),
-    /// Save and reply; sent on quit.
+    /// Save, reply and carry on; sent when Windows is about to end the session, which may yet be
+    /// cancelled.
+    Save(Sender<()>),
+    /// Save, reply and stop; sent on quit.
     Shutdown(Sender<()>),
 }
 
@@ -721,7 +734,13 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
     let mut collector = Collector::new(stats);
     collector.dirty = cleaned;
     // Until the hidden list can be read, nothing is counted or shown: it might be hidden.
-    let mut locked = !load_hidden(&store, &mut collector, &handle);
+    let locked = !load_hidden(&store, &mut collector, &handle);
+    serve(shared, store, handle, events, commands, collector, locked);
+}
+
+/// Counts and carries out commands, until told to shut down. `locked`: the hidden list couldn't
+/// be read yet.
+fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Receiver<TextEvent>, commands: Receiver<Command>, mut collector: Collector, mut locked: bool) {
     let mut last_unlock = Instant::now();
     let own_pid = std::process::id();
     // The app last typed in, by process and focused control. Only the last, as Windows reuses
@@ -846,6 +865,13 @@ fn run(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Rece
                 Command::Restore(restore) => {
                     collector.commit();
                     restoring = Some(restore);
+                }
+                Command::Save(done) => {
+                    store.save_words(&collector.if_ended_here());
+                    // A sentence still being typed is only counted in the file so far: the next
+                    // save puts that right if keypulse carries on.
+                    collector.dirty = !collector.buffer.is_empty();
+                    let _ = done.send(());
                 }
                 Command::Shutdown(done) => {
                     collector.commit();
@@ -1077,6 +1103,42 @@ mod tests {
         assert!(!c.stats.words.contains_key("teh"));
         assert!(!c.stats.words.contains_key("sta"));
         assert_eq!(c.stats.backspaces, 3);
+    }
+
+    #[test]
+    fn saving_for_a_sign_out_leaves_the_sentence_being_typed() {
+        let mut c = Collector::new(WordStats::new(0));
+        type_text(&mut c, "all good. see you so");
+        assert_eq!(c.if_ended_here().sentences["see you so"], 1);
+        type_text(&mut c, "on. ");
+        assert_eq!(c.stats.sentences.keys().collect::<Vec<_>>(), ["all good", "see you soon"], "the sign-out was cancelled");
+        type_text(&mut c, "bye for now");
+
+        let dir = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let shared = Arc::new(Shared::default());
+        shared.advanced.store(true, Relaxed);
+        let app = rune::App::new(rune::AppSpec::<State>::new("test", (100.0, 100.0), || unreachable!(), crate::view::view));
+        let handle = app.handle();
+        let (_events, no_events) = std::sync::mpsc::channel();
+        let (commands, received) = std::sync::mpsc::channel();
+        let theirs = Store::at(dir.clone());
+        let thread = std::thread::spawn(move || serve(shared, theirs, handle, no_events, received, c, false));
+        let saved = |command: fn(Sender<()>) -> Command| {
+            let (done, answer) = std::sync::mpsc::channel();
+            commands.send(command(done)).unwrap();
+            answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            store.load_words().unwrap()
+        };
+        let first = saved(Command::Save);
+        assert_eq!(first.sentences["bye for now"], 1);
+        let (reply, counts) = std::sync::mpsc::channel();
+        commands.send(Command::Copy(reply)).unwrap();
+        assert!(!counts.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().words.contains_key("bye"), "not counted yet");
+        assert_eq!(saved(Command::Save), first);
+        assert_eq!(saved(Command::Shutdown), first, "counted once, however often it's saved");
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

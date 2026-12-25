@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{App, AppHandle, AppSpec, TextEdit, Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
@@ -53,6 +53,8 @@ use crate::words::WordView;
 
 pub const APP_ID: &str = "app.keypulse";
 pub const WINDOW_SIZE: (f32, f32) = (1100.0, 460.0);
+/// How long signing out or shutting down waits for the counts to be saved.
+const SESSION_END_WAIT: Duration = Duration::from_secs(1);
 
 pub struct State {
     pub shared: Arc<Shared>,
@@ -222,6 +224,16 @@ impl State {
         }
     }
 
+    /// Has both threads save everything and carry on, and waits until they have.
+    fn save_everything(&self) {
+        let (done, saved) = mpsc::channel();
+        self.send(Command::Save(done.clone()));
+        self.send_words(words::Command::Save(done));
+        let deadline = Instant::now() + SESSION_END_WAIT;
+        // Ends once both have answered, as each drops its sender.
+        while saved.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok() {}
+    }
+
     /// Turns Advanced Tracking on or off straight away, and saves that setting alone.
     pub fn set_advanced(&mut self, on: bool) {
         self.config.advanced_tracking = on;
@@ -308,7 +320,8 @@ fn main() {
             eprintln!("keypulse: {err}");
         }
         // Rune ends the process the moment the app quits unless told otherwise; the final save
-        // and the hand-over to an installed copy below `run()` need it to return.
+        // and the hand-over to an installed copy below `run()` need it to return. (When Windows
+        // signs out or shuts down it may not get that far, so `on_quit` saves as well.)
         rune::orderly_exit();
     }
 
@@ -394,6 +407,13 @@ fn main() {
     .on_placement(|s: &mut State, placement, _| {
         s.placement = Some(placement);
         false
+    })
+    .on_quit(|s: &mut State, _| {
+        // Windows may end the process once this returns, or cancel and leave it running. Any
+        // other quit saves after `run()`.
+        if rune::session_ending() {
+            s.save_everything();
+        }
     });
     // Restart to update saved where the window was; open the new version there.
     if let Some(placement) = store.take_window() {
@@ -503,6 +523,34 @@ fn tray_icon() -> TrayIcon {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_out_waits_for_both_threads_to_save() {
+        let (commands, sync) = mpsc::channel();
+        let (word_commands, words) = mpsc::channel();
+        let mut s = State::new(Arc::default(), Config::default(), Snapshot::default(), Some(commands));
+        s.word_commands = Some(word_commands);
+        let answered = Arc::new(AtomicBool::new(false));
+        let theirs = answered.clone();
+        let threads = std::thread::spawn(move || {
+            let Ok(Command::Save(sync_done)) = sync.recv() else { panic!("not a save") };
+            let Ok(words::Command::Save(words_done)) = words.recv() else { panic!("not a save") };
+            sync_done.send(()).unwrap();
+            drop(sync_done);
+            std::thread::sleep(Duration::from_millis(50));
+            theirs.store(true, Relaxed);
+            words_done.send(()).unwrap();
+        });
+        s.save_everything();
+        assert!(answered.load(Relaxed));
+        threads.join().unwrap();
+        // Both threads are gone now: nothing to wait for.
+        let started = Instant::now();
+        s.save_everything();
+        assert!(started.elapsed() < SESSION_END_WAIT);
+    }
+
     #[test]
     fn tray_icon_pngs_decode() {
         let icon = super::tray_icon();

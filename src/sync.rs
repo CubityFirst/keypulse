@@ -82,7 +82,10 @@ pub enum Command {
     ForgetApp(String),
     /// Forget the shortcuts counted. They're never uploaded.
     ClearShortcuts,
-    /// Save everything and reply; sent on quit.
+    /// Save everything, reply and carry on; sent when Windows is about to end the session, which
+    /// may yet be cancelled.
+    Save(Sender<()>),
+    /// Save everything, reply and stop; sent on quit.
     Shutdown(Sender<()>),
 }
 
@@ -270,13 +273,19 @@ impl Engine {
             self.saved.batch_started_at = now_ms();
         }
         forget_excluded(&mut self.saved, |app| self.shared.excludes(app));
+        self.serve();
+    }
+
+    /// Carries out commands and counts, until told to shut down.
+    fn serve(mut self) {
         loop {
             match self.commands.recv_timeout(TICK) {
+                Ok(Command::Save(done)) => {
+                    self.save_everything();
+                    let _ = done.send(());
+                }
                 Ok(Command::Shutdown(done)) => {
-                    self.collect_apps();
-                    self.collect_shortcuts();
-                    self.collect_heat();
-                    self.save();
+                    self.save_everything();
                     let _ = done.send(());
                     return;
                 }
@@ -1045,6 +1054,14 @@ impl Engine {
         });
     }
 
+    /// Saves, with what the hook has counted since the last tick.
+    fn save_everything(&mut self) {
+        self.collect_apps();
+        self.collect_shortcuts();
+        self.collect_heat();
+        self.save();
+    }
+
     fn save(&mut self) {
         // The days are credited up to exactly what's saved as pending, which the counters are
         // restored with at startup, so nothing is counted twice or missed.
@@ -1262,6 +1279,30 @@ mod tests {
         let undo = backup::read(&e.store.before_restore().unwrap()).unwrap().contents;
         e.try_restore(&undo, None, 0).unwrap();
         assert_eq!(counted(&mut e), (15, 15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_for_a_sign_out_keeps_counting() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        let (commands, received) = std::sync::mpsc::channel();
+        e.commands = received;
+        e.saved.batch_started_at = now_ms(); // or the interval would be up
+        let shared = e.shared.clone();
+        let thread = std::thread::spawn(move || e.serve());
+        // Types `n` keys, sends the command, and reads back what a restart would.
+        let saved = |n: usize, command: fn(Sender<()>) -> Command| {
+            (0..n).for_each(|_| shared.counters.key(crate::keyboard::index_of("KeyA")));
+            let (done, answer) = std::sync::mpsc::channel();
+            commands.send(command(done)).unwrap();
+            answer.recv_timeout(Duration::from_secs(10)).unwrap();
+            counted(&mut engine(&dir))
+        };
+        assert_eq!(saved(3, Command::Save), (3, 3));
+        assert_eq!(saved(2, Command::Save), (5, 5), "the sign-out was cancelled, and another began");
+        assert_eq!(saved(1, Command::Shutdown), (6, 6));
+        thread.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
