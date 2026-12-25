@@ -379,7 +379,7 @@ fn main() {
         return;
     }
     let config = store.load_config();
-    let saved = store.load_saved();
+    let mut saved = store.load_saved();
     let shared = Arc::new(Shared::default());
     shared.counters.restore(&saved.pending);
     shared.advanced.store(config.advanced_tracking, Relaxed);
@@ -478,7 +478,7 @@ fn main() {
             eprintln!("keypulse: {err}");
         }
         let heat = Heatmap::new(store.load_heat());
-        let days = DayLog::new(store.load_days(), saved.pending.clone(), history::today());
+        let days = DayLog::load(store.load_days(), std::mem::take(&mut saved.recent_days), saved.pending.clone(), history::today());
         Engine::spawn(shared.clone(), store.clone(), config.clone(), saved, handle.clone(), command_rx, input_error, heat, heat_rx, days);
         words::spawn(shared.clone(), store.clone(), handle.clone(), text_rx, words_rx);
         tray = make_tray(handle.clone(), command_tx.clone());

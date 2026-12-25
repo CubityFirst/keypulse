@@ -172,6 +172,11 @@ pub struct Saved {
     /// Batches the Worker refused as malformed or too large (HTTP 400/413). Kept for inspection,
     /// never retried.
     pub rejected: Vec<Batch>,
+    /// The days that changed since `days.json` was last written, normally just today, as of the
+    /// last save ([`crate::history::DayLog::unfiled`]). Here so that they always match `pending`.
+    /// They replace the same days in `days.json`. Versions up to 0.1.8 leave this out.
+    #[serde(skip_serializing_if = "DaysSaved::is_empty")]
+    pub recent_days: DaysSaved,
 }
 
 /// `rune::WindowPlacement` as saved in `window.json`: the frame in physical desktop pixels.
@@ -309,8 +314,8 @@ impl Store {
         self.write_with("heatmap.json", heat, false).is_ok()
     }
 
-    /// Counts per day, for the keyboard heatmap's date ranges. Never uploaded. Written compact:
-    /// it grows by a day at a time and is rewritten on every save.
+    /// Counts per day, for the keyboard heatmap's date ranges, but for the days still in
+    /// [`Saved::recent_days`]. Never uploaded. Written compact: it grows by a day at a time.
     pub fn load_days(&self) -> DaysSaved {
         self.read("days.json").unwrap_or_default()
     }
@@ -464,9 +469,10 @@ impl Store {
     /// Replaces the files of a restore (each a name in [`RESTORED`], or [`BEFORE_RESTORE`], and its
     /// new contents) all together: on an error none of them changed, and if keypulse stops partway,
     /// [`Store::finish_restore`] does the rest when it next starts. Nothing else may write them
-    /// meanwhile.
-    pub fn replace_all(&self, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
-        let Some(dir) = &self.dir else { return Ok(()) };
+    /// meanwhile. `false` if one is in use, so it waits for that or for its next save. Clearing
+    /// counts that are in more than one file works the same way.
+    pub fn replace_all(&self, files: &[(&str, Vec<u8>)]) -> Result<bool, String> {
+        let Some(dir) = &self.dir else { return Ok(true) };
         let _lock = BEFORE_RESTORE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Anything staged before, finished or not, must not mix with these.
         self.finish_restore();
@@ -478,6 +484,8 @@ impl Store {
             for (name, bytes) in files {
                 debug_assert!(RESTORED.contains(name) || *name == BEFORE_RESTORE, "{name}");
                 write_whole(&dir.join(format!("{name}.restore")), bytes)?;
+                // Left by a save that was cut off, it may hold what's being cleared.
+                let _ = std::fs::remove_file(dir.join(format!("{name}.tmp")));
             }
             write_whole(&dir.join(RESTORE_READY), b"")
         }();
@@ -485,15 +493,14 @@ impl Store {
             self.finish_restore(); // Not ready, so this only clears up.
             return Err(format!("Couldn't write to the data folder: {err}."));
         }
-        self.finish_restore();
-        Ok(())
+        Ok(self.finish_restore())
     }
 
     /// Puts the files of a restore in place if they were all written, and otherwise clears up what
     /// was. Call at startup before loading anything. A file that can't be replaced now is tried
-    /// again at the next start, unless it's saved before then.
-    pub fn finish_restore(&self) {
-        let Some(dir) = &self.dir else { return };
+    /// again at the next start, unless it's saved before then; `false` if there is one.
+    pub fn finish_restore(&self) -> bool {
+        let Some(dir) = &self.dir else { return true };
         let ready = dir.join(RESTORE_READY);
         let is_ready = ready.exists();
         let mut done = true;
@@ -503,6 +510,7 @@ impl Store {
                 continue;
             }
             let result = if is_ready { std::fs::rename(&staged, dir.join(name)) } else { std::fs::remove_file(&staged) };
+            could_stop_here();
             if let Err(err) = result {
                 eprintln!("keypulse: couldn't finish restoring {name}: {err}");
                 done = false;
@@ -510,7 +518,9 @@ impl Store {
         }
         if is_ready && done {
             let _ = std::fs::remove_file(ready);
+            could_stop_here();
         }
+        done
     }
 
     /// Where the copy of what the last restore replaced is, if there is one.
@@ -596,18 +606,50 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
+    could_stop_here();
     let result = std::fs::File::create(&tmp)
+        .inspect(|_| could_stop_here())
         .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
+        .inspect(|()| could_stop_here())
         .and_then(|()| std::fs::rename(&tmp, path));
+    could_stop_here();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
+/// Called between the steps of saving, for tests to see what a crash there would leave.
+#[cfg(not(test))]
+fn could_stop_here() {}
 #[cfg(test)]
-mod tests {
+use tests::could_stop_here;
+
+#[cfg(test)]
+pub mod tests {
     use super::*;
+
+    thread_local!(static STOPS: std::cell::RefCell<Option<(PathBuf, Vec<PathBuf>)>> = const { std::cell::RefCell::new(None) });
+
+    pub fn could_stop_here() {
+        STOPS.with_borrow_mut(|stops| {
+            let Some((dir, copies)) = stops else { return };
+            let copy = std::env::temp_dir().join(format!("keypulse-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&copy).unwrap();
+            for file in std::fs::read_dir(dir).unwrap().flatten() {
+                std::fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+            }
+            copies.push(copy);
+        });
+    }
+
+    /// Runs `save`, and returns copies of `dir` as it was at every step on the way.
+    pub fn every_stop(dir: &Path, save: impl FnOnce()) -> Vec<PathBuf> {
+        STOPS.set(Some((dir.to_owned(), Vec::new())));
+        save();
+        could_stop_here();
+        STOPS.take().unwrap().1
+    }
 
     #[test]
     fn endpoint_requires_https_except_locally() {

@@ -1,5 +1,5 @@
 //! The Trends page's numbers: counts per day, week or month over a span of days, the best day,
-//! and streaks. All of it comes from the counts per day kept in `days.json`
+//! and streaks. All of it comes from the counts per day kept on this computer
 //! ([`crate::history`]), so it goes back only as far as they do; the lifetime totals go further.
 
 use crate::history::{self, Day, DaysView};

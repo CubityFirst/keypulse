@@ -104,7 +104,8 @@ impl Contents {
             }
             outbox.push(batch);
         }
-        Saved { lifetime: self.lifetime.clone(), pending: Tally::default(), pending_apps: Default::default(), outbox, ..current.clone() }
+        // The days come from the backup too, today's included.
+        Saved { lifetime: self.lifetime.clone(), pending: Tally::default(), pending_apps: Default::default(), recent_days: DaysSaved::default(), outbox, ..current.clone() }
     }
 }
 
