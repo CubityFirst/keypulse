@@ -1814,6 +1814,7 @@ mod tests {
     /// What a restart finds after `save` stopped at any step: the days before today are always
     /// `past`, nothing is counted twice, and all of today is there once `save` is done.
     fn stop_at_every_step(e: &mut Engine, dir: &std::path::Path, past: &[(history::Day, u64)], save: impl FnOnce(&mut Engine)) {
+        counted(e); // Every tick credits the days before it saves.
         let stops = crate::store::tests::every_stop(dir, || save(e));
         assert!(stops.len() > 4, "{}", stops.len());
         let mut before = 0;
