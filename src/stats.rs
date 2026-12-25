@@ -276,7 +276,9 @@ pub struct Shared {
     pub counters: Counters,
     /// Glow level (0–1) per key, mouse button and the wheel; see [`crate::keyboard::GLOW_COUNT`].
     pub glows: Vec<Live<f32>>,
-    /// Whether the window is on screen and not minimised; keys only light up while it is.
+    /// Whether the window is on screen, not minimised and not behind a borderless one ([`crate::covered`]),
+    /// though every so often it's true behind one too.
+    /// Keys only light up, and new counts only go to the window, while it is.
     pub visible: AtomicBool,
     /// The window is on the Screen page, the only one that draws the heatmap images.
     pub screen_open: AtomicBool,

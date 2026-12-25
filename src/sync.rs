@@ -18,6 +18,7 @@ use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::backup::{self, Backup, Contents, Table};
 use crate::connect::{self, Outcome};
+use crate::covered::covered;
 use crate::exclude::ExcludedApps;
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
@@ -50,6 +51,9 @@ const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How long the counts per day wait when only the pointer has moved since.
 const TRAVEL_PUBLISH_EVERY: Duration = Duration::from_secs(10);
+/// How often a window hidden by a borderless one catches up all the same, for whatever [`covered`] can't know
+/// shows it: its preview on the taskbar, a recording, or a see-through app that doesn't say so.
+const COVERED_PUBLISH_EVERY: Duration = Duration::from_secs(10);
 /// How long to wait for the words thread, which answers within a tick unless something is wrong.
 const WORDS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A batch is sealed at this many keys, or pixels of pointer travel, whatever the settings: the
@@ -164,6 +168,7 @@ pub struct Engine {
     /// That's `None` once they've been drained: counting from zero, they can add up to the same.
     pending: Tally,
     last_activity: Option<u64>,
+    last_shown: Instant,
     last_save: Instant,
     /// When to save the heatmaps next, if they've changed.
     next_heat_save: Instant,
@@ -272,6 +277,7 @@ impl Engine {
             config_unsaved: false,
             pending: Tally::default(),
             last_activity: Some(0),
+            last_shown: Instant::now(),
             last_save: Instant::now(),
             next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
@@ -413,7 +419,7 @@ impl Engine {
     }
 
     fn tick(&mut self) {
-        let visible = self.handle.is_visible() && self.handle.is_minimized() != Some(true);
+        let visible = self.handle.is_visible() && self.handle.is_minimized() != Some(true) && self.shows(covered());
         self.shared.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
 
         self.collect_apps();
@@ -458,6 +464,15 @@ impl Engine {
             self.publish_heat();
             self.publish_days();
         }
+    }
+
+    /// Whether a window on screen should show what's new.
+    fn shows(&mut self, covered: bool) -> bool {
+        let shows = !covered || self.last_shown.elapsed() >= COVERED_PUBLISH_EVERY;
+        if shows {
+            self.last_shown = Instant::now();
+        }
+        shows
     }
 
     /// Hands the window the counts per day, at most once a second, when they've changed.
@@ -1642,6 +1657,17 @@ mod tests {
         e.tick();
         assert_eq!(e.saved.outbox.last().unwrap().tally.keys_total, 10);
         assert_eq!(shown(&mut e), (10, 10));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_covered_window_catches_up_now_and_then_and_at_once_when_uncovered() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        assert!(e.shows(false) && !e.shows(true) && !e.shows(true));
+        assert!(e.shows(false), "uncovered");
+        e.last_shown -= COVERED_PUBLISH_EVERY;
+        assert!(e.shows(true) && !e.shows(true), "once, then it waits again");
         let _ = std::fs::remove_dir_all(dir);
     }
 

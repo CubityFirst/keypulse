@@ -946,7 +946,7 @@ fn serve(shared: Arc<Shared>, store: Store, handle: AppHandle<State>, events: Re
             last_publish = None;
         }
         collector.save_if_due(&store);
-        let visible = handle.is_visible() && handle.is_minimized() != Some(true);
+        let visible = shared.visible.load(Relaxed);
         // Typing speed and accuracy change with every key, but only need refreshing with the
         // counts.
         let stale = published != Some(collector.version);
