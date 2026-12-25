@@ -265,16 +265,16 @@ jobs:
       - name: Attach to release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" "${{ needs.build.outputs.exe }}" "${{ needs.build.outputs.zip }}" --clobber
+        run: gh release upload "$TAG" "${{ needs.build.outputs.exe }}" "${{ needs.build.outputs.zip }}" --clobber
 
       - name: Attach latest.json
         if: env.SIGN == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$env:TAG" latest.json
+        run: gh release upload "$TAG" latest.json
 
       - name: Mark as latest
         if: env.SIGN == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$env:TAG" --latest
+        run: gh release edit "$TAG" --latest
