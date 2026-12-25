@@ -18,6 +18,7 @@ use crate::State;
 use crate::account::{self, MeError, Rgba};
 use crate::backup::{self, Backup, Contents, Table};
 use crate::connect::{self, Outcome};
+use crate::covered::covered;
 use crate::exclude::ExcludedApps;
 use crate::heatmap::{self, HeatSignature, HeatView, Heatmap};
 use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
@@ -50,6 +51,10 @@ const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How long the counts per day wait when only the pointer has moved since.
 const TRAVEL_PUBLISH_EVERY: Duration = Duration::from_secs(10);
+/// How often a window hidden by a borderless one catches up all the same, for whatever [`covered`] can't know
+/// shows it: its preview on the taskbar, a recording, or a see-through app that doesn't say so. Only the numbers
+/// do: it's the keys lighting up that cost, with a second of fading each.
+const COVERED_PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How long to wait for the words thread, which answers within a tick unless something is wrong.
 const WORDS_TIMEOUT: Duration = Duration::from_secs(10);
 /// A batch is sealed at this many keys, or pixels of pointer travel, whatever the settings: the
@@ -164,6 +169,7 @@ pub struct Engine {
     /// That's `None` once they've been drained: counting from zero, they can add up to the same.
     pending: Tally,
     last_activity: Option<u64>,
+    last_shown: Instant,
     last_save: Instant,
     /// When to save the heatmaps next, if they've changed.
     next_heat_save: Instant,
@@ -272,6 +278,7 @@ impl Engine {
             config_unsaved: false,
             pending: Tally::default(),
             last_activity: Some(0),
+            last_shown: Instant::now(),
             last_save: Instant::now(),
             next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
@@ -413,8 +420,10 @@ impl Engine {
     }
 
     fn tick(&mut self) {
-        let visible = self.handle.is_visible() && self.handle.is_minimized() != Some(true);
-        self.shared.visible.store(visible, std::sync::atomic::Ordering::Relaxed);
+        let on_screen = self.handle.is_visible() && self.handle.is_minimized() != Some(true);
+        let visible = on_screen && !covered();
+        self.shared.visible.store(visible, Ordering::Relaxed);
+        let shows = on_screen && self.shows(visible);
 
         self.collect_apps();
         self.collect_shortcuts();
@@ -453,11 +462,21 @@ impl Engine {
         if Instant::now() >= self.next_heat_save {
             self.save_heat();
         }
-        if visible {
+        if shows {
             self.publish();
             self.publish_heat();
             self.publish_days();
         }
+    }
+
+    /// Whether a window on screen is due what's new, now that it's `visible` or covered. Tells the words thread too.
+    fn shows(&mut self, visible: bool) -> bool {
+        let shows = visible || self.last_shown.elapsed() >= COVERED_PUBLISH_EVERY;
+        if shows {
+            self.last_shown = Instant::now();
+            self.shared.showings.fetch_add(1, Ordering::Relaxed);
+        }
+        shows
     }
 
     /// Hands the window the counts per day, at most once a second, when they've changed.
@@ -1642,6 +1661,18 @@ mod tests {
         e.tick();
         assert_eq!(e.saved.outbox.last().unwrap().tally.keys_total, 10);
         assert_eq!(shown(&mut e), (10, 10));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_covered_window_catches_up_now_and_then_and_at_once_when_uncovered() {
+        let dir = temp_dir();
+        let mut e = ticking(&dir);
+        assert!(e.shows(true) && !e.shows(false) && !e.shows(false));
+        assert!(e.shows(true), "uncovered");
+        e.last_shown -= COVERED_PUBLISH_EVERY;
+        assert!(e.shows(false) && !e.shows(false), "once, then it waits again");
+        assert_eq!(e.shared.showings.load(Ordering::Relaxed), 3, "the words thread was told each time");
         let _ = std::fs::remove_dir_all(dir);
     }
 

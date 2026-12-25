@@ -19,6 +19,7 @@
 mod account;
 mod backup;
 mod connect;
+mod covered;
 mod exclude;
 mod heatmap;
 mod history;
