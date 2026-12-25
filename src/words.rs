@@ -1166,11 +1166,13 @@ mod tests {
         type_text(&mut c, "all good. ");
         c.save_if_due(&store);
         assert!(store.load_words().is_none(), "not yet");
-        c.save_at -= secs(300);
+        // Moved up rather than waited for. Not into the past, which Windows can't count to just after it starts.
+        c.save_at = Instant::now();
         c.save_if_due(&store);
         assert_eq!(store.load_words().unwrap(), c.stats);
+        assert!(c.save_at > Instant::now() + secs(240) && c.save_at <= Instant::now() + SAVE_COUNTS_EVERY);
         std::fs::remove_file(dir.join("words.json")).unwrap();
-        c.save_at -= secs(600);
+        c.save_at = Instant::now();
         c.save_if_due(&store);
         assert!(store.load_words().is_none(), "nothing changed");
 
@@ -1179,7 +1181,8 @@ mod tests {
         c.save_as_if_ended(&store);
         c.save_if_due(&store);
         assert_eq!(store.load_words().unwrap().sentences.len(), 2);
-        c.save_at -= secs(30);
+        assert!(c.save_at <= Instant::now() + secs(30));
+        c.save_at = Instant::now();
         c.save_if_due(&store);
         assert_eq!(store.load_words().unwrap(), c.stats, "put right soon after, as it was cancelled");
         assert_eq!(c.stats.sentences.len(), 1);

@@ -144,7 +144,8 @@ pub struct Engine {
     dirty: bool,
     last_activity: u64,
     last_save: Instant,
-    last_heat_save: Instant,
+    /// When to save the heatmaps next, if they've changed.
+    next_heat_save: Instant,
     last_snapshot: Option<Snapshot>,
     /// Who the token belongs to, as last cached ([`account`]).
     account: Option<Account>,
@@ -240,7 +241,7 @@ impl Engine {
             dirty: false,
             last_activity: 0,
             last_save: Instant::now(),
-            last_heat_save: Instant::now(),
+            next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
             last_snapshot: None,
             account: None,
             account_job: None,
@@ -383,7 +384,7 @@ impl Engine {
             self.save_counts();
         }
         // Whether or not anything else changed, or the last of it would wait until something did.
-        if self.last_heat_save.elapsed() >= SAVE_HEAT_EVERY {
+        if Instant::now() >= self.next_heat_save {
             self.save_heat();
         }
         if visible {
@@ -1095,7 +1096,7 @@ impl Engine {
     fn save_heat(&mut self) {
         if self.heat.take_unsaved() {
             self.store.save_heat(self.heat.saved());
-            self.last_heat_save = Instant::now();
+            self.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
         }
     }
 
@@ -1335,27 +1336,29 @@ mod tests {
         e.heat.set_monitors(vec![heatmap::Monitor { device: "test".into(), x: 0, y: 0, w: 1920, h: 1080, primary: true }]);
         let click = |e: &mut Engine| e.heat.record(heatmap::Event::Click { x: 5, y: 5 });
         let clicks = |e: &Engine| e.store.load_heat().displays.values().flat_map(|grid| &grid.clicks).sum::<u64>();
-        let ago = |secs| Instant::now() - Duration::from_secs(secs);
+        let half_a_minute_ago = || Instant::now() - SAVE_EVERY;
 
         click(&mut e);
         type_keys(&e, 3);
-        (e.last_save, e.last_heat_save) = (ago(30), ago(290));
+        e.last_save = half_a_minute_ago();
         e.tick();
         assert_eq!(counted(&mut engine(&dir)), (3, 3), "the counts and days are saved");
         assert!(!dir.join("heatmap.json").exists(), "but not the heatmaps yet");
-        e.last_heat_save = ago(300);
+        e.next_heat_save = Instant::now();
         e.tick();
         assert_eq!(clicks(&e), 1, "saved when their time is up, with nothing else to save");
+        let wait = e.next_heat_save - Instant::now();
+        assert!(wait > SAVE_HEAT_EVERY - Duration::from_secs(60) && wait <= SAVE_HEAT_EVERY);
 
         for name in ["state.json", "days.json", "heatmap.json"] {
             std::fs::remove_file(dir.join(name)).unwrap();
         }
-        (e.last_save, e.last_heat_save) = (ago(600), ago(600));
+        (e.last_save, e.next_heat_save) = (half_a_minute_ago(), Instant::now());
         e.tick();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing changed: only config.json is there");
 
         // Any other save has them at once.
-        e.last_heat_save = Instant::now();
+        e.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
         click(&mut e);
         e.save();
         assert_eq!(clicks(&e), 2);
