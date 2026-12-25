@@ -449,6 +449,9 @@ fn main() {
         min_size: Some(WINDOW_SIZE),
         ..AppSpec::new("keypulse", WINDOW_SIZE, || unreachable!("state comes from App::init"), view::view)
     })
+    // The processor draws the window: setting up a graphics card, and keeping it, costs far more
+    // than this window's few changes do.
+    .cpu_first(rune::CpuFirst::Only)
     .titlebar(Titlebar::new(view::TITLEBAR_H))
     .on_placement(|s: &mut State, placement, _| {
         s.placement = Some(placement);
