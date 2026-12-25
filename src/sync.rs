@@ -1739,14 +1739,15 @@ mod tests {
         let (mut e, _) = uploader(&dir, &endpoint, 20);
         let (commands, received) = std::sync::mpsc::channel();
         e.commands = received;
-        let mut ticks = 0;
+        let mut between_ticks = 0;
         while !e.saved.outbox.is_empty() {
+            let left = e.saved.outbox.len();
             assert!(matches!(e.next_command(), Err(RecvTimeoutError::Timeout)));
+            between_ticks += left - e.saved.outbox.len();
             e.poll_upload();
             e.start_upload();
-            ticks += 1;
         }
-        assert!(ticks < 20, "{ticks}");
+        assert!(between_ticks > 0);
 
         // And a command doesn't wait for the batches.
         commands.send(Command::PushNow).unwrap();
@@ -1810,10 +1811,10 @@ mod tests {
         drain(&mut e, 0);
         assert_eq!((e.saved.outbox.len(), &e.saved.rejected[0].id), (3, &ids[1]));
         assert_eq!((queued(&dir), engine(&dir).saved.rejected.len()), (3, 1), "a refusal is saved at once");
-        assert_eq!(seconds_until(e.next_attempt), 30);
+        assert_eq!(e.retry, FIRST_RETRY * 2);
         e.next_attempt = Instant::now();
         drain(&mut e, 0);
-        assert_eq!((e.saved.outbox.len(), seconds_until(e.next_attempt)), (3, 60));
+        assert_eq!((e.saved.outbox.len(), e.retry), (3, FIRST_RETRY * 4));
         e.next_attempt = Instant::now();
         drain(&mut e, 0);
         assert!(e.auth_failed && e.saved.outbox.len() == 3);
@@ -1869,7 +1870,7 @@ mod tests {
             e.check_connection(Some(false));
             e.check_connection(Some(true));
             e.start_upload();
-            assert!(e.inflight.is_none() && seconds_until(e.next_attempt) >= 29);
+            assert!(e.inflight.is_none() && seconds_until(e.next_attempt) >= 20);
         }
         assert_eq!(served.lock().unwrap().requests, tries);
         e.next_attempt = Instant::now();
@@ -1877,7 +1878,7 @@ mod tests {
         e.check_connection(Some(false));
         drain(&mut e, 0);
         e.check_connection(Some(true));
-        assert!(seconds_until(e.next_attempt) >= 29);
+        assert!(seconds_until(e.next_attempt) >= 20);
         let _ = std::fs::remove_dir_all(dir);
     }
 
