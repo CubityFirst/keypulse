@@ -30,6 +30,7 @@ mod palette;
 mod shortcuts;
 mod stats;
 mod store;
+mod sums;
 mod sync;
 mod trends;
 mod update;
@@ -78,6 +79,8 @@ pub struct State {
     pub picture_message: Option<String>,
     /// Counts per day, for the keyboard heatmap.
     pub days: DaysView,
+    /// What the past days came to, so a redraw doesn't add them all up again.
+    pub sums: sums::Sums,
     /// Which days the keyboard heatmap covers.
     pub range: Range,
     /// The app the keyboard heatmap shows (executable name), or `None` for every app.
@@ -152,6 +155,7 @@ impl State {
             picture_menu: None,
             picture_message: None,
             days: DaysView { today: history::today(), ..DaysView::default() },
+            sums: sums::Sums::default(),
             range: Range::default(),
             key_app: None,
             app_menu: None,

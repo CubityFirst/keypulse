@@ -179,6 +179,7 @@ impl Mono {
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    s.sums.keep_only(&s.days);
     let m = Mono { palette: s.config.heat_palette, ..Mono::new(cx.system_dark()) };
     cx.caption_color(m.text);
     let on_screen_page = s.page == Page::Screen && s.setup.is_none() && !s.settings_open;
@@ -338,10 +339,10 @@ fn stat(key: &'static str, label: &'static str, value: String, m: &Mono) -> El {
 /// the mouse still shows every app's.
 fn keys_page(s: &State, m: &Mono) -> El {
     let span = picked_span(s);
-    let used = span.map(|span| s.days.tally(span)).unwrap_or_default();
+    let used = span.map(|span| s.sums.tally(&s.days, span)).unwrap_or_default();
     let app = key_app(s);
     let keys = match app {
-        Some(app) => span.map(|span| s.days.app_tally(app, span)).unwrap_or_default(),
+        Some(app) => span.map(|span| s.sums.app_tally(&s.days, app, span)).unwrap_or_default(),
         None => used.clone(),
     };
     let mut bar = range_bar(s, m);
@@ -431,7 +432,7 @@ fn app_options(s: &State, search: &str) -> Vec<(String, String, u64)> {
     if matches("", "all apps") {
         options.push((ALL_APPS.to_owned(), "All apps".to_owned(), 0));
     }
-    let mut apps = picked_span(s).map(|span| s.days.apps_with_keys(span)).unwrap_or_default();
+    let mut apps = picked_span(s).map(|span| s.sums.apps_with_keys(&s.days, span)).unwrap_or_default();
     if let Some(picked) = key_app(s)
         && !apps.iter().any(|(app, _)| app == picked)
     {
@@ -2112,7 +2113,7 @@ pub struct ExcludeForm {
 fn exclude_options(s: &State) -> Vec<(String, u64)> {
     let typed = &s.exclude.search.text;
     let search = typed.trim().to_lowercase();
-    let mut options = s.days.apps(None);
+    let mut options = s.sums.apps(&s.days, None);
     options.retain(|(app, _)| !s.config.excluded_apps.covers(app) && (search.is_empty() || app.contains(&search) || app_label(app).to_lowercase().contains(&search)));
     if let Some(entry) = ExcludedApps::entry(typed)
         && !s.config.excluded_apps.covers(&entry)
@@ -2130,7 +2131,7 @@ fn exclude_options(s: &State) -> Vec<(String, u64)> {
 fn exclude(s: &mut State, app: &str, tx: &mut Tx) {
     s.exclude_app(app, true);
     s.exclude.search.clear(); // Not a new one, which would take the focus from the box.
-    if s.days.kept(app).is_some() {
+    if s.days.has_kept(app) {
         s.settings_message = None;
         ask_to_forget(s, app, tx);
     } else {
@@ -2214,7 +2215,7 @@ fn exclude_tab(s: &State, m: &Mono) -> El {
     }
     for app in s.config.excluded_apps.iter() {
         let mut entry = line(app).key(format!("settings/exclude/app/{app}")).role("listitem");
-        if s.days.kept(app).is_some() {
+        if s.days.has_kept(app) {
             let app = app.to_owned();
             entry = entry.child(
                 small(button("settings/exclude/forget", "Delete history…", m, {
@@ -2763,7 +2764,7 @@ fn shortcuts_page(s: &State, m: &Mono) -> El {
             .child(turn_on(m));
     }
     let span = picked_span(s);
-    let counted = span.map(|span| s.days.shortcuts(span)).unwrap_or_default();
+    let counted = span.map(|span| s.sums.shortcuts(&s.days, span)).unwrap_or_default();
     let list = if counted.is_empty() {
         let (title, detail) = if span.is_err() {
             NOT_A_DATE
@@ -2892,7 +2893,7 @@ fn apps_page(s: &State, m: &Mono) -> El {
             .child(button("apps/turn-on", "Turn on app tracking", m, |s: &mut State| s.set_track_apps(true)));
     }
     let span = picked_span(s);
-    let apps = span.map(|span| s.days.apps(span)).unwrap_or_default();
+    let apps = span.map(|span| s.sums.apps(&s.days, span)).unwrap_or_default();
     let list = if apps.is_empty() {
         let (title, detail) = if span.is_err() {
             NOT_A_DATE
@@ -3929,6 +3930,7 @@ mod tests {
         press(&mut rt, "settings/danger/apps");
         press(&mut rt, "settings/danger/apps");
         assert!(!rt.state.days.has_apps());
+        assert_eq!(rt.state.sums.remembered(), 0, "nor anything added up from it");
         assert_eq!(rt.state.key_app, None, "the keyboard shows every app again");
         press(&mut rt, "settings/back");
         assert!(rt.find("apps/off").is_some());
@@ -3973,6 +3975,7 @@ mod tests {
         press(&mut rt, "settings/danger/shortcuts");
         assert!(matches!(rx.try_recv(), Ok(Command::ClearShortcuts)));
         assert!(!rt.state.days.has_shortcuts() && rt.state.days.has_apps(), "nothing else is cleared");
+        assert_eq!(rt.state.sums.remembered(), 0, "nor anything added up from them");
     }
 
     #[test]
