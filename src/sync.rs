@@ -24,8 +24,8 @@ use crate::history::{self, AppCounts, AppKeys, DayLog, DaysView};
 use crate::input;
 use crate::keyboard::KEYS;
 use crate::shortcuts;
-use crate::stats::{Batch, SealReason, Shared, now_ms};
-use crate::store::{Account, Config, Saved, Store, write_whole};
+use crate::stats::{Batch, SealReason, Shared, Tally, now_ms};
+use crate::store::{Account, BEFORE_RESTORE, Config, Saved, Store, write_whole};
 use crate::words::{self, WordStats};
 
 const TICK: Duration = Duration::from_millis(200);
@@ -46,6 +46,11 @@ const HEAT_RENDER_EVERY: Duration = Duration::from_secs(1);
 const DAYS_PUBLISH_EVERY: Duration = Duration::from_secs(1);
 /// How long to wait for the words thread, which answers within a tick unless something is wrong.
 const WORDS_TIMEOUT: Duration = Duration::from_secs(10);
+/// A batch is sealed at this many keys, or pixels of pointer travel, whatever the settings: the
+/// server refuses one with more than 100 million of either, and a refused batch never uploads.
+const MAX_PER_BATCH: u64 = 50_000_000;
+/// How often to try the last save again on quit, when a file is in use. `main` waits 3 seconds.
+const LAST_SAVE_TRIES: u32 = 8;
 
 pub enum Command {
     PushNow,
@@ -112,8 +117,8 @@ pub struct Snapshot {
 }
 
 /// Why the pending batch should be sealed now, if it should.
-pub fn seal_reason(pending_keys: u64, elapsed_ms: i64, config: &Config) -> Option<SealReason> {
-    if pending_keys >= config.push_every_keys.max(1) {
+pub fn seal_reason(pending: &Tally, elapsed_ms: i64, config: &Config) -> Option<SealReason> {
+    if pending.keys_total >= config.push_every_keys.clamp(1, MAX_PER_BATCH) || pending.mouse.distance_px >= MAX_PER_BATCH {
         Some(SealReason::Threshold)
     } else if elapsed_ms >= config.interval_ms() {
         Some(SealReason::Interval)
@@ -142,6 +147,8 @@ pub struct Engine {
     auth_failed: bool,
     error: Option<String>,
     dirty: bool,
+    /// `config.json` couldn't be saved; it's tried again with the counts.
+    config_unsaved: bool,
     last_activity: u64,
     last_save: Instant,
     /// When to save the heatmaps next, if they've changed.
@@ -241,6 +248,7 @@ impl Engine {
             auth_failed: false,
             error: None,
             dirty: false,
+            config_unsaved: false,
             last_activity: 0,
             last_save: Instant::now(),
             next_heat_save: Instant::now() + SAVE_HEAT_EVERY,
@@ -293,7 +301,12 @@ impl Engine {
                     let _ = done.send(());
                 }
                 Ok(Command::Shutdown(done)) => {
-                    self.save_everything();
+                    for _ in 0..LAST_SAVE_TRIES {
+                        if self.save_everything() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
                     let _ = done.send(());
                     return;
                 }
@@ -324,7 +337,9 @@ impl Engine {
                 Ok(Command::Restore { backup, words, hidden }) => self.restore(&backup.contents, words, hidden),
                 Ok(Command::ExcludeApps(apps)) => {
                     self.config.excluded_apps = apps;
-                    self.store.save_config(&self.config);
+                    if let Err(message) = self.save_config() {
+                        self.handle.update(move |s, _| s.settings_message = Some(message));
+                    }
                     forget_excluded(&mut self.saved, |app| self.shared.excludes(app));
                     self.save();
                 }
@@ -360,9 +375,9 @@ impl Engine {
         self.collect_apps();
         self.collect_shortcuts();
         let now = now_ms();
-        let pending = self.shared.counters.keys_total();
-        if let Some(reason) = seal_reason(pending, now - self.saved.batch_started_at, &self.config) {
-            if reason == SealReason::Interval && !self.shared.counters.snapshot().has_input() {
+        let pending = self.shared.counters.snapshot();
+        if let Some(reason) = seal_reason(&pending, now - self.saved.batch_started_at, &self.config) {
+            if reason == SealReason::Interval && !pending.has_input() {
                 // Nothing typed, clicked or scrolled (away overnight, say): push nothing and
                 // start a new interval, keeping any pointer travel for the next batch.
                 self.saved.batch_started_at = now;
@@ -448,7 +463,7 @@ impl Engine {
     fn save_picture(&self, picture: heatmap::Picture, path: PathBuf) {
         let handle = self.handle.clone();
         std::thread::spawn(move || {
-            let saved = picture.png().and_then(|png| std::fs::write(&path, png).map_err(|err| err.to_string()));
+            let saved = picture.png().and_then(|png| write_whole(&path, &png).map_err(|err| err.to_string()));
             let message = match saved {
                 Ok(()) => format!("Saved {}", path.display()),
                 Err(err) => format!("Couldn't save the image: {err}"),
@@ -508,7 +523,7 @@ impl Engine {
             device_id: self.config.device_id.clone(),
             device_name: self.config.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").into(),
-            started_at,
+            started_at: started_at.min(now), // The clock may have been set back since.
             ended_at: now,
             reason,
             tally,
@@ -609,7 +624,9 @@ impl Engine {
             s.data.can_undo = can_undo;
             s.settings_message = Some(match result {
                 Ok(()) => {
-                    s.reset_form(config);
+                    // Not all of it: an app excluded or a switch flipped meanwhile already
+                    // applies in the window, and its command is on the way.
+                    s.reset_form(s.config.restoring(&config));
                     "Restored. Undo last restore brings back what was here.".into()
                 }
                 Err(err) => format!("Nothing was replaced. {err}"),
@@ -630,17 +647,18 @@ impl Engine {
         // This seals what's pending, so it still uploads and the counters start from zero, which
         // is where the new days' mark starts too.
         let before = self.contents(old_words, hidden);
-        self.store.save_before_restore(&before)?;
 
         let config = self.config.restoring(&backup.config);
         let mut saved = backup.restore_state(&self.saved, &config);
         forget_excluded(&mut saved, |app| self.shared.excludes(app));
         let days = DayLog::new(backup.days.clone(), Default::default(), history::today());
         let mut files = vec![
-            ("config.json", json(&config)?),
+            ("config.json", json(&self.store.without_overrides(&config))?),
             ("state.json", json(&saved)?),
             ("days.json", json(&days.to_saved())?),
             ("heatmap.json", json(&backup.heat)?),
+            // With the rest, so a restore that fails leaves the copy from the one before it.
+            (BEFORE_RESTORE, backup::encode(&before, &history::format(history::today()))?),
         ];
         if let Some(words) = &new_words {
             files.push(("words.json", json(words)?));
@@ -650,6 +668,7 @@ impl Engine {
             let _ = done.send(());
         }
         self.config = config;
+        self.config_unsaved = false;
         self.saved = saved;
         self.days = days;
         self.heat.replace(backup.heat.clone());
@@ -669,7 +688,10 @@ impl Engine {
         let (tx, rx) = std::sync::mpsc::channel();
         self.inflight = Some((self.credential_gen, batch.id.clone(), rx));
         std::thread::spawn(move || {
-            let result = match agent.post(&url).header("authorization", format!("Bearer {token}")).send_json(&batch) {
+            // A redirect would turn this into a GET, and whatever page answers that isn't the
+            // server having the batch.
+            let request = agent.post(&url).config().max_redirects(0).build();
+            let result = match request.header("authorization", format!("Bearer {token}")).send_json(&batch) {
                 Ok(mut response) => {
                     let code = response.status().as_u16();
                     match code {
@@ -767,19 +789,18 @@ impl Engine {
                 // An app excluded in the meantime already applies; its command is on the way.
                 let old = Config { excluded_apps: s.config.excluded_apps.clone(), ..old };
                 s.reset_form(old);
-                s.settings_message = Some(message);
+                s.show_problem(message);
             });
         };
-        if token.is_some() && from_env {
-            message = Some("KEYPULSE_TOKEN is set, so the pasted token wasn't saved.".into());
-        } else if let Some(token) = &token {
+        let mut problem = None;
+        if let Some(token) = token.as_ref().filter(|_| !from_env) {
             match self.store.write_token(token.trim()) {
                 Ok(()) => {
                     identity_changed |= self.token.as_deref() != Some(token.trim());
                     self.token = Some(token.trim().to_owned());
                 }
                 Err(err) if server_changed => return keep_server(self, err),
-                Err(err) => message = Some(err),
+                Err(err) => problem = Some(err),
             }
         } else if server_changed {
             // A token belongs to the server that issued it: don't send it to another one. Clear
@@ -799,6 +820,9 @@ impl Engine {
                 });
             }
         }
+        if token.is_some() && from_env {
+            message = Some("KEYPULSE_TOKEN is set, so the pasted token wasn't saved.".into());
+        }
         if identity_changed {
             self.credentials_changed();
             self.reset_account(None);
@@ -815,8 +839,10 @@ impl Engine {
             }
             self.save();
         }
-        self.store.save_config(&config);
         self.config = config;
+        if let Err(err) = self.save_config() {
+            message = Some(err);
+        }
         self.auth_failed = false;
         self.error = None;
         self.next_attempt = Instant::now();
@@ -825,6 +851,9 @@ impl Engine {
         self.handle.update(move |s, _| {
             if message.is_some() {
                 s.settings_message = message;
+            }
+            if let Some(problem) = problem {
+                s.show_problem(problem);
             }
             s.has_token = has_token;
         });
@@ -860,11 +889,11 @@ impl Engine {
                 // token, so the new one is the only one that works.
                 self.token = Some(connected.token);
                 self.credentials_changed();
-                let who = Account { name: connected.name.clone(), email: connected.email.clone(), ..Account::default() };
+                let who = Account { name: connected.name, email: connected.email, ..Account::default() };
                 self.reset_account(Some(who));
-                let account = connected.email.or(connected.name);
                 match saved {
-                    Ok(()) => (account.map_or_else(|| "Connected.".to_owned(), |a| format!("Connected as {a}.")), false),
+                    // Not as whom: the line above says so, and Privacy Mode covers it there.
+                    Ok(()) => ("Connected.".to_owned(), false),
                     Err(err) => (format!("{err} Signed in until keypulse closes."), true),
                 }
             }
@@ -1073,41 +1102,59 @@ impl Engine {
         });
     }
 
+    /// Saves the settings, or says why not and leaves them for [`Self::save_counts`] to try again.
+    fn save_config(&mut self) -> Result<(), String> {
+        let saved = self.store.save_config(&self.config);
+        self.config_unsaved = saved.is_err();
+        self.dirty |= self.config_unsaved;
+        saved.map_err(|err| format!("Couldn't save the settings, so keypulse will try again: {err}"))
+    }
+
     /// Saves, with what the hook has counted since the last tick.
-    fn save_everything(&mut self) {
+    fn save_everything(&mut self) -> bool {
         self.collect_apps();
         self.collect_shortcuts();
         self.collect_heat();
-        self.save();
+        self.save()
     }
 
     /// Saves everything that isn't saved yet. Only the regular saves in [`Self::tick`] do less.
-    fn save(&mut self) {
-        self.save_counts();
-        self.save_heat();
+    /// What couldn't be is tried again at the next one; `false` if there was any.
+    fn save(&mut self) -> bool {
+        let counts = self.save_counts();
+        self.save_heat() && counts
     }
 
     /// Saves all but the heatmaps.
-    fn save_counts(&mut self) {
+    fn save_counts(&mut self) -> bool {
         // The days are credited up to exactly what's saved as pending, which the counters are
         // restored with at startup, so nothing is counted twice or missed.
         let pending = self.shared.counters.snapshot();
         self.days.credit(&pending, history::today());
         self.saved.pending = pending;
-        self.store.save_saved(&self.saved);
-        if self.days.take_unsaved() {
-            self.store.save_days(&self.days.to_saved());
+        let mut ok = !self.config_unsaved || self.save_config().is_ok();
+        if !self.store.save_saved(&self.saved) {
+            ok = false; // The days wait too: they'd hold presses that count again after a restart.
+        } else if self.days.take_unsaved() && !self.store.save_days(&self.days.to_saved()) {
+            self.days.still_unsaved();
+            ok = false;
         }
-        self.dirty = false;
+        self.dirty = !ok;
         self.last_save = Instant::now();
+        ok
     }
 
     /// Saves the heatmaps, if they've changed.
-    fn save_heat(&mut self) {
-        if self.heat.take_unsaved() {
-            self.store.save_heat(self.heat.saved());
-            self.next_heat_save = Instant::now() + SAVE_HEAT_EVERY;
+    fn save_heat(&mut self) -> bool {
+        if !self.heat.take_unsaved() {
+            return true;
         }
+        let saved = self.store.save_heat(self.heat.saved());
+        if !saved {
+            self.heat.still_unsaved();
+        }
+        self.next_heat_save = Instant::now() + if saved { SAVE_HEAT_EVERY } else { SAVE_EVERY };
+        saved
     }
 
     fn publish(&mut self) {
@@ -1199,12 +1246,21 @@ mod tests {
     fn seals_on_threshold_or_interval() {
         let config = Config { push_every_keys: 50_000, push_every_hours: 6.0, ..Config::default() };
         let six_hours = 6 * 3_600_000;
-        assert_eq!(seal_reason(49_999, 0, &config), None);
-        assert_eq!(seal_reason(50_000, 0, &config), Some(SealReason::Threshold));
-        assert_eq!(seal_reason(10, six_hours - 1, &config), None);
-        assert_eq!(seal_reason(10, six_hours, &config), Some(SealReason::Interval));
+        let keys = |keys_total| Tally { keys_total, ..Tally::default() };
+        assert_eq!(seal_reason(&keys(49_999), 0, &config), None);
+        assert_eq!(seal_reason(&keys(50_000), 0, &config), Some(SealReason::Threshold));
+        assert_eq!(seal_reason(&keys(10), six_hours - 1, &config), None);
+        assert_eq!(seal_reason(&keys(10), six_hours, &config), Some(SealReason::Interval));
         // The threshold wins when both apply.
-        assert_eq!(seal_reason(50_000, six_hours, &config), Some(SealReason::Threshold));
+        assert_eq!(seal_reason(&keys(50_000), six_hours, &config), Some(SealReason::Threshold));
+        // Before a batch holds more than the server takes, however rarely it's set to push.
+        let rarely = Config { push_every_keys: u64::MAX, push_every_hours: 720.0, ..config };
+        let mut far = keys(1);
+        far.mouse.distance_px = MAX_PER_BATCH;
+        for full in [keys(MAX_PER_BATCH), far] {
+            assert_eq!(seal_reason(&full, 0, &rarely), Some(SealReason::Threshold));
+        }
+        assert_eq!(seal_reason(&keys(MAX_PER_BATCH - 1), 0, &rarely), None);
     }
 
     #[test]
@@ -1388,6 +1444,92 @@ mod tests {
         click(&mut e);
         e.save_everything();
         assert_eq!(clicks(&e), 4);
+
+        // They can't be written: tried again soon, not in five minutes.
+        std::fs::remove_file(dir.join("heatmap.json")).unwrap();
+        std::fs::create_dir_all(dir.join("heatmap.json")).unwrap();
+        click(&mut e);
+        assert!(!e.save() && e.next_heat_save <= Instant::now() + SAVE_EVERY);
+        std::fs::remove_dir(dir.join("heatmap.json")).unwrap();
+        assert!(e.save());
+        assert_eq!(clicks(&e), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_cant_be_saved_is_tried_again() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        type_keys(&e, 5);
+        let blocked = ["config.json", "days.json"].map(|name| dir.join(name));
+        for path in &blocked {
+            let _ = std::fs::remove_file(path);
+            std::fs::create_dir_all(path).unwrap(); // Can't be replaced by a file.
+        }
+        e.config.track_shortcuts = true;
+        assert!(e.save_config().is_err());
+        assert!(!e.save() && e.dirty);
+        blocked.iter().for_each(|path| std::fs::remove_dir(path).unwrap());
+        assert!(e.save() && !e.dirty, "with nothing more counted");
+        let mut e = engine(&dir);
+        assert!(e.config.track_shortcuts);
+        assert_eq!(counted(&mut e), (5, 5), "in the days as well");
+
+        // Without the totals saved, the days aren't either, or these would count twice for today.
+        type_keys(&e, 2);
+        std::fs::rename(dir.join("state.json"), dir.join("aside")).unwrap();
+        std::fs::create_dir_all(dir.join("state.json")).unwrap();
+        assert!(!e.save());
+        std::fs::remove_dir(dir.join("state.json")).unwrap();
+        std::fs::rename(dir.join("aside"), dir.join("state.json")).unwrap();
+        assert_eq!(counted(&mut engine(&dir)), (5, 5));
+        assert!(e.save());
+        assert_eq!(counted(&mut engine(&dir)), (7, 7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clock_set_back_still_makes_a_batch_the_server_takes() {
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.saved.batch_started_at = now_ms() + 7_200_000;
+        type_keys(&e, 1);
+        e.seal(SealReason::Manual);
+        assert_eq!(e.saved.outbox[0].started_at, e.saved.outbox[0].ended_at);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_redirect_isnt_a_delivered_batch() {
+        use std::io::{Read as _, Write as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            // A sign-in page in front of the server: it sends everyone to a page that loads fine.
+            for mut stream in server.incoming().flatten() {
+                let mut request = [0; 64 * 1024];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let answer = if request[..n].starts_with(b"POST") { "302 Found\r\nLocation: /login" } else { "200 OK" };
+                let _ = write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                // Closing with some of the request unread would reset the connection, losing the answer.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                while stream.read(&mut request).is_ok_and(|n| n > 0) {}
+            }
+        });
+        let dir = temp_dir();
+        let mut e = engine(&dir);
+        e.config.endpoint = format!("http://{address}/v1/ingest");
+        e.token = Some("kp_test".into());
+        type_keys(&e, 1);
+        e.seal(SealReason::Manual);
+        e.start_upload();
+        let started = Instant::now();
+        while e.inflight.is_some() && started.elapsed() < Duration::from_secs(10) {
+            e.poll_upload();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.saved.outbox.len(), 1, "still waiting to upload");
+        assert!(e.error.as_deref().is_some_and(|err| err.contains("302")), "{:?}", e.error);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1442,6 +1584,18 @@ mod tests {
         assert_eq!(counted(&mut e), (7, 7));
         assert_eq!(e.store.load_days().days.values().map(|t| t.keys_total).sum::<u64>(), 7);
         assert_eq!(counted(&mut engine(&dir)), (7, 7), "nor after a restart");
+        assert!(e.store.before_restore().is_none());
+
+        // The same when undoing one: the copy to go back to is still there.
+        std::fs::remove_dir_all(dir.join("heatmap.json.restore")).unwrap();
+        e.try_restore(&backup, None, 0).unwrap();
+        let copy = std::fs::read(e.store.before_restore().unwrap()).unwrap();
+        let undo = backup::read(&e.store.before_restore().unwrap()).unwrap().contents;
+        std::fs::create_dir_all(dir.join("heatmap.json.restore")).unwrap();
+        assert!(e.try_restore(&undo, None, 0).is_err());
+        assert_eq!(std::fs::read(e.store.before_restore().unwrap()).unwrap(), copy);
+        std::fs::remove_dir_all(dir.join("heatmap.json.restore")).unwrap();
+        e.try_restore(&undo, None, 0).unwrap();
 
         // The words thread can't leave out the hidden words, or is gone.
         let (theirs, ours) = words::restore(WordStats::default());

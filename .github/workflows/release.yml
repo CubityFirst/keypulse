@@ -41,8 +41,8 @@ jobs:
     steps:
       # GitHub makes a release "latest" as soon as it's published, but its latest.json is uploaded
       # last, so until then installed copies checking for updates get a 404 (and keep getting it if
-      # the build fails). Points "latest" back at the newest release that has one; "Mark as latest"
-      # moves it here once this one is signed. Unticking "Set as the latest release" when publishing
+      # the build fails). Points "latest" back at the newest release that has one; the
+      # `latest` job moves it here once this one is signed. Unticking "Set as the latest release" when publishing
       # closes the gap before this step runs too.
       - name: Keep "latest" on a signed release for now
         if: env.SIGN == 'true'
@@ -101,7 +101,7 @@ jobs:
           $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
           if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
           if ($assets -contains 'latest.json') {
-            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
+            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one. If it only needs marking as latest: gh release edit $env:TAG --latest"
             exit 1
           }
 
@@ -232,7 +232,7 @@ jobs:
           $assets = gh release view $env:TAG --json assets --jq '.assets[].name'
           if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't list $env:TAG's assets."; exit 1 }
           if ($assets -contains 'latest.json') {
-            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one."
+            Write-Error "$env:TAG already has a signed latest.json; publish a new version instead of rebuilding this one. If it only needs marking as latest: gh release edit $env:TAG --latest"
             exit 1
           }
 
@@ -283,8 +283,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" latest.json
 
+  # A job of its own, so "Re-run failed jobs" can repeat it: publishing refuses a signed release.
+  latest:
+    needs: publish
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
       - name: Mark as latest
-        if: env.SIGN == 'true'
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$TAG" --latest
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $latest = gh release view --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0) { Write-Error "Couldn't find the latest release."; exit 1 }
+          # When this one is a fix for an older version, or a newer one was signed first.
+          if ($latest -match '^v\d+\.\d+\.\d+$' -and [version]$latest.Substring(1) -gt [version]$env:TAG.Substring(1)) {
+            Write-Host "$latest is newer; leaving it as latest."
+            exit 0
+          }
+          gh release edit $env:TAG --latest
+          exit $LASTEXITCODE

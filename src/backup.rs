@@ -198,7 +198,8 @@ fn days_csv(view: &DaysView) -> String {
 }
 
 fn apps_csv(view: &DaysView) -> String {
-    let mut csv = "date,app,keys\r\n".to_owned();
+    // Marked as UTF-8, or Excel garbles app names that aren't in English.
+    let mut csv = "\u{feff}date,app,keys\r\n".to_owned();
     let mut days = (*view.apps_past).clone();
     if !view.apps_current.is_empty() {
         days.insert(view.today, view.apps_current.clone());
@@ -290,7 +291,7 @@ mod tests {
         };
         let days = "date,keys,clicks,scroll,travel_px,travel_m\r\n2026-12-23,4,4,8,11000,2.5\r\n2026-12-24,5,4,8,11000,2.5\r\n";
         assert_eq!(Table::Days.csv(&view), days);
-        assert_eq!(Table::Apps.csv(&view), "date,app,keys\r\n2026-12-23,\"a, b.exe\",1\r\n2026-12-23,code.exe,3\r\n");
+        assert_eq!(Table::Apps.csv(&view), "\u{feff}date,app,keys\r\n2026-12-23,\"a, b.exe\",1\r\n2026-12-23,code.exe,3\r\n");
         assert_eq!(Table::Days.file_name(today), "keypulse-days-2026-12-24.csv");
         assert_eq!(Table::Days.csv(&DaysView::default()).lines().count(), 1, "just the header");
     }

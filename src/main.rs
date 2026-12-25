@@ -88,6 +88,8 @@ pub struct State {
     /// The Custom range's first and last day, as typed (`YYYY-MM-DD`).
     pub range_from: TextEdit,
     pub range_to: TextEdit,
+    /// What keypulse last filled those with, to tell whether they've been changed.
+    pub range_filled: [String; 2],
     /// Which days the Trends page covers (Custom shares the dates above), and what it counts.
     pub trend_span: trends::Span,
     pub trend_metric: trends::Metric,
@@ -155,6 +157,7 @@ impl State {
             heat_menu: None,
             range_from: TextEdit::new(""),
             range_to: TextEdit::new(""),
+            range_filled: Default::default(),
             trend_span: trends::Span::default(),
             trend_metric: trends::Metric::default(),
             words: WordView::default(),
@@ -211,6 +214,15 @@ impl State {
     pub fn open_settings(&mut self, tab: SettingsTab) {
         self.settings_open = true;
         self.settings_tab = tab;
+        self.hide.close(); // Leaving the Words page drops a word half typed.
+    }
+
+    /// Shows what went wrong with the account's settings, opening them again if they've been left.
+    pub fn show_problem(&mut self, message: String) {
+        if !self.settings_open {
+            self.open_settings(SettingsTab::Account);
+        }
+        self.settings_message = Some(message);
     }
 
     pub fn send(&self, command: Command) {
@@ -340,6 +352,13 @@ fn main() {
     let installed = install::is_installed_copy();
     let offer_install = !headless && install::should_offer(&store);
     store.finish_restore();
+    if let Err(err) = store.check_readable() {
+        install::alert(&format!(
+            "keypulse can't read its saved counts or settings, so it hasn't started, to keep from overwriting them.\n\n{err}\n\n\
+             Another program may have the file open. Try starting keypulse again in a moment."
+        ));
+        return;
+    }
     let config = store.load_config();
     let saved = store.load_saved();
     let shared = Arc::new(Shared::default());

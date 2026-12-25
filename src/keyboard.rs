@@ -435,7 +435,7 @@ pub fn key_name(layout: Layout, i: usize) -> String {
 /// Labels that replace the QWERTY ones, indexed like [`KEYS`].
 fn legend_labels(legend: Legend) -> &'static [Option<&'static str>] {
     match legend {
-        Legend::System => system::labels().unwrap_or(&[]),
+        Legend::System => system::labels(),
         Legend::Qwerty => &[],
         fixed => {
             static TABLES: OnceLock<Vec<Vec<Option<&'static str>>>> = OnceLock::new();
@@ -510,7 +510,6 @@ fn label_for(typed: &str) -> Option<String> {
 }
 
 /// [`Legend::System`]: labels read from the keyboard layout Windows has active for this thread.
-#[cfg(windows)]
 mod system {
     #![allow(unsafe_code)]
 
@@ -527,13 +526,13 @@ mod system {
     type Labels = &'static [Option<&'static str>];
     static CACHE: Mutex<Vec<(usize, Labels)>> = Mutex::new(Vec::new());
 
-    pub fn labels() -> Option<&'static [Option<&'static str>]> {
+    pub fn labels() -> Labels {
         // SAFETY: GetKeyboardLayout only reads the calling thread's input locale.
         let layout = unsafe { GetKeyboardLayout(0) };
         let id = layout as usize;
         let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(&(_, labels)) = cache.iter().find(|(k, _)| *k == id) {
-            return Some(labels);
+            return labels;
         }
         let labels: Vec<Option<&'static str>> = KEYS
             .iter()
@@ -559,16 +558,9 @@ mod system {
                 label_for(&typed).map(|label| &*Box::leak(label.into_boxed_str()))
             })
             .collect();
-        let labels: &'static [Option<&'static str>] = Box::leak(labels.into_boxed_slice());
+        let labels: Labels = Box::leak(labels.into_boxed_slice());
         cache.push((id, labels));
-        Some(labels)
-    }
-}
-
-#[cfg(not(windows))]
-mod system {
-    pub fn labels() -> Option<&'static [Option<&'static str>]> {
-        None
+        labels
     }
 }
 
@@ -597,6 +589,7 @@ pub const fn glow_for_button(button: MouseButton) -> usize {
     KEYS.len() + button as usize
 }
 
+const VK_CANCEL: u16 = 0x03;
 const VK_PAUSE: u16 = 0x13;
 const VK_SNAPSHOT: u16 = 0x2C;
 const VK_NUMLOCK: u16 = 0x90;
@@ -611,6 +604,7 @@ const VK_RETURN: u16 = 0x0D;
 pub fn lookup(scan: u16, extended: bool, vk: u16) -> Option<usize> {
     match vk {
         VK_PAUSE => return index_of("Pause"),
+        VK_CANCEL if extended => return index_of("Pause"), // Ctrl+Pause; without E0 it's Ctrl+Scroll Lock.
         VK_NUMLOCK => return index_of("NumLock"),
         VK_SNAPSHOT => return index_of("PrintScreen"),
         _ => {}
@@ -802,6 +796,8 @@ mod tests {
     fn awkward_keys_match_by_virtual_key() {
         let code = |scan, ext, vk| lookup(scan, ext, vk).map(|i| KEYS[i].code);
         assert_eq!(code(0x45, false, 0x13), Some("Pause"));
+        assert_eq!(code(0x46, true, 0x03), Some("Pause"), "with Ctrl");
+        assert_eq!(code(0x46, false, 0x03), Some("ScrollLock"), "with Ctrl");
         assert_eq!(code(0x45, true, 0x90), Some("NumLock"));
         assert_eq!(code(0x37, true, 0x2C), Some("PrintScreen"));
         assert_eq!(code(0, false, 0x41), Some("KeyA"));
