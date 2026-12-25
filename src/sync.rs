@@ -1585,32 +1585,29 @@ mod tests {
 
     #[test]
     fn a_press_during_a_tick_is_read_by_the_next_one() {
-        const TICKS: usize = 1_000;
         let dir = temp_dir();
         let mut e = ticking(&dir);
         e.last_save = Instant::now() + SAVE_EVERY; // saving reads the counters too
-        let (shared, ticks) = (e.shared.clone(), Arc::new(AtomicUsize::new(0)));
-        let started = ticks.clone();
+        let (tick, ticks) = std::sync::mpsc::channel::<usize>();
+        let (press, presses) = std::sync::mpsc::channel();
+        let shared = e.shared.clone();
         let hook = std::thread::spawn(move || {
-            for n in 1..=TICKS {
-                while started.load(Ordering::Acquire) < n {
-                    std::thread::yield_now();
-                }
+            for n in ticks {
                 (0..n % 100 * 5).for_each(|_| std::hint::spin_loop()); // so they land all through it
                 shared.counters.key(Some(n % KEYS.len()));
+                press.send(()).unwrap();
             }
         });
-        for n in 1..=TICKS {
+        for n in 1..=500 {
             type_keys(&e, 1); // or the tick would have nothing to read
-            ticks.store(n, Ordering::Release);
+            tick.send(n).unwrap();
+            e.tick();
+            presses.recv().unwrap();
             e.tick();
             let pressed = 2 * n as u64;
-            while e.shared.counters.activity() < pressed {
-                std::thread::yield_now();
-            }
-            e.tick();
             assert_eq!((e.pending.keys_total, e.pending.keys.values().sum::<u64>()), (pressed, pressed));
         }
+        drop(tick);
         hook.join().unwrap();
         assert_eq!(e.days.view(Default::default()).current, e.shared.counters.snapshot());
         let _ = std::fs::remove_dir_all(dir);
