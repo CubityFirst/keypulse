@@ -38,6 +38,14 @@ const fullFmt = new Intl.NumberFormat("en");
 export const compact = (n: number) => (n < 10_000 ? fullFmt.format(n) : compactFmt.format(n));
 export const full = (n: number) => fullFmt.format(n);
 
+const roundedFmt = new Intl.NumberFormat("en", { maximumSignificantDigits: 2 });
+
+/** For public pages: like {@link compact}, but never exact, whatever the size. */
+export function rounded(n: number): string {
+	if (n >= 1000) return compactFmt.format(n);
+	return n > 0 && n < 100 ? "under 100" : roundedFmt.format(n);
+}
+
 /**
  * Pixel density assumed when turning pointer travel into a real distance. We only know pixels, so
  * this is a typical display today: 24" 1080p is ~92 PPI, 27" 1440p ~109, laptops 140+.

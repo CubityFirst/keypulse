@@ -64,11 +64,12 @@ export function isSameOrigin(request: Request, url: URL): boolean {
 	return fetchSite === "same-origin";
 }
 
-/** Only allow local, path-only return targets. */
+/**
+ * Only allow local, path-only return targets. Browsers drop tabs and newlines from URLs, so a control
+ * character is refused too: `/<tab>/evil.example` would otherwise open evil.example.
+ */
 export function safeReturnTo(value: string | null | undefined): string {
-	if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\"))
-		return "/";
-	return value;
+	return value && /^\/(?![/\\])\P{Cc}*$/u.test(value) ? value : "/";
 }
 
 /** An absolute https:// URL, or null. Used for picture URLs handed to clients. */
