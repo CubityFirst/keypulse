@@ -150,6 +150,17 @@ impl MouseTally {
     pub fn clicks(&self) -> u64 {
         self.left + self.right + self.middle + self.back + self.forward
     }
+
+    pub fn add(&mut self, other: &MouseTally) {
+        self.left += other.left;
+        self.right += other.right;
+        self.middle += other.middle;
+        self.back += other.back;
+        self.forward += other.forward;
+        self.wheel += other.wheel;
+        self.hwheel += other.hwheel;
+        self.distance_px += other.distance_px;
+    }
 }
 
 /// A set of counts: one batch, the pending counts, or lifetime totals.
@@ -182,15 +193,7 @@ impl Tally {
         for (code, n) in &other.keys {
             *self.keys.entry(code.clone()).or_default() += n;
         }
-        let (a, b) = (&mut self.mouse, &other.mouse);
-        a.left += b.left;
-        a.right += b.right;
-        a.middle += b.middle;
-        a.back += b.back;
-        a.forward += b.forward;
-        a.wheel += b.wheel;
-        a.hwheel += b.hwheel;
-        a.distance_px += b.distance_px;
+        self.mouse.add(&other.mouse);
     }
 
     /// What was counted since `earlier`, an older reading of the same counters.

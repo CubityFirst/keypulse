@@ -3,7 +3,7 @@
 //! ([`crate::history`]), so it goes back only as far as they do; the lifetime totals go further.
 
 use crate::history::{self, Day, DaysView};
-use crate::stats::Tally;
+use crate::stats::MouseTally;
 
 /// What the chart counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,8 +130,13 @@ pub struct Counts {
 }
 
 impl Counts {
-    fn of(t: &Tally) -> Self {
-        Self { keys: t.keys_total, clicks: t.mouse.clicks(), scroll: t.mouse.wheel + t.mouse.hwheel, travel_px: t.mouse.distance_px }
+    fn of(keys: u64, mouse: &MouseTally) -> Self {
+        Self { keys, clicks: mouse.clicks(), scroll: mouse.wheel + mouse.hwheel, travel_px: mouse.distance_px }
+    }
+
+    /// As [`crate::stats::Tally::has_input`].
+    fn has_input(self) -> bool {
+        self.keys > 0 || self.clicks > 0 || self.scroll > 0
     }
 
     pub fn get(&self, metric: Metric) -> u64 {
@@ -181,8 +186,7 @@ impl Trend {
             trend.bars.push(Bar { first: day, last: end, counts: Counts::default() });
             day = end + 1;
         }
-        for (day, tally) in every_day(days).filter(|(day, _)| (first..=last).contains(day)) {
-            let counts = Counts::of(tally);
+        for (day, counts) in every_day(days).filter(|(day, _)| (first..=last).contains(day)) {
             trend.total.add(counts);
             let i = trend.bars.partition_point(|bar| bar.last < day);
             trend.bars[i].counts.add(counts);
@@ -210,15 +214,16 @@ impl Trend {
 
 /// Every day kept, oldest first, today last. Days after today, from a clock that was wrong,
 /// are left out.
-fn every_day(days: &DaysView) -> impl Iterator<Item = (Day, &Tally)> {
-    days.past.range(..days.today).map(|(&day, tally)| (day, tally)).chain([(days.today, &days.current)])
+fn every_day(days: &DaysView) -> impl Iterator<Item = (Day, Counts)> {
+    let today = Counts::of(days.current.keys_total, &days.current.mouse);
+    days.past.range(..days.today).map(|(&day, t)| (day, Counts::of(t.keys_total, &t.mouse))).chain([(days.today, today)])
 }
 
 /// Days in a row with something typed, clicked or scrolled: the run going on now, and the
 /// longest. A run isn't over until a whole day passes, so today counts only once it has input.
 pub fn streaks(days: &DaysView) -> (u64, u64) {
     let (mut run, mut longest, mut previous) = (0, 0, None);
-    for (day, _) in every_day(days).filter(|(_, tally)| tally.has_input()) {
+    for (day, _) in every_day(days).filter(|(_, counts)| counts.has_input()) {
         run = if previous == Some(day - 1) { run + 1 } else { 1 };
         longest = longest.max(run);
         previous = Some(day);
@@ -275,6 +280,7 @@ pub fn dates(first: Day, last: Day, today: Day) -> String {
 mod tests {
     use super::*;
     use crate::history::from_civil;
+    use crate::stats::Tally;
     use std::sync::Arc;
 
     fn typed(keys: u64) -> Tally {
@@ -284,7 +290,7 @@ mod tests {
     }
 
     fn view(today: Day, current: u64, past: &[(Day, u64)]) -> DaysView {
-        let past = past.iter().map(|&(day, n)| (day, typed(n))).collect();
+        let past = past.iter().map(|&(day, n)| (day, (&typed(n)).into())).collect();
         DaysView { today, current: typed(current), past: Arc::new(past), ..DaysView::default() }
     }
 

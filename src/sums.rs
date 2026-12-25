@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
-use crate::history::{AppCounts, AppKeys, Day, DaysView, ShortcutCounts, busiest};
+use crate::history::{AppCounts, Day, DaysView, PastAppKeys, PastCounts, PastTally, ShortcutCounts, busiest};
 use crate::stats::Tally;
 
 /// The first and last day added up, or `None` for every day kept.
@@ -17,11 +17,11 @@ type Days = Option<(Day, Day)>;
 /// The last answer to each question the window asks, without today's counts.
 #[derive(Default)]
 pub struct Sums {
-    tally: Last<Tally, Tally>,
-    app_tally: Last<AppKeys, Tally>,
-    apps_with_keys: Last<AppKeys, AppCounts>,
-    apps: Last<AppCounts, AppCounts>,
-    shortcuts: Last<ShortcutCounts, ShortcutCounts>,
+    tally: Last<PastTally, Tally>,
+    app_tally: Last<PastAppKeys, Tally>,
+    apps_with_keys: Last<PastAppKeys, AppCounts>,
+    apps: Last<PastCounts, AppCounts>,
+    shortcuts: Last<PastCounts, ShortcutCounts>,
 }
 
 impl Sums {
@@ -169,7 +169,7 @@ impl<D, T: Clone> Last<D, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::DayLog;
+    use crate::history::{AppKeys, DayLog};
 
     /// Random numbers below `n`, the same ones every run.
     struct Random(u64);
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn past_days_are_added_up_once() {
         let days = DaysView::demo(100);
-        let (last, today) = (Last::<Tally, u64>::default(), Some((1, 100)));
+        let (last, today) = (Last::<PastTally, u64>::default(), Some((1, 100)));
         let again = || -> u64 { panic!("added up again") };
         assert_eq!(last.get(&days.past, today, "", || 5), 5);
         assert_eq!(last.get(&days.clone().past, today, "", again), 5, "the window gets a new view every second");
